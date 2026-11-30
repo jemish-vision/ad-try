@@ -79,7 +79,13 @@ const taskHandlers = {
     ProductAdsListing: async () => { await runJobSafely(CRON_JOBS.PRODUCT_ADS_LISTING, cronListProductAdsFromAmazon); },
     ProductsListing: async () => { await runJobSafely(CRON_JOBS.PRODUCTS_LISTING, SyncProductListing); },
     ProductsMetaListing: async () => { await runJobSafely(CRON_JOBS.PRODUCTS_META_LISTING, cronListProductFromAmazon); },
-    HourlyDataConsolidation: async () => { await runJobSafely(CRON_JOBS.HOURLY_DATA_CONSOLIDATION, cronConsolidateHourlyData); },
+    HourlyDataConsolidation: async () => {
+        await runJobSafely(CRON_JOBS.HOURLY_DATA_CONSOLIDATION, async () => {
+            const result = await cronConsolidateHourlyData();
+            if (!result.success) throw new Error(result.errors.join("; "));
+            return { recordsCount: result.totalHourlyCount, details: result };
+        });
+    },
 };
 
 const running = new Set();
