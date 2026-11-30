@@ -201,19 +201,10 @@ export default function AiAdvisorSection({ profileId, currencyCode }) {
             <p className="m-0 mt-1 text-[12.5px] text-slate-500 dark:text-slate-400">{t("The checks below found nothing specific enough to act on for this period.")}</p>
           </div>
         ) : (
-          <div id="ai-advisor-cards" className="cq space-y-2">
+          <div id="ai-advisor-cards" className="cq space-y-3">
             {shown.map((f) => (
-              <div key={f.id}>
-                <AiAdvisorCard finding={f} fmt={fmt} onFeedback={feedback} busy={busy} demo={demo} highlight={highlight === f.id} />
-                {(f.relatedFindingIds || []).filter((id) => byId.has(id)).length > 0 && (
-                  <div className="mt-1 ml-2 text-[11.5px] text-slate-500 dark:text-slate-400">
-                    {t("Related:")}{" "}
-                    {f.relatedFindingIds.filter((id) => byId.has(id)).map((id) => (
-                      <button key={id} type="button" className="mr-2 font-semibold text-[#2374F2] hover:underline" onClick={() => jumpTo(id)} data-demo-allow>{t(TYPE_LABELS[byId.get(id).type])}</button>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <AiAdvisorCard key={f.id} finding={f} fmt={fmt} onFeedback={feedback} busy={busy} demo={demo} highlight={highlight === f.id}
+                related={(f.relatedFindingIds || []).filter((id) => byId.has(id)).map((id) => ({ id, type: byId.get(id).type }))} onJump={jumpTo} />
             ))}
           </div>
         )}

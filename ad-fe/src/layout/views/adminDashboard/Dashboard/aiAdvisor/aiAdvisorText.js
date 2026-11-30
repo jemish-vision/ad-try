@@ -153,35 +153,3 @@ export function navigationFor(loc = {}, finding = {}) {
   if (loc.entity === "SEARCH_TERM") links.push({ kind: "VIEW_SEARCH_TERMS", label: "View search terms", to: "/search-term" });
   return links;
 }
-
-const AD_TYPE_SHORT = { SP: "SP", SB: "SB", SD: "SD" };
-
-/**
- * One line naming exactly where to act (the full grid is in the card details), e.g.
- * "SP › Campaign › Ad group › "keyword" (Exact)" or, for a budget move,
- * "Donor: Campaign A $60 → $57 · Receiver: Campaign B $15 → $18".
- */
-export function whereSummary(t, f, fmt) {
-  const items = f.items || [];
-  const donor = items.find((i) => i.role === "DONOR");
-  const receiver = items.find((i) => i.role === "RECEIVER");
-  if (donor && receiver) {
-    const part = (label, i) => `${t(label)}: ${i.location?.campaignName} ${fmt.money(i.current?.budget)} → ${fmt.money(i.proposed?.budget)}`;
-    return `${part("Donor", donor)} · ${part("Receiver", receiver)}`;
-  }
-  const main = items.find((i) => !["CONTRIBUTOR", "SEARCH_TERM", "VARIANT", "DESTINATION"].includes(i.role)) || items[0];
-  if (!main) return t(f.entityLevel === "ACCOUNT" ? "Account" : "Campaign");
-  const l = main.location || {};
-  const path = [AD_TYPE_SHORT[l.adType] || l.adType, l.campaignName, l.adGroupName].filter(Boolean);
-  let leaf = null;
-  if (l.entity === "SEARCH_TERM") leaf = `"${l.query}"`;
-  else if (l.entity === "KEYWORD") leaf = `"${l.keywordText}" (${t(MATCH_LABELS[l.matchType] || l.matchType)})`;
-  else if (l.entity === "AUTO_TARGET" || l.entity === "TARGET") leaf = l.expression;
-  else if (l.entity === "AD_GROUP_DEFAULT_BID") leaf = t("Ad group default bid");
-  let out = [...path, leaf].filter(Boolean).join(" › ");
-  const dest = items.find((i) => i.role === "DESTINATION")?.location;
-  if (dest) out += ` → ${[dest.campaignName, dest.adGroupName].filter(Boolean).join(" › ")}`;
-  const count = items.filter((i) => i.role === main.role).length + (f.hiddenItems || 0);
-  if (f.grouped && count > 1) out += ` · ${t("{{count}} items", { count })}`;
-  return out;
-}

@@ -718,9 +718,9 @@ function evaluate(ctx, cfg) {
     let nextStep;
     if (delivery && limited.verified) nextStep = T('Delivery fell while the campaign ran out of budget on {{days}} days: see the budget finding for this campaign.', { days: limited.days.length });
     else if (delivery) nextStep = T('Delivery fell without a recorded budget limit: check bids, the status of ad groups and targets, and product eligibility before changing the budget.');
-    else if (flags.some((f) => f.code === 'CVR_DOWN')) nextStep = T('Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors listed in Details.');
+    else if (flags.some((f) => f.code === 'CVR_DOWN')) nextStep = T('Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors listed in the full analysis.');
     else if (flags.some((f) => f.code === 'CPC_UP')) nextStep = T('CPC rose without more clicks: review the bids on the largest contributors and any recent bid or placement changes.');
-    else nextStep = T('Review the largest contributors listed in Details; their bid and search-term findings are linked where they exist.');
+    else nextStep = T('Review the largest contributors listed in the full analysis.');
     const headline = flags.slice().sort((a, b) => Math.abs(b.pct) - Math.abs(a.pct))[0];
     cand({
       type: TYPES.B, caseId: headline.caseId, outcome: 'NEEDS_INVESTIGATION', card: true, entityKey: key, entityLevel: 'CAMPAIGN',
