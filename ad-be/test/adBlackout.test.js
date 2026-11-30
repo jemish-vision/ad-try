@@ -502,3 +502,33 @@ test("getAdBlackoutAlerts excludes currently ACTIVE entities from Resolved Today
   assert.deepEqual(resolvedCountFilter.$nor, [{ adType: "SP", entityLevel: "CAMPAIGN", campaignId: 286306248753746, adGroupId: null }]);
   assert.deepEqual(capturedListFilter.$nor, [{ adType: "SP", entityLevel: "CAMPAIGN", campaignId: 286306248753746, adGroupId: null }]);
 });
+
+test("classifyBlackoutReason prioritizes ACCOUNT_OUT_OF_BUDGET and avoids partial multi-ASIN PRODUCT_UNBUYABLE false positives", () => {
+  const acctOob = classifyBlackoutReason({
+    servingSignals: ["ACCOUNT_OUT_OF_BUDGET", "CAMPAIGN_STATUS_ENABLED"],
+    productMetadata: [
+      { asin: "B0DST6L1LJ", availability: "IN_STOCK", eligibilityStatus: "ELIGIBLE" },
+      { asin: "B0DST71525", availability: "OUT_OF_STOCK", eligibilityStatus: "ELIGIBLE" },
+    ],
+  });
+  assert.equal(acctOob.reasonCode, "ACCOUNT_OUT_OF_BUDGET");
+
+  const partialOos = classifyBlackoutReason({
+    servingSignals: ["CAMPAIGN_STATUS_ENABLED"],
+    productMetadata: [
+      { asin: "B0DST6L1LJ", availability: "IN_STOCK", eligibilityStatus: "ELIGIBLE" },
+      { asin: "B0DST71525", availability: "OUT_OF_STOCK", eligibilityStatus: "ELIGIBLE" },
+    ],
+  });
+  assert.notEqual(partialOos.reasonCode, "PRODUCT_UNBUYABLE");
+  assert.equal(partialOos.reasonCode, "UNKNOWN_SERVING_HALT");
+
+  const allOos = classifyBlackoutReason({
+    servingSignals: ["CAMPAIGN_STATUS_ENABLED"],
+    productMetadata: [
+      { asin: "B0DST6L1LJ", availability: "OUT_OF_STOCK" },
+      { asin: "B0DST71525", availability: "OUT_OF_STOCK" },
+    ],
+  });
+  assert.equal(allOos.reasonCode, "PRODUCT_UNBUYABLE");
+});

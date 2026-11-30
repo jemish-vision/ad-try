@@ -683,17 +683,27 @@ async function evaluateProfileBlackouts({ configId, profileId, scheduledFor = ne
 
     let buyBoxInfo = null;
     let listingInfo = null;
+    let faultyBuyBox = null;
+    let faultyListing = null;
+    let hasHealthyAsin = false;
     for (const targetAsin of allAsins.slice(0, 3)) {
       const spDiag = deps.fetchSpApiDiagnostics
         ? await deps.fetchSpApiDiagnostics({ profile, spConfig, marketplaceConfig, asin: targetAsin, sku: skuForAsin(targetAsin) })
         : await fetchSpApiDiagnostics({ profile, spConfig, marketplaceConfig, asin: targetAsin, sku: skuForAsin(targetAsin) });
-      if (!buyBoxInfo && spDiag.buyBoxInfo) buyBoxInfo = spDiag.buyBoxInfo;
-      if (!listingInfo && spDiag.listingInfo) listingInfo = spDiag.listingInfo;
-      if (spDiag.buyBoxInfo?.lostBuyBox || spDiag.buyBoxInfo?.unbuyable || spDiag.listingInfo?.suppressed || spDiag.listingInfo?.ineligible) {
-        buyBoxInfo = spDiag.buyBoxInfo || buyBoxInfo;
-        listingInfo = spDiag.listingInfo || listingInfo;
-        break;
+      const bbFault = Boolean(spDiag.buyBoxInfo?.lostBuyBox || spDiag.buyBoxInfo?.unbuyable);
+      const listFault = Boolean(spDiag.listingInfo?.suppressed || spDiag.listingInfo?.ineligible);
+      if ((spDiag.buyBoxInfo && !bbFault) || (spDiag.listingInfo && !listFault)) {
+        if (!bbFault && !listFault) {
+          hasHealthyAsin = true;
+          break;
+        }
       }
+      if (bbFault && !faultyBuyBox) faultyBuyBox = spDiag.buyBoxInfo;
+      if (listFault && !faultyListing) faultyListing = spDiag.listingInfo;
+    }
+    if (!hasHealthyAsin) {
+      buyBoxInfo = faultyBuyBox;
+      listingInfo = faultyListing;
     }
 
     const diagnosis = classifyBlackoutReason({

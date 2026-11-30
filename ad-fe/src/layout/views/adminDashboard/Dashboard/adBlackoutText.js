@@ -9,6 +9,7 @@ export const REASON_META = {
   PORTFOLIO_CAP_HIT: { badge: "Portfolio Cap Hit", tone: "amber" },
   CAMPAIGN_END_DATE: { badge: "End Date Reached", tone: "amber" },
   RULE_PAUSED_ALL_TARGETS: { badge: "Rule Paused Targets", tone: "amber" },
+  ACCOUNT_OUT_OF_BUDGET: { badge: "Account Out of Budget", tone: "amber" },
   CAMPAIGN_OUT_OF_BUDGET: { badge: "Out of Budget", tone: "amber" },
   CAMPAIGN_OR_ADGROUP_PAUSED: { badge: "Paused on Amazon", tone: "slate" },
   UNKNOWN_SERVING_HALT: { badge: "Delivery Halted", tone: "amber" },
@@ -86,6 +87,13 @@ export function blackoutReasonText(alert, t) {
         badge: t(meta.badge),
         headline: p.ruleName ? t("Rule \"{{name}}\" paused all targets", { name: p.ruleName }) : t("All targets in ad group paused"),
         explanation: t("Zero enabled keywords or targets remain active in this ad."),
+      };
+    case "ACCOUNT_OUT_OF_BUDGET":
+      return {
+        ...meta,
+        badge: t(meta.badge),
+        headline: t("Account budget exhausted"),
+        explanation: t("Your Amazon Ads account daily budget or billing cap ran out, pausing all ad delivery."),
       };
     case "CAMPAIGN_OUT_OF_BUDGET":
       return {

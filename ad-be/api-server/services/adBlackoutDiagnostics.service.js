@@ -156,6 +156,24 @@ function classifyBlackoutReason({
     };
   }
 
+  // 3b. Account out of budget (halts all campaigns/ad groups in the profile)
+  if (/\bACCOUNT_OUT_OF_BUDGET\b/.test(sigText)) {
+    return {
+      reasonCode: "ACCOUNT_OUT_OF_BUDGET",
+      reasonParams: { rawServingStatus: rawServingStatus || "ACCOUNT_OUT_OF_BUDGET" },
+      plainReason: "Amazon Ads account reached its daily budget or billing cap, pausing all ad delivery.",
+    };
+  }
+
+  // 3c. Campaign out of daily budget (takes precedence over single-ASIN heuristics)
+  if (outOfBudget || /\bCAMPAIGN_OUT_OF_BUDGET\b/.test(sigText)) {
+    return {
+      reasonCode: "CAMPAIGN_OUT_OF_BUDGET",
+      reasonParams: { rawServingStatus },
+      plainReason: "Campaign exhausted its daily budget and stopped serving.",
+    };
+  }
+
   // 4. SB / SD Creative moderation rejection
   const rejectedCreative = creatives.find((c) => {
     const s = [c.moderationStatus, c.servingStatus, ...(c.servingSignals || [])].join(" ").toUpperCase();
@@ -188,10 +206,13 @@ function classifyBlackoutReason({
     };
   }
 
-  // 6. Product unbuyable / out of stock
-  const unbuyableMeta = productMetadata.find((m) =>
-    /OUT_OF_STOCK|NOT_BUYABLE|UNBUYABLE|NO_INVENTORY|ITEM_MISSING/.test(String(m?.availability || "").toUpperCase())
-  );
+  // 6. Product unbuyable / out of stock (only blame productMetadata if ALL checked ASINs are unbuyable)
+  const isMetaUnbuyable = (m) =>
+    /OUT_OF_STOCK|NOT_BUYABLE|UNBUYABLE|NO_INVENTORY|ITEM_MISSING/.test(String(m?.availability || "").toUpperCase());
+  const unbuyableMeta =
+    productMetadata.length > 0 && productMetadata.every(isMetaUnbuyable)
+      ? productMetadata[0]
+      : null;
   if (buyBoxInfo?.unbuyable || unbuyableMeta || /NOT_BUYABLE|ITEM_MISSING|OUT_OF_STOCK|UNBUYABLE/.test(sigText)) {
     const targetAsin = unbuyableMeta?.asin || primaryAsin;
     return {
@@ -215,11 +236,14 @@ function classifyBlackoutReason({
     };
   }
 
-  // 8. Listing / ASIN ineligible for advertising
-  const ineligibleMeta = productMetadata.find((m) =>
+  // 8. Listing / ASIN ineligible for advertising (only blame productMetadata if ALL checked ASINs are ineligible)
+  const isMetaIneligible = (m) =>
     (m?.eligibilityStatus && !/^ELIGIBLE$/i.test(String(m.eligibilityStatus).trim())) ||
-    /INELIGIBLE|NOT_ELIGIBLE/.test(String(m?.availability || "").toUpperCase())
-  );
+    /INELIGIBLE|NOT_ELIGIBLE/.test(String(m?.availability || "").toUpperCase());
+  const ineligibleMeta =
+    productMetadata.length > 0 && productMetadata.every(isMetaIneligible)
+      ? productMetadata[0]
+      : null;
   if (ineligibleMeta || listingInfo?.ineligible || /NOT_ELIGIBLE|INELIGIBLE/.test(sigText)) {
     const targetAsin = ineligibleMeta?.asin || primaryAsin;
     const msg = ineligibleMeta?.ineligibilityReason || listingInfo?.issueMessage || null;
