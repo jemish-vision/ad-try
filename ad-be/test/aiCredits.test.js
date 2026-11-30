@@ -222,7 +222,8 @@ describe('wallet', () => {
   test('settlement caps all features at the confirmed hold and records full metered cost', async () => {
     await service.updateSettings({ modelRates: [{ model: 'claude-haiku-5-5', inputCreditsPer1K: 0.1, outputCreditsPer1K: 0.5 }] });
     const features = Object.keys(service.FEATURES);
-    await service.adjustCredits({ organizationId: orgId, credits: -989, note: 'Leave exactly five holds', now: NOV });
+    // leave exactly one 2.2-credit hold per feature (1,000 allowance)
+    await service.adjustCredits({ organizationId: orgId, credits: -(1000 - features.length * 2.2), note: 'Leave exactly one hold per feature', now: NOV });
     const holds = await Promise.all(features.map(feature => service.reserve({
       organizationId: orgId, feature, requestId: feature, amount: 2.2, now: NOV,
     })));
@@ -230,7 +231,7 @@ describe('wallet', () => {
       { ...hold, amount: 100 }, [call('claude-haiku-5-5', 22132, 1433, 'anthropic')], { now: NOV },
     )));
     for (const result of settled) assert.deepEqual([result.credits, result.meteredCredits], [2.2, 2.93]);
-    assert.deepEqual([service.walletView(walletOf()).available, walletOf().used, service.walletView(walletOf()).reserved], [0, 11, 0]);
+    assert.deepEqual([service.walletView(walletOf()).available, walletOf().used, service.walletView(walletOf()).reserved], [0, Math.round(features.length * 2.2 * 100) / 100, 0]);
     assert.equal(transactions.docs.filter(row => row.type === 'DEDUCTION' && row.credits === -2.2).length, features.length);
     assert.ok(usageLogs.docs.every(row => row.credits === 2.2 && row.meteredCredits === 2.93));
   });

@@ -11,6 +11,7 @@ export const FEATURE_LABELS = {
   LISTING_GENERATION: "AI listing generation",
   APLUS_CONTENT: "A+ Content",
   CAMPAIGN_ANALYSIS: "Campaign AI Analysis",
+  AD_ADVISOR: "AI Advertising Advisor",
 };
 
 /** A fresh id for one AI action; sent as X-AI-Request-Id so a repeated submit is never charged twice. */

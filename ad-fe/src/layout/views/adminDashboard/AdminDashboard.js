@@ -33,6 +33,7 @@ import { isShowingAllAdTypes } from "../../../helper/filter/adTypeAll";
 import { ShadcnDateRangePicker as DateRangePicker } from "../../../components/ui/date-range-picker";
 import { predefinedRanges } from "../../../common/helper/calendarValues/calendarValues";
 import DashbordGraph from "./Dashboard/DashbordGraph";
+import AiAdvisorSection from "./Dashboard/aiAdvisor/AiAdvisorSection";
 import DashboardRecommendations from "./Dashboard/DashboardRecommendations";
 import AssignedCampaignsWidget from "./Dashboard/AssignedCampaignsWidget";
 import AdTypeBreakdownWidget from "./Dashboard/AdTypeBreakdownWidget";
@@ -1167,6 +1168,11 @@ export default function AdminDashboard() {
             currencyCode={activeCurrencyCode}
             marketplace={activeCountryCode}
           />
+        </div>
+
+        {/* ── AI Advertising Advisor (saved insights; generated only on request) ── */}
+        <div className="w-full mb-5">
+          <AiAdvisorSection profileId={currentProfileId} currencyCode={activeCurrencyCode} />
         </div>
 
         {/* ── Row 4: Assigned vs. Without Assign Campaigns ── */}

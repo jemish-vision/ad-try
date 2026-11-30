@@ -1,0 +1,1219 @@
+{
+ "latest": {
+  "run": {
+   "runId": "000000000000000000000abc",
+   "createdAt": "2026-11-30T07:00:00.000Z",
+   "completedAt": "2026-11-30T07:00:00.000Z",
+   "profile": {
+    "profileId": 99999901,
+    "name": "Demo Store (US)",
+    "countryCode": "US",
+    "currencyCode": "USD",
+    "timezone": "America/Los_Angeles"
+   },
+   "periods": {
+    "start": "2026-11-01",
+    "end": "2026-11-28",
+    "compStart": "2026-10-04",
+    "compEnd": "2026-10-31",
+    "matureEnd": {
+     "SP": "2026-11-21",
+     "SB": "2026-11-14",
+     "SD": "2026-11-14"
+    }
+   },
+   "billing": {
+    "source": "AI_CREDITS",
+    "provider": "anthropic",
+    "model": "claude-haiku-5-5"
+   },
+   "usage": {
+    "inputTokens": 6120,
+    "outputTokens": 1480
+   },
+   "coverage": {
+    "summary": {
+     "A": {
+      "total": 4,
+      "outcomes": {
+       "NO_ACTION": 2,
+       "SUPPORTED": 2
+      },
+      "cases": {
+       "A4:NO_ACTION": 2,
+       "A3:SUPPORTED": 1,
+       "A2:SUPPORTED": 1
+      }
+     },
+     "E": {
+      "total": 1,
+      "outcomes": {
+       "SUPPORTED": 1
+      },
+      "cases": {
+       "E1:SUPPORTED": 1
+      }
+     },
+     "D": {
+      "total": 3,
+      "outcomes": {
+       "SUPPORTED": 1,
+       "NO_ACTION": 2
+      },
+      "cases": {
+       "D1:SUPPORTED": 1,
+       "D14:NO_ACTION": 1,
+       "D1:NO_ACTION": 1
+      }
+     },
+     "B": {
+      "total": 3,
+      "outcomes": {
+       "NO_ACTION": 2,
+       "NEEDS_INVESTIGATION": 1
+      },
+      "cases": {
+       "B10:NO_ACTION": 2,
+       "B5:NEEDS_INVESTIGATION": 1
+      }
+     },
+     "C": {
+      "total": 2,
+      "outcomes": {
+       "NO_ACTION": 1,
+       "SUPPORTED": 1
+      },
+      "cases": {
+       "C5:NO_ACTION": 1,
+       "C1:SUPPORTED": 1
+      }
+     }
+    },
+    "evaluated": 13,
+    "adTypes": [
+     "SP"
+    ],
+    "goals": {
+     "SP": 30
+    },
+    "peaks": {
+     "current": [
+      "BLACK_FRIDAY_CYBER_MONDAY"
+     ],
+     "previous": []
+    }
+   },
+   "partial": false,
+   "partialReasons": [],
+   "lang": "en",
+   "selection": {
+    "candidates": 6,
+    "selected": 6,
+    "shown": 6
+   }
+  },
+  "findings": [
+   {
+    "id": "BUDGET_REALLOCATION-f25c1e2fd9694de9",
+    "fingerprint": "f6f82160991b2c86",
+    "type": "BUDGET_REALLOCATION",
+    "caseId": "C1",
+    "outcome": "SUPPORTED",
+    "entityLevel": "BUDGET_TRANSFER",
+    "priority": "HIGH",
+    "confidence": "MEDIUM",
+    "action": {
+     "kind": "TRANSFER_BUDGET",
+     "amount": 3,
+     "donorCampaignId": "800002",
+     "receiverCampaignId": "800003"
+    },
+    "title": {
+     "key": "Move daily budget from an inefficient campaign to an efficient one that runs out",
+     "params": {}
+    },
+    "basis": {
+     "key": "Receiver: out of budget on {{days}} days, ACOS {{receiverAcosPct}} on {{receiverOrders}} orders. Donor: ACOS {{donorAcosPct}} on {{donorSpendMoney}} spend (goal {{goalPct}}).",
+     "params": {
+      "days": 5,
+      "receiverAcosPct": 17.11,
+      "receiverOrders": 30,
+      "donorAcosPct": 48.48,
+      "donorSpendMoney": 800,
+      "goalPct": 30
+     }
+    },
+    "nextStep": {
+     "key": "Lower the donor budget from {{donorBudgetMoney}} to {{donorNewMoney}} and raise the receiver budget from {{receiverBudgetMoney}} to {{receiverNewMoney}}; total configured budget stays the same.",
+     "params": {
+      "donorBudgetMoney": 60,
+      "donorNewMoney": 57,
+      "receiverBudgetMoney": 15,
+      "receiverNewMoney": 18
+     }
+    },
+    "defaultNarrative": {
+     "why": {
+      "key": "Budget currently sits with a campaign that converts above your goal while a campaign within your goal stops early.",
+      "params": {}
+     },
+     "improve": {
+      "key": "Spend can shift toward the more efficient campaign. More budget does not guarantee more demand, and the extra spend may convert at a higher ACOS than today.",
+      "params": {}
+     }
+    },
+    "narrative": {
+     "why": "Budget sits with a campaign above goal while one within goal stops early.",
+     "improve": "Spend can shift toward the more efficient campaign; extra demand is not guaranteed.",
+     "confidenceRationale": "Sample data for demo mode."
+    },
+    "narrativeSource": "AI",
+    "keyMetrics": [
+     {
+      "key": "transfer",
+      "value": 3,
+      "unit": "money"
+     },
+     {
+      "key": "receiverAcos",
+      "value": 17.11,
+      "unit": "pct"
+     },
+     {
+      "key": "donorAcos",
+      "value": 48.48,
+      "unit": "pct"
+     },
+     {
+      "key": "outOfBudgetDays",
+      "value": 5
+     }
+    ],
+    "items": [
+     {
+      "role": "DONOR",
+      "location": {
+       "adType": "SP",
+       "adTypeLabel": "Sponsored Products",
+       "campaignId": "800002",
+       "campaignName": "Demo | Yoga Mats | Auto"
+      },
+      "current": {
+       "budget": 60,
+       "status": "ENABLED"
+      },
+      "proposed": {
+       "budget": 57
+      },
+      "change": {
+       "amount": -3,
+       "pct": -5
+      },
+      "metrics": {
+       "impressions": 50000,
+       "clicks": 900,
+       "spend": 800,
+       "sales": 1650,
+       "orders": 33,
+       "acos": 48.48,
+       "roas": 2.06,
+       "cpc": 0.89,
+       "ctr": 1.8,
+       "cvr": 3.67
+      },
+      "avgDailySpend": 35
+     },
+     {
+      "role": "RECEIVER",
+      "location": {
+       "adType": "SP",
+       "adTypeLabel": "Sponsored Products",
+       "campaignId": "800003",
+       "campaignName": "Demo | Yoga Blocks | Exact"
+      },
+      "current": {
+       "budget": 15,
+       "status": "ENABLED"
+      },
+      "metrics": {
+       "impressions": 7200,
+       "clicks": 190,
+       "spend": 260,
+       "sales": 1520,
+       "orders": 30,
+       "acos": 17.11,
+       "roas": 5.85,
+       "cpc": 1.37,
+       "ctr": 2.64,
+       "cvr": 15.79
+      },
+      "budgetLimit": {
+       "days": [
+        "2026-11-22",
+        "2026-11-23",
+        "2026-11-25",
+        "2026-11-26",
+        "2026-11-27"
+       ],
+       "timeInBudget": 52,
+       "verified": true,
+       "sources": [
+        "STATUS_HISTORY"
+       ]
+      },
+      "proposed": {
+       "budget": 18
+      },
+      "change": {
+       "amount": 3,
+       "pct": 20
+      },
+      "avgDailySpend": 11.79
+     }
+    ],
+    "evidence": {
+     "periods": {
+      "start": "2026-11-01",
+      "end": "2026-11-28",
+      "compStart": "2026-10-04",
+      "compEnd": "2026-10-31",
+      "matureEnd": "2026-11-21",
+      "compMatureEnd": "2026-10-24"
+     },
+     "goal": {
+      "acos": 30,
+      "source": "PROFILE_TARGET"
+     },
+     "budgetLimit": {
+      "days": [
+       "2026-11-22",
+       "2026-11-23",
+       "2026-11-25",
+       "2026-11-26",
+       "2026-11-27"
+      ],
+      "timeInBudget": 52,
+      "verified": true,
+      "sources": [
+       "STATUS_HISTORY"
+      ]
+     },
+     "totalConfiguredBudgetChange": 0,
+     "donorUnderspends": false
+    },
+    "limitations": [
+     {
+      "key": "One of the compared periods includes a seasonal peak ({{peaks}}); trends may be distorted.",
+      "params": {
+       "peaks": "BLACK_FRIDAY_CYBER_MONDAY"
+      }
+     }
+    ],
+    "reviewAfter": "2026-12-07",
+    "relatedFindingIds": [],
+    "grouped": false,
+    "groupSize": 1,
+    "hiddenItems": 0,
+    "outdated": false,
+    "changes": [],
+    "userState": null
+   },
+   {
+    "id": "WINNING_KEYWORD-dcaa4baa3015e688",
+    "fingerprint": "25c8cb1384b4897e",
+    "type": "WINNING_KEYWORD",
+    "caseId": "E1",
+    "outcome": "SUPPORTED",
+    "entityLevel": "SEARCH_TERM",
+    "priority": "HIGH",
+    "confidence": "MEDIUM",
+    "action": {
+     "kind": "ADD_EXACT_KEYWORD",
+     "keyword": "non slip yoga mat for hot yoga",
+     "matchType": "EXACT",
+     "startBid": 0.91
+    },
+    "title": {
+     "key": "Add a converting search term as an exact keyword",
+     "params": {}
+    },
+    "basis": {
+     "key": "{{orders}} orders from {{clicks}} clicks at {{acosPct}} ACOS (goal {{goalPct}}) in mature days.",
+     "params": {
+      "orders": 9,
+      "clicks": 64,
+      "acosPct": 14.15,
+      "goalPct": 30
+     }
+    },
+    "nextStep": {
+     "key": "Add \"{{query}}\" as an exact keyword in the destination ad group, starting at {{bidMoney}}.",
+     "params": {
+      "query": "non slip yoga mat for hot yoga",
+      "bidMoney": 0.91
+     }
+    },
+    "defaultNarrative": {
+     "why": {
+      "key": "It already converts below your ACOS goal through broader matching; its own bid gives you direct control.",
+      "params": {}
+     },
+     "improve": {
+      "key": "More control over a proven search; it may take some traffic from the source keyword/target, so watch both for two weeks.",
+      "params": {}
+     }
+    },
+    "narrative": {
+     "why": "The search already converts below goal through automatic matching.",
+     "improve": "Its own exact keyword gives direct bid control; watch both for two weeks.",
+     "confidenceRationale": "Sample data for demo mode."
+    },
+    "narrativeSource": "AI",
+    "keyMetrics": [
+     {
+      "key": "orders",
+      "value": 9
+     },
+     {
+      "key": "acos",
+      "value": 14.15,
+      "unit": "pct"
+     },
+     {
+      "key": "sales",
+      "value": 410,
+      "unit": "money"
+     }
+    ],
+    "items": [
+     {
+      "role": "SOURCE",
+      "location": {
+       "adType": "SP",
+       "adTypeLabel": "Sponsored Products",
+       "campaignId": "800002",
+       "campaignName": "Demo | Yoga Mats | Auto",
+       "adGroupId": "900002",
+       "adGroupName": "Auto all",
+       "entity": "SEARCH_TERM",
+       "query": "non slip yoga mat for hot yoga",
+       "matchedTargetId": "T-700003",
+       "matchedText": "close-match",
+       "matchedKind": "AUTO",
+       "matchedMatchType": null
+      },
+      "metrics": {
+       "impressions": 2100,
+       "clicks": 64,
+       "spend": 58,
+       "sales": 410,
+       "orders": 9,
+       "acos": 14.15,
+       "roas": 7.07,
+       "cpc": 0.91,
+       "ctr": 3.05,
+       "cvr": 14.06
+      },
+      "comparison": {
+       "impressions": 0,
+       "clicks": 0,
+       "spend": 0,
+       "sales": 0,
+       "orders": 0,
+       "acos": null,
+       "roas": null,
+       "cpc": null,
+       "ctr": null,
+       "cvr": null
+      }
+     },
+     {
+      "role": "DESTINATION",
+      "location": {
+       "adType": "SP",
+       "adTypeLabel": "Sponsored Products",
+       "campaignId": "800001",
+       "campaignName": "Demo | Yoga Mats | Exact",
+       "adGroupId": "900001",
+       "adGroupName": "Mats exact",
+       "entity": "KEYWORD",
+       "keywordText": "non slip yoga mat for hot yoga",
+       "matchType": "EXACT"
+      },
+      "proposed": {
+       "bid": 0.91
+      }
+     }
+    ],
+    "evidence": {
+     "periods": {
+      "start": "2026-11-01",
+      "end": "2026-11-28",
+      "compStart": "2026-10-04",
+      "compEnd": "2026-10-31",
+      "matureEnd": "2026-11-21",
+      "compMatureEnd": "2026-10-24"
+     },
+     "goal": {
+      "acos": 30,
+      "source": "PROFILE_TARGET"
+     },
+     "normalized": "for hot mat non slip yoga",
+     "titleOverlapPct": 100,
+     "startBid": {
+      "value": 0.91,
+      "cpc": 0.91,
+      "breakEven": 1.92
+     },
+     "stock": "OK",
+     "startBidBasis": "OBSERVED_CPC"
+    },
+    "limitations": [
+     {
+      "key": "Negatives added directly in Amazon Ads are not visible here; check the destination for conflicting negatives.",
+      "params": {}
+     },
+     {
+      "key": "{{orders}} orders in {{days}} days is promising, not proof; review after two weeks.",
+      "params": {
+       "orders": 9,
+       "days": 28
+      }
+     },
+     {
+      "key": "One of the compared periods includes a seasonal peak ({{peaks}}); trends may be distorted.",
+      "params": {
+       "peaks": "BLACK_FRIDAY_CYBER_MONDAY"
+      }
+     }
+    ],
+    "reviewAfter": null,
+    "relatedFindingIds": [],
+    "grouped": false,
+    "groupSize": 1,
+    "hiddenItems": 0,
+    "outdated": false,
+    "changes": [],
+    "userState": null
+   },
+   {
+    "id": "UNDERPERFORMING_CAMPAIGN-cd6c2f431dc4ddbd",
+    "fingerprint": "88c99893b77d05d1",
+    "type": "UNDERPERFORMING_CAMPAIGN",
+    "caseId": "B5",
+    "outcome": "NEEDS_INVESTIGATION",
+    "entityLevel": "CAMPAIGN",
+    "priority": "HIGH",
+    "confidence": "LOW",
+    "action": {
+     "kind": "INVESTIGATE_CAMPAIGN",
+     "flags": [
+      "ACOS_UP"
+     ]
+    },
+    "title": {
+     "key": "Campaign performance worsened: {{flags}}",
+     "params": {
+      "flags": [
+       "ACOS_UP"
+      ]
+     }
+    },
+    "basis": {
+     "key": "Compared {{start}} – {{end}} with {{compStart}} – {{compEnd}} (same weekdays); conversion and ACOS use mature days only.",
+     "params": {
+      "start": "2026-11-01",
+      "end": "2026-11-28",
+      "compStart": "2026-10-04",
+      "compEnd": "2026-10-31"
+     }
+    },
+    "nextStep": {
+     "key": "Review the largest contributors below; their bid and search-term findings are linked where they exist.",
+     "params": {}
+    },
+    "defaultNarrative": {
+     "why": {
+      "key": "The campaign is getting less for its spend than in the previous period.",
+      "params": {}
+     },
+     "improve": {
+      "key": "Finding the cause can restore the earlier efficiency; the observed changes below are where to start.",
+      "params": {}
+     }
+    },
+    "narrative": {
+     "why": "The campaign gets less for its spend than in the previous period.",
+     "improve": "Finding the cause can restore the earlier efficiency.",
+     "confidenceRationale": "Sample data for demo mode."
+    },
+    "narrativeSource": "AI",
+    "keyMetrics": [
+     {
+      "key": "ACOS_UP",
+      "value": 48.48,
+      "from": 30.27,
+      "changePct": 60.2,
+      "unit": "pct"
+     }
+    ],
+    "items": [
+     {
+      "role": "CAMPAIGN",
+      "location": {
+       "adType": "SP",
+       "adTypeLabel": "Sponsored Products",
+       "campaignId": "800002",
+       "campaignName": "Demo | Yoga Mats | Auto"
+      },
+      "current": {
+       "budget": 60,
+       "status": "ENABLED"
+      },
+      "metrics": {
+       "impressions": 61000,
+       "clicks": 1100,
+       "spend": 980,
+       "sales": 2100,
+       "orders": 41,
+       "acos": 46.67,
+       "roas": 2.14,
+       "cpc": 0.89,
+       "ctr": 1.8,
+       "cvr": 3.73,
+       "matureAcos": 48.48,
+       "matureCvr": 3.67
+      },
+      "comparison": {
+       "impressions": 52000,
+       "clicks": 900,
+       "spend": 700,
+       "sales": 2300,
+       "orders": 46,
+       "acos": 30.43,
+       "roas": 3.29,
+       "cpc": 0.78,
+       "ctr": 1.73,
+       "cvr": 5.11,
+       "matureAcos": 30.27,
+       "matureCvr": 5.14
+      }
+     },
+     {
+      "role": "CONTRIBUTOR",
+      "location": {
+       "adType": "SP",
+       "adTypeLabel": "Sponsored Products",
+       "campaignId": "800002",
+       "campaignName": "Demo | Yoga Mats | Auto",
+       "adGroupId": "900002",
+       "adGroupName": "Auto all",
+       "entity": "AUTO_TARGET",
+       "targetId": "T-700002",
+       "expression": "loose-match"
+      },
+      "metrics": {
+       "impressions": 15000,
+       "clicks": 180,
+       "spend": 160,
+       "sales": 0,
+       "orders": 0,
+       "acos": null,
+       "roas": 0,
+       "cpc": 0.89,
+       "ctr": 1.2,
+       "cvr": 0
+      },
+      "comparison": {
+       "impressions": 0,
+       "clicks": 0,
+       "spend": 0,
+       "sales": 0,
+       "orders": 0,
+       "acos": null,
+       "roas": null,
+       "cpc": null,
+       "ctr": null,
+       "cvr": null
+      },
+      "excessSpend": 160
+     }
+    ],
+    "evidence": {
+     "periods": {
+      "start": "2026-11-01",
+      "end": "2026-11-28",
+      "compStart": "2026-10-04",
+      "compEnd": "2026-10-31",
+      "matureEnd": "2026-11-21",
+      "compMatureEnd": "2026-10-24"
+     },
+     "goal": {
+      "acos": 30,
+      "source": "PROFILE_TARGET"
+     },
+     "flags": [
+      {
+       "code": "ACOS_UP",
+       "caseId": "B5",
+       "pct": 60.2,
+       "from": 30.27,
+       "to": 48.48,
+       "unit": "pct"
+      }
+     ],
+     "deltas": {
+      "cpc": 14.1,
+      "clicks": 22.2,
+      "ctr": 4,
+      "cvr": -28.6,
+      "impressions": 17.3,
+      "acos": 60.2,
+      "roas": -37.6
+     },
+     "observedChanges": [],
+     "budgetLimit": {
+      "days": [],
+      "timeInBudget": null,
+      "verified": false,
+      "sources": []
+     },
+     "peaks": {
+      "current": [
+       "BLACK_FRIDAY_CYBER_MONDAY"
+      ],
+      "previous": []
+     }
+    },
+    "limitations": [
+     {
+      "key": "Recorded changes and contributors are shown as observations; they do not prove the cause.",
+      "params": {}
+     },
+     {
+      "key": "One of the compared periods includes a seasonal peak ({{peaks}}); trends may be distorted.",
+      "params": {
+       "peaks": "BLACK_FRIDAY_CYBER_MONDAY"
+      }
+     }
+    ],
+    "reviewAfter": null,
+    "relatedFindingIds": [
+     "WASTED_SPEND-24a9f388df89613a"
+    ],
+    "grouped": false,
+    "groupSize": 1,
+    "hiddenItems": 0,
+    "outdated": false,
+    "changes": [],
+    "userState": null
+   },
+   {
+    "id": "BID_OPTIMIZATION-ef9ac9f193074cd9",
+    "fingerprint": "bdadf37bff4cbddf",
+    "type": "BID_OPTIMIZATION",
+    "caseId": "D1",
+    "outcome": "SUPPORTED",
+    "entityLevel": "KEYWORD",
+    "priority": "HIGH",
+    "confidence": "MEDIUM",
+    "action": {
+     "kind": "DECREASE_BID",
+     "bidSource": "TARGET_BID",
+     "current": 1.25,
+     "proposed": 0.88,
+     "amount": -0.37,
+     "pct": -30
+    },
+    "title": {
+     "key": "Lower a bid that is running above your ACOS goal",
+     "params": {}
+    },
+    "basis": {
+     "key": "ACOS {{acosPct}} on {{orders}} orders against a goal of {{goalPct}} (mature days); previous period {{prevAcosPct}}.",
+     "params": {
+      "acosPct": 50,
+      "orders": 12,
+      "goalPct": 30,
+      "prevAcosPct": 40
+     }
+    },
+    "nextStep": {
+     "key": "Change the bid from {{currentMoney}} to {{proposedMoney}} ({{changePct}}).",
+     "params": {
+      "currentMoney": 1.25,
+      "proposedMoney": 0.88,
+      "changePct": -30
+     }
+    },
+    "defaultNarrative": {
+     "why": {
+      "key": "Each sale costs more than your goal; a lower bid usually lowers the cost per click and the cost per sale.",
+      "params": {}
+     },
+     "improve": {
+      "key": "The cost per sale should move toward your goal. Trade-off: fewer impressions and possibly fewer orders; this is a bounded test, not a guaranteed optimum.",
+      "params": {}
+     }
+    },
+    "narrative": {
+     "why": "Each order here costs more than the ACOS goal in both periods.",
+     "improve": "A lower bid should bring the cost per order toward the goal, with some loss of traffic.",
+     "confidenceRationale": "Sample data for demo mode."
+    },
+    "narrativeSource": "AI",
+    "keyMetrics": [
+     {
+      "key": "acos",
+      "value": 50,
+      "unit": "pct"
+     },
+     {
+      "key": "cpc",
+      "value": 1.15,
+      "unit": "money"
+     },
+     {
+      "key": "orders",
+      "value": 12
+     },
+     {
+      "key": "bid",
+      "value": 1.25,
+      "unit": "money"
+     }
+    ],
+    "items": [
+     {
+      "role": "TARGET",
+      "location": {
+       "adType": "SP",
+       "adTypeLabel": "Sponsored Products",
+       "campaignId": "800001",
+       "campaignName": "Demo | Yoga Mats | Exact",
+       "adGroupId": "900001",
+       "adGroupName": "Mats exact",
+       "entity": "KEYWORD",
+       "targetId": "K-700001",
+       "keywordText": "yoga mat thick",
+       "matchType": "EXACT"
+      },
+      "current": {
+       "bid": 1.25,
+       "bidSource": "TARGET_BID",
+       "status": "ENABLED"
+      },
+      "proposed": {
+       "bid": 0.88
+      },
+      "change": {
+       "amount": -0.37,
+       "pct": -30
+      },
+      "metrics": {
+       "impressions": 12000,
+       "clicks": 260,
+       "spend": 300,
+       "sales": 600,
+       "orders": 12,
+       "acos": 50,
+       "roas": 2,
+       "cpc": 1.15,
+       "ctr": 2.17,
+       "cvr": 4.62
+      },
+      "comparison": {
+       "impressions": 9000,
+       "clicks": 200,
+       "spend": 240,
+       "sales": 600,
+       "orders": 12,
+       "acos": 40,
+       "roas": 2.5,
+       "cpc": 1.2,
+       "ctr": 2.22,
+       "cvr": 6
+      }
+     }
+    ],
+    "evidence": {
+     "periods": {
+      "start": "2026-11-01",
+      "end": "2026-11-28",
+      "compStart": "2026-10-04",
+      "compEnd": "2026-10-31",
+      "matureEnd": "2026-11-21",
+      "compMatureEnd": "2026-10-24"
+     },
+     "goal": {
+      "acos": 30,
+      "source": "PROFILE_TARGET"
+     },
+     "bidSource": "TARGET_BID",
+     "bounds": {
+      "minBid": 0.02,
+      "maxBid": null
+     },
+     "biddingStrategy": "Dynamic bids - down only",
+     "placementModifiers": {
+      "Top of Search": 30
+     },
+     "lastBidChange": null
+    },
+    "limitations": [
+     {
+      "key": "One of the compared periods includes a seasonal peak ({{peaks}}); trends may be distorted.",
+      "params": {
+       "peaks": "BLACK_FRIDAY_CYBER_MONDAY"
+      }
+     }
+    ],
+    "reviewAfter": "2026-12-14",
+    "relatedFindingIds": [],
+    "grouped": false,
+    "groupSize": 1,
+    "hiddenItems": 0,
+    "outdated": false,
+    "changes": [],
+    "userState": null
+   },
+   {
+    "id": "WASTED_SPEND-24a9f388df89613a",
+    "fingerprint": "4051b7438c3c6fee",
+    "type": "WASTED_SPEND",
+    "caseId": "A3",
+    "outcome": "SUPPORTED",
+    "entityLevel": "AUTO_TARGET",
+    "priority": "HIGH",
+    "confidence": "MEDIUM",
+    "action": {
+     "kind": "PAUSE_REVIEW"
+    },
+    "title": {
+     "key": "Review pausing this {{entityLabel}}, which spent without orders",
+     "params": {
+      "entityLabel": "AUTO_TARGET"
+     }
+    },
+    "basis": {
+     "key": "{{clicks}} clicks and {{spendMoney}} spend with 0 orders in mature days ({{start}} – {{matureEnd}}); the account converts about {{accountCvrPct}} of clicks.",
+     "params": {
+      "clicks": 180,
+      "spendMoney": 160,
+      "start": "2026-11-01",
+      "matureEnd": "2026-11-21",
+      "accountCvrPct": 7.87
+     }
+    },
+    "nextStep": {
+     "key": "Check the search terms behind it; pause it or lower its bid if they are not relevant.",
+     "params": {}
+    },
+    "defaultNarrative": {
+     "why": {
+      "key": "At the account conversion rate this many clicks would normally have produced orders.",
+      "params": {}
+     },
+     "improve": {
+      "key": "Pausing stops this spend going forward (past spend is not recovered); it may also remove some impressions that help other targets.",
+      "params": {}
+     }
+    },
+    "narrative": {
+     "why": "This spend has not produced orders in the mature days of the window, while the account converts regularly.",
+     "improve": "Stopping it frees budget for targets that convert; past spend is not recovered.",
+     "confidenceRationale": "Sample data for demo mode."
+    },
+    "narrativeSource": "AI",
+    "keyMetrics": [
+     {
+      "key": "spend",
+      "value": 160,
+      "unit": "money"
+     },
+     {
+      "key": "clicks",
+      "value": 180
+     },
+     {
+      "key": "orders",
+      "value": 0
+     }
+    ],
+    "items": [
+     {
+      "role": "TARGET",
+      "location": {
+       "adType": "SP",
+       "adTypeLabel": "Sponsored Products",
+       "campaignId": "800002",
+       "campaignName": "Demo | Yoga Mats | Auto",
+       "adGroupId": "900002",
+       "adGroupName": "Auto all",
+       "entity": "AUTO_TARGET",
+       "targetId": "T-700002",
+       "expression": "loose-match"
+      },
+      "current": {
+       "bid": 0.95,
+       "status": "ENABLED"
+      },
+      "metrics": {
+       "impressions": 15000,
+       "clicks": 180,
+       "spend": 160,
+       "sales": 0,
+       "orders": 0,
+       "acos": null,
+       "roas": 0,
+       "cpc": 0.89,
+       "ctr": 1.2,
+       "cvr": 0
+      },
+      "comparison": {
+       "impressions": 0,
+       "clicks": 0,
+       "spend": 0,
+       "sales": 0,
+       "orders": 0,
+       "acos": null,
+       "roas": null,
+       "cpc": null,
+       "ctr": null,
+       "cvr": null
+      }
+     }
+    ],
+    "evidence": {
+     "periods": {
+      "start": "2026-11-01",
+      "end": "2026-11-28",
+      "compStart": "2026-10-04",
+      "compEnd": "2026-10-31",
+      "matureEnd": "2026-11-21",
+      "compMatureEnd": "2026-10-24"
+     },
+     "goal": {
+      "acos": 30,
+      "source": "PROFILE_TARGET"
+     },
+     "minClicks": 26,
+     "minSpend": 5.62,
+     "accountCvrPct": 7.87,
+     "clicksAssumed": false
+    },
+    "limitations": [
+     {
+      "key": "One of the compared periods includes a seasonal peak ({{peaks}}); trends may be distorted.",
+      "params": {
+       "peaks": "BLACK_FRIDAY_CYBER_MONDAY"
+      }
+     }
+    ],
+    "reviewAfter": null,
+    "relatedFindingIds": [],
+    "grouped": false,
+    "groupSize": 1,
+    "hiddenItems": 0,
+    "outdated": false,
+    "changes": [],
+    "userState": null
+   },
+   {
+    "id": "WASTED_SPEND-35b2af4161a28159",
+    "fingerprint": "6d162f7d95f6cd7f",
+    "type": "WASTED_SPEND",
+    "caseId": "A2",
+    "outcome": "SUPPORTED",
+    "entityLevel": "SEARCH_TERM",
+    "priority": "HIGH",
+    "confidence": "MEDIUM",
+    "action": {
+     "kind": "ADD_NEGATIVE_EXACT",
+     "keyword": "garden kneeling pad",
+     "matchType": "NEGATIVE_EXACT"
+    },
+    "title": {
+     "key": "Add a negative exact keyword for an unrelated search term",
+     "params": {}
+    },
+    "basis": {
+     "key": "{{clicks}} clicks and {{spendMoney}} spend with 0 orders in mature days ({{start}} – {{matureEnd}}).",
+     "params": {
+      "clicks": 52,
+      "spendMoney": 47,
+      "start": "2026-11-01",
+      "matureEnd": "2026-11-21"
+     }
+    },
+    "nextStep": {
+     "key": "Add \"{{query}}\" as a negative exact keyword in this ad group.",
+     "params": {
+      "query": "garden kneeling pad"
+     }
+    },
+    "defaultNarrative": {
+     "why": {
+      "key": "The search shares no words with the advertised products and did not convert.",
+      "params": {}
+     },
+     "improve": {
+      "key": "Stops future spend on this exact search (past spend is not recovered). A negative exact only blocks this exact wording.",
+      "params": {}
+     }
+    },
+    "narrative": {
+     "why": "This spend has not produced orders in the mature days of the window, while the account converts regularly.",
+     "improve": "Stopping it frees budget for targets that convert; past spend is not recovered.",
+     "confidenceRationale": "Sample data for demo mode."
+    },
+    "narrativeSource": "AI",
+    "keyMetrics": [
+     {
+      "key": "spend",
+      "value": 47,
+      "unit": "money"
+     },
+     {
+      "key": "clicks",
+      "value": 52
+     },
+     {
+      "key": "orders",
+      "value": 0
+     }
+    ],
+    "items": [
+     {
+      "role": "SOURCE",
+      "location": {
+       "adType": "SP",
+       "adTypeLabel": "Sponsored Products",
+       "campaignId": "800002",
+       "campaignName": "Demo | Yoga Mats | Auto",
+       "adGroupId": "900002",
+       "adGroupName": "Auto all",
+       "entity": "SEARCH_TERM",
+       "query": "garden kneeling pad",
+       "matchedTargetId": "T-700003",
+       "matchedText": "close-match",
+       "matchedKind": "AUTO",
+       "matchedMatchType": null
+      },
+      "metrics": {
+       "impressions": 1800,
+       "clicks": 52,
+       "spend": 47,
+       "sales": 0,
+       "orders": 0,
+       "acos": null,
+       "roas": 0,
+       "cpc": 0.9,
+       "ctr": 2.89,
+       "cvr": 0
+      },
+      "comparison": {
+       "impressions": 0,
+       "clicks": 0,
+       "spend": 0,
+       "sales": 0,
+       "orders": 0,
+       "acos": null,
+       "roas": null,
+       "cpc": null,
+       "ctr": null,
+       "cvr": null
+      }
+     }
+    ],
+    "evidence": {
+     "periods": {
+      "start": "2026-11-01",
+      "end": "2026-11-28",
+      "compStart": "2026-10-04",
+      "compEnd": "2026-10-31",
+      "matureEnd": "2026-11-21",
+      "compMatureEnd": "2026-10-24"
+     },
+     "goal": {
+      "acos": 30,
+      "source": "PROFILE_TARGET"
+     },
+     "minClicks": 26,
+     "minSpend": 5.62,
+     "accountCvrPct": 7.87,
+     "titleOverlapPct": 0,
+     "sourceTargetId": "T-700003"
+    },
+    "limitations": [
+     {
+      "key": "Negatives added directly in Amazon Ads are not visible here; check the existing negatives before adding one.",
+      "params": {}
+     },
+     {
+      "key": "One of the compared periods includes a seasonal peak ({{peaks}}); trends may be distorted.",
+      "params": {
+       "peaks": "BLACK_FRIDAY_CYBER_MONDAY"
+      }
+     }
+    ],
+    "reviewAfter": null,
+    "relatedFindingIds": [],
+    "grouped": false,
+    "groupSize": 1,
+    "hiddenItems": 0,
+    "outdated": false,
+    "changes": [],
+    "userState": null
+   }
+  ],
+  "running": null,
+  "lastFailure": null,
+  "newDataAvailable": false,
+  "demo": true
+ },
+ "preflight": {
+  "profile": {
+   "profileId": 99999901,
+   "name": "Demo Store (US)",
+   "countryCode": "US",
+   "marketplaceId": "ATVPDKIKX0DER",
+   "currencyCode": "USD",
+   "timezone": "America/Los_Angeles",
+   "type": "seller"
+  },
+  "periods": {
+   "start": "2026-11-01",
+   "end": "2026-11-28",
+   "compStart": "2026-10-04",
+   "compEnd": "2026-10-31",
+   "matureEnd": {
+    "SP": "2026-11-21",
+    "SB": "2026-11-14",
+    "SD": "2026-11-14"
+   },
+   "stale": false,
+   "dataAgeDays": 1
+  },
+  "latestDataDates": {
+   "SP": "2026-11-28"
+  },
+  "hasData": true,
+  "billing": {
+   "source": "AI_CREDITS",
+   "provider": "anthropic",
+   "model": "claude-haiku-5-5",
+   "enforcementEnabled": true,
+   "estimate": {
+    "maxCredits": 20,
+    "maxInputTokens": 14000,
+    "maxOutputTokens": 4000,
+    "note": "HOLD_THEN_ACTUAL"
+   },
+   "walletAvailable": 2064.5
+  },
+  "running": null,
+  "preflightToken": "signed-token",
+  "demo": false
+ }
+}

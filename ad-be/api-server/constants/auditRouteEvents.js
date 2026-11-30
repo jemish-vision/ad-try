@@ -192,6 +192,10 @@ const modules = {
     "/remove": "AI_KEY_REMOVED",
     "/settings": "AI_KEY_SETTINGS_UPDATED",
   },
+  "ad-advisor": {
+    "/generate": "AI_ADVISOR_INSIGHTS_GENERATED",
+    "/feedback": "AI_ADVISOR_FINDING_FEEDBACK",
+  },
   "support": { "/closeSupportTicket": "SUPPORT_TICKET_CLOSED" },
   "asana": { "/assignSupportUser": "SUPPORT_ASSIGNMENT_UPDATED", "/addWebhook": "ASANA_WEBHOOK_CONFIGURATION_UPDATED" },
   "columns": { "/updateColumns": "TABLE_COLUMNS_UPDATED", "/updateChartSettings": "CHART_SETTINGS_UPDATED" },

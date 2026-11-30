@@ -7,8 +7,8 @@
 const { monthPeriod } = require('./aiCredit.service');
 
 const MONTHLY = 1000;
-const FEATURES = ['AI_ASSISTANT', 'LISTING_OPTIMIZATION', 'APLUS_CONTENT', 'LISTING_GENERATION', 'CAMPAIGN_ANALYSIS'];
-const MODELS = { AI_ASSISTANT: ['claude-haiku-5-5'], LISTING_OPTIMIZATION: ['gemini-3.8-flash', 'gpt-4o-mini'], APLUS_CONTENT: ['gemini-3.8-flash', 'gemini-3-pro-image-preview'], LISTING_GENERATION: ['gpt-4o-mini'], CAMPAIGN_ANALYSIS: ['gemini-3.8-flash'] };
+const FEATURES = ['AI_ASSISTANT', 'LISTING_OPTIMIZATION', 'APLUS_CONTENT', 'LISTING_GENERATION', 'CAMPAIGN_ANALYSIS', 'AD_ADVISOR'];
+const MODELS = { AI_ASSISTANT: ['claude-haiku-5-5'], LISTING_OPTIMIZATION: ['gemini-3.8-flash', 'gpt-4o-mini'], APLUS_CONTENT: ['gemini-3.8-flash', 'gemini-3-pro-image-preview'], LISTING_GENERATION: ['gpt-4o-mini'], CAMPAIGN_ANALYSIS: ['gemini-3.8-flash'], AD_ADVISOR: ['claude-haiku-5-5'] };
 const USERS = [
   { _id: '000000000000000000000d01', name: 'Demo Owner' },
   { _id: '000000000000000000000d02', name: 'Demo Analyst' },
@@ -93,7 +93,7 @@ function summary(now = new Date()) {
     byDay: [...dayMap.values()].sort((a, b) => (a.date < b.date ? -1 : 1)),
     enforcementEnabled: true,
     rates: { inputCreditsPer1K: 1, outputCreditsPer1K: 4, creditsPerImage: 10 },
-    featureReserves: { AI_ASSISTANT: 20, LISTING_OPTIMIZATION: 25, LISTING_GENERATION: 15, APLUS_CONTENT: 20, CAMPAIGN_ANALYSIS: 15 },
+    featureReserves: { AI_ASSISTANT: 20, LISTING_OPTIMIZATION: 25, LISTING_GENERATION: 15, APLUS_CONTENT: 20, CAMPAIGN_ANALYSIS: 15, AD_ADVISOR: 20 },
     usageLogRetentionDays: 90,
     isDemo: true,
   };

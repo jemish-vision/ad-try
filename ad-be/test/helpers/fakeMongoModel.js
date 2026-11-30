@@ -7,7 +7,8 @@
  * separate MongoDB commands would. Supports what the AI credit code uses:
  * create, findOne, findById, find (sort/skip/limit/select), countDocuments,
  * findOneAndUpdate / updateOne / updateMany ($set, $inc, $push incl. $each, $min, $max, $setOnInsert, upsert, new,
- * pipeline $set/$unset), deleteOne, deleteMany, unique indexes.
+ * pipeline $set/$unset), deleteOne, deleteMany, exists, findOneAndDelete, unique indexes
+ * (an index can be partial: { keys: [...], partial: { field: value } }).
  */
 const mongoose = require('mongoose');
 
@@ -111,9 +112,12 @@ function query(run) {
 function createFakeModel(name, { unique = [], defaults = {} } = {}) {
   const docs = [];
   const checkUnique = (doc, except = null) => {
-    for (const keys of unique) {
+    for (const idx of unique) {
+      const keys = Array.isArray(idx) ? idx : idx.keys;
+      const partial = Array.isArray(idx) ? null : idx.partial;
       if (keys.every((k) => get(doc, k) == null)) continue;
-      const clash = docs.find((d) => d !== except && keys.every((k) => eq(get(d, k), get(doc, k))));
+      if (partial && !matches(doc, partial)) continue;
+      const clash = docs.find((d) => d !== except && (!partial || matches(d, partial)) && keys.every((k) => eq(get(d, k), get(doc, k))));
       if (clash) {
         const err = new Error(`E11000 duplicate key error collection: ${name} index: ${keys.join('_')}`);
         err.code = 11000;
@@ -137,10 +141,14 @@ function createFakeModel(name, { unique = [], defaults = {} } = {}) {
       await tick();
       return clone(insert(data));
     },
-    findOne: (filter) => query(async () => {
+    findOne: (filter) => query(async (state) => {
       await tick();
-      const d = docs.find((x) => matches(x, filter));
-      return d ? clone(d) : null;
+      let rows = docs.filter((x) => matches(x, filter));
+      if (state.sort) {
+        const [[k, dir]] = Object.entries(state.sort);
+        rows = rows.slice().sort((a, b) => (scalar(get(a, k)) > scalar(get(b, k)) ? dir : scalar(get(a, k)) < scalar(get(b, k)) ? -dir : 0));
+      }
+      return rows[0] ? clone(rows[0]) : null;
     }),
     findById: (id) => model.findOne({ _id: id }),
     find: (filter = {}) => query(async (state) => {
@@ -172,13 +180,32 @@ function createFakeModel(name, { unique = [], defaults = {} } = {}) {
       Object.assign(d, after, { updatedAt: new Date() });
       return clone(opts.new ? d : before);
     }),
-    async updateOne(filter, update) {
+    async updateOne(filter, update, opts = {}) {
       await tick();
       const d = docs.find((x) => matches(x, filter));
-      if (!d) return { matchedCount: 0, modifiedCount: 0 };
-      Object.assign(d, applyUpdate(clone(d), update), { updatedAt: new Date() });
+      if (!d) {
+        if (!opts.upsert) return { matchedCount: 0, modifiedCount: 0 };
+        const base = Object.fromEntries(Object.entries(filter).filter(([, v]) => v === null || typeof v !== 'object' || v instanceof Date || v instanceof mongoose.Types.ObjectId));
+        insert(applyUpdate({ ...base }, update, true));
+        return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1 };
+      }
+      const after = applyUpdate(clone(d), update);
+      checkUnique(after, d);
+      Object.assign(d, after, { updatedAt: new Date() });
       return { matchedCount: 1, modifiedCount: 1 };
     },
+    async exists(filter) {
+      await tick();
+      const d = docs.find((x) => matches(x, filter));
+      return d ? { _id: d._id } : null;
+    },
+    findOneAndDelete: (filter) => query(async () => {
+      await tick();
+      const i = docs.findIndex((x) => matches(x, filter));
+      if (i < 0) return null;
+      const [d] = docs.splice(i, 1);
+      return clone(d);
+    }),
     async updateMany(filter, update) {
       await tick();
       const hits = docs.filter((x) => matches(x, filter));

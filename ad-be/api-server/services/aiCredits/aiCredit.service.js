@@ -34,6 +34,8 @@ const FEATURES = Object.freeze({
   // A+ text; generated images are held on top of this (creditsPerImage each)
   APLUS_CONTENT: { key: 'APLUS_CONTENT', label: 'A+ Content', reserve: 20 },
   CAMPAIGN_ANALYSIS: { key: 'CAMPAIGN_ANALYSIS', label: 'Campaign AI Analysis', reserve: 15 },
+  // Dashboard AI Advertising Advisor: one bounded model call per generation (see services/adAdvisor)
+  AD_ADVISOR: { key: 'AD_ADVISOR', label: 'AI Advertising Advisor', reserve: 20 },
 });
 
 const DEFAULT_SETTINGS = Object.freeze({
@@ -108,6 +110,9 @@ function dynamicReservePlans(feature) {
       return [[{ model: process.env.GEMINI_TEXT_MODEL || 'gemini-3.8-flash', inputTokens: 6000, outputTokens: 5000 }]];
     case 'CAMPAIGN_ANALYSIS':
       return ['gemini-3.8-flash', 'gpt-4o-mini'].map(model => [{ model, inputTokens: 15000, outputTokens: 3000 }]);
+    case 'AD_ADVISOR':
+      // bounded by the advisor's own input/output token limits (advisorConfig.js)
+      return [[{ model: activeAssistantModel(), inputTokens: 16000, outputTokens: 4000 }]];
     default:
       return [];
   }

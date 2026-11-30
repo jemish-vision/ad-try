@@ -33,6 +33,7 @@ function featureProviders() {
     LISTING_GENERATION: ['openai'],
     APLUS_CONTENT: ['gemini'],
     CAMPAIGN_ANALYSIS: ['openai', 'gemini'], // the one chosen for the analysis
+    AD_ADVISOR: PROVIDERS[assistant] ? [assistant] : ['anthropic'], // same provider as the AI Assistant
   };
 }
 
