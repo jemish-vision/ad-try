@@ -8,7 +8,7 @@ import AiAdvisorCard from "./AiAdvisorCard";
 import AiAdvisorPreflight from "./AiAdvisorPreflight";
 import { makeFormatters, TYPE_LABELS, AD_TYPE_LABELS } from "./aiAdvisorText";
 
-const INITIAL_CARDS = 5;
+const INITIAL_CARDS = 3;
 const PRI = { HIGH: 3, MEDIUM: 2, LOW: 1 };
 const ERRORS = {
   PROFILE_NOT_ALLOWED: "You don't have access to AI insights for this profile.",
@@ -145,7 +145,7 @@ export default function AiAdvisorSection({ profileId, currencyCode }) {
           <Sparkles className="w-4 h-4 text-[#2374F2]" aria-hidden="true" />{t("AI Advertising Advisor")}
           {demo && <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">{t("Demo data")}</span>}
         </h3>
-        <p className="m-0 mt-0.5 text-[12px] text-slate-500 dark:text-slate-400">{t("Specific next steps for wasted spend, underperforming campaigns, budgets, bids and winning keywords. Suggestions only: nothing is changed in Amazon Ads.")}</p>
+        <p className="m-0 mt-0.5 text-[12px] text-slate-500 dark:text-slate-400">{t("Suggestions only: nothing is changed in Amazon Ads.")}</p>
       </div>
       <button type="button" id="ai-advisor-generate" onClick={openDialog} disabled={!profileId || loading || Boolean(data?.running) || loadError === "PROFILE_NOT_ALLOWED"} data-demo-block
         className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-[12.5px] font-semibold text-white bg-[#2374F2] hover:bg-[#1b63d6] disabled:opacity-50">
@@ -185,11 +185,9 @@ export default function AiAdvisorSection({ profileId, currencyCode }) {
     body = (
       <div className="p-4 space-y-3">
         <div id="ai-advisor-meta" data-testid="ai-advisor-meta" className="flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-slate-500 dark:text-slate-400">
-          <span>{t("Profile")}: <b className="text-slate-700 dark:text-slate-200">{run.profile?.name || run.profile?.profileId || "—"}</b>{run.profile?.countryCode ? ` · ${run.profile.countryCode}` : ""}</span>
-          <span>{t("Analysis period")}: <b className="text-slate-700 dark:text-slate-200">{fmt.date(run.periods?.start)} – {fmt.date(run.periods?.end)}</b></span>
-          <span>{t("Compared with")}: {fmt.date(run.periods?.compStart)} – {fmt.date(run.periods?.compEnd)}</span>
+          <span><b className="text-slate-700 dark:text-slate-200">{run.profile?.name || run.profile?.profileId || "—"}</b>{run.profile?.countryCode ? ` · ${run.profile.countryCode}` : ""}</span>
+          <span title={`${t("Compared with")}: ${fmt.date(run.periods?.compStart)} – ${fmt.date(run.periods?.compEnd)}`}>{t("Analysis period")}: {fmt.date(run.periods?.start)} – {fmt.date(run.periods?.end)}</span>
           <span className="inline-flex items-center gap-1"><Clock className="w-3 h-3" aria-hidden="true" />{t("Last analyzed")}: {fmt.dateTime(run.completedAt)}</span>
-          {run.billing && <span>{run.billing.source === "OWN_KEY" ? t("Billed to your own API key") : t("Billed to AI credits")}</span>}
         </div>
         {data.newDataAvailable && <div className="flex items-start gap-2 rounded-lg border border-sky-200 dark:border-sky-800/40 bg-sky-50/70 dark:bg-sky-950/30 px-3 py-2 text-[12px] text-sky-800 dark:text-sky-200" id="ai-advisor-stale"><Info className="w-4 h-4 shrink-0" aria-hidden="true" />{t("New report data has arrived since this analysis. These insights may be out of date; refresh them when you're ready.")}</div>}
         {run.partial && <div className="flex items-start gap-2 rounded-lg border border-amber-200 dark:border-amber-800/40 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[12px] text-amber-800 dark:text-amber-200"><AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />{t("Partial analysis: {{reasons}}.", { reasons: (run.partialReasons || []).map((r) => t(PARTIAL_REASONS[r] || r)).join("; ") })}</div>}
@@ -203,7 +201,7 @@ export default function AiAdvisorSection({ profileId, currencyCode }) {
             <p className="m-0 mt-1 text-[12.5px] text-slate-500 dark:text-slate-400">{t("The checks below found nothing specific enough to act on for this period.")}</p>
           </div>
         ) : (
-          <div id="ai-advisor-cards" className="cq space-y-3">
+          <div id="ai-advisor-cards" className="cq space-y-2">
             {shown.map((f) => (
               <div key={f.id}>
                 <AiAdvisorCard finding={f} fmt={fmt} onFeedback={feedback} busy={busy} demo={demo} highlight={highlight === f.id} />

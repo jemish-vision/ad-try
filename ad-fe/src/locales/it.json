@@ -8773,9 +8773,7 @@
   "Sponsored Brands/Display campaigns are often run for awareness; no campaign goal is recorded, so judge ACOS against its purpose.": "Le campagne Sponsored Brands/Display vengono spesso gestite per la notorietà; non è registrato alcun obiettivo di campagna, quindi valuta l'ACOS in base al suo scopo.",
   "Delivery fell while the campaign ran out of budget on {{days}} days: see the budget finding for this campaign.": "La distribuzione è calata mentre la campagna ha esaurito il budget per {{days}} giorni: vedi l'evidenza sul budget per questa campagna.",
   "Delivery fell without a recorded budget limit: check bids, the status of ad groups and targets, and product eligibility before changing the budget.": "La distribuzione è calata senza un limite di budget registrato: controlla offerte, stato dei gruppi di annunci e dei target e idoneità dei prodotti prima di modificare il budget.",
-  "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors below.": "La conversione è calata: controlla prezzo, scorte, recensioni e pagina prodotto dei prodotti pubblicizzati, partendo dai maggiori contributori qui sotto.",
   "CPC rose without more clicks: review the bids on the largest contributors and any recent bid or placement changes.": "Il CPC è aumentato senza più clic: rivedi le offerte dei maggiori contributori e le eventuali recenti modifiche a offerte o posizionamenti.",
-  "Review the largest contributors below; their bid and search-term findings are linked where they exist.": "Rivedi i maggiori contributori qui sotto; le relative evidenze su offerte e termini di ricerca sono collegate quando esistono.",
   "Campaign performance worsened: {{flags}}": "Le prestazioni della campagna sono peggiorate: {{flags}}",
   "Compared {{start}} – {{end}} with {{compStart}} – {{compEnd}} (same weekdays); conversion and ACOS use mature days only.": "Confronto di {{start}} – {{end}} con {{compStart}} – {{compEnd}} (stessi giorni della settimana); conversione e ACOS usano solo i giorni maturi.",
   "The campaign is getting less for its spend than in the previous period.": "La campagna ottiene meno per la sua spesa rispetto al periodo precedente.",
@@ -8890,7 +8888,6 @@
   "Continue and generate": "Continua e genera",
   "AI insights updated": "Analisi IA aggiornate",
   "AI Advertising Advisor": "Consulente pubblicitario IA",
-  "Specific next steps for wasted spend, underperforming campaigns, budgets, bids and winning keywords. Suggestions only: nothing is changed in Amazon Ads.": "Prossimi passi concreti per spesa sprecata, campagne con prestazioni insufficienti, budget, offerte e parole chiave vincenti. Solo suggerimenti: in Amazon Ads non viene modificato nulla.",
   "Try again": "Riprova",
   "Insights are being generated for this profile...": "Le analisi per questo profilo sono in corso di generazione...",
   "No AI insights yet for this profile": "Ancora nessuna analisi IA per questo profilo",
@@ -8986,5 +8983,13 @@
   "profile target": "obiettivo del profilo",
   "account average (no target set)": "media dell'account (nessun obiettivo impostato)",
   "Saved insights could not be loaded.": "Impossibile caricare le analisi salvate.",
-  "These details were already used for a generation. Review them again to generate once more.": "Questi dettagli sono già stati usati per una generazione. Rivedili per generare di nuovo."
+  "These details were already used for a generation. Review them again to generate once more.": "Questi dettagli sono già stati usati per una generazione. Rivedili per generare di nuovo.",
+  "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors listed in Details.": "La conversione è calata: controlla prezzo, scorte, recensioni e pagina prodotto dei prodotti pubblicizzati, partendo dai principali responsabili elencati in Dettagli.",
+  "Review the largest contributors listed in Details; their bid and search-term findings are linked where they exist.": "Esamina i principali responsabili elencati in Dettagli; i relativi suggerimenti su offerte e termini di ricerca sono collegati quando presenti.",
+  "Hide details": "Nascondi dettagli",
+  "{{count}} items": "{{count}} elementi",
+  "Donor": "Cedente",
+  "Receiver": "Ricevente",
+  "Next step:": "Passo successivo:",
+  "Suggestions only: nothing is changed in Amazon Ads.": "Solo suggerimenti: in Amazon Ads non viene modificato nulla."
 }

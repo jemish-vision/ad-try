@@ -8774,9 +8774,7 @@
   "Sponsored Brands/Display campaigns are often run for awareness; no campaign goal is recorded, so judge ACOS against its purpose.": "Las campañas de Sponsored Brands/Display suelen usarse para notoriedad; no hay un objetivo de campaña registrado, así que valora el ACOS según su finalidad.",
   "Delivery fell while the campaign ran out of budget on {{days}} days: see the budget finding for this campaign.": "La entrega cayó mientras la campaña agotó el presupuesto durante {{days}} días: consulta la conclusión de presupuesto de esta campaña.",
   "Delivery fell without a recorded budget limit: check bids, the status of ad groups and targets, and product eligibility before changing the budget.": "La entrega cayó sin un límite de presupuesto registrado: revisa las pujas, el estado de los grupos de anuncios y objetivos, y la elegibilidad de los productos antes de cambiar el presupuesto.",
-  "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors below.": "La conversión cayó: revisa el precio, el stock, las reseñas y la página de producto de los productos anunciados, empezando por los mayores contribuyentes de abajo.",
   "CPC rose without more clicks: review the bids on the largest contributors and any recent bid or placement changes.": "El CPC subió sin más clics: revisa las pujas de los mayores contribuyentes y cualquier cambio reciente de pujas o ubicaciones.",
-  "Review the largest contributors below; their bid and search-term findings are linked where they exist.": "Revisa los mayores contribuyentes de abajo; sus conclusiones de pujas y términos de búsqueda están enlazadas cuando existen.",
   "Campaign performance worsened: {{flags}}": "El rendimiento de la campaña empeoró: {{flags}}",
   "Compared {{start}} – {{end}} with {{compStart}} – {{compEnd}} (same weekdays); conversion and ACOS use mature days only.": "Se compararon {{start}} – {{end}} con {{compStart}} – {{compEnd}} (mismos días de la semana); la conversión y el ACOS usan solo días maduros.",
   "The campaign is getting less for its spend than in the previous period.": "La campaña obtiene menos por su gasto que en el período anterior.",
@@ -8891,7 +8889,6 @@
   "Continue and generate": "Continuar y generar",
   "AI insights updated": "Conclusiones de IA actualizadas",
   "AI Advertising Advisor": "Asesor publicitario de IA",
-  "Specific next steps for wasted spend, underperforming campaigns, budgets, bids and winning keywords. Suggestions only: nothing is changed in Amazon Ads.": "Próximos pasos concretos para el gasto desperdiciado, las campañas con bajo rendimiento, los presupuestos, las pujas y las palabras clave ganadoras. Solo sugerencias: no se cambia nada en Amazon Ads.",
   "Try again": "Reintentar",
   "Insights are being generated for this profile...": "Se están generando conclusiones para este perfil...",
   "No AI insights yet for this profile": "Aún no hay conclusiones de IA para este perfil",
@@ -8987,5 +8984,13 @@
   "profile target": "objetivo del perfil",
   "account average (no target set)": "promedio de la cuenta (sin objetivo definido)",
   "Saved insights could not be loaded.": "No se pudieron cargar los análisis guardados.",
-  "These details were already used for a generation. Review them again to generate once more.": "Estos datos ya se usaron para una generación. Revísalos de nuevo para generar otra vez."
+  "These details were already used for a generation. Review them again to generate once more.": "Estos datos ya se usaron para una generación. Revísalos de nuevo para generar otra vez.",
+  "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors listed in Details.": "La conversión bajó: revisa el precio, el stock, las reseñas y la página de los productos anunciados, empezando por los mayores contribuyentes indicados en Detalles.",
+  "Review the largest contributors listed in Details; their bid and search-term findings are linked where they exist.": "Revisa los mayores contribuyentes indicados en Detalles; sus hallazgos de puja y de términos de búsqueda están enlazados cuando existen.",
+  "Hide details": "Ocultar detalles",
+  "{{count}} items": "{{count}} elementos",
+  "Donor": "Donante",
+  "Receiver": "Receptor",
+  "Next step:": "Siguiente paso:",
+  "Suggestions only: nothing is changed in Amazon Ads.": "Solo sugerencias: no se cambia nada en Amazon Ads."
 }

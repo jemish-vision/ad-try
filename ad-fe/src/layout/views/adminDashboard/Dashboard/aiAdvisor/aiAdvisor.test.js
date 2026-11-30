@@ -36,9 +36,9 @@ beforeEach(() => {
 });
 
 describe("saved insights (no AI on load)", () => {
-  test("loads saved cards only: no preflight, no generation; 5 cards first, View all for the rest", async () => {
+  test("loads saved cards only: no preflight, no generation; 3 cards first, View all for the rest", async () => {
     renderSection();
-    await waitFor(() => expect(cards()).toHaveLength(5));
+    await waitFor(() => expect(cards()).toHaveLength(3));
     expect(Api.ApiAdvisorLatest).toHaveBeenCalledTimes(1);
     expect(Api.ApiAdvisorLatest).toHaveBeenCalledWith({ profileId: 99999901 });
     expect(Api.ApiAdvisorPreflight).not.toHaveBeenCalled();
@@ -46,25 +46,42 @@ describe("saved insights (no AI on load)", () => {
     fireEvent.click(screen.getByRole("button", { name: "View all (6)" }));
     expect(cards()).toHaveLength(6);
     // expanding evidence and toggling lists never generates
-    fireEvent.click(within(cards()[0]).getByRole("button", { name: "Evidence" }));
+    fireEvent.click(within(cards()[0]).getByRole("button", { name: "Details" }));
     expect(Api.ApiAdvisorGenerate).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Refresh AI insights" })).toBeInTheDocument();
+  });
+
+  test("compact card: title, where (one line), at most 3 metrics and the next step; the rest only in Details", async () => {
+    renderSection();
+    await waitFor(() => expect(cards().length).toBeGreaterThan(0));
+    const card = cards().find((c) => c.textContent.includes("Move daily budget"));
+    expect(within(card).getByTestId("ai-advisor-where")).toHaveTextContent("Donor: Demo | Yoga Mats | Auto $60.00 → $57.00 · Receiver: Demo | Yoga Blocks | Exact $15.00 → $18.00");
+    expect(card).toHaveTextContent("Next step:");
+    expect(card).toHaveTextContent("Budget moved $3.00");
+    expect(card).not.toHaveTextContent("Out-of-budget days"); // 4th metric only in Details
+    for (const hidden of ["Based on:", "Why it matters:", "What may improve:"]) expect(within(card).queryByText(hidden)).not.toBeInTheDocument();
+    expect(within(card).queryByRole("region", { name: "Where to make this change" })).not.toBeInTheDocument();
+    fireEvent.click(within(card).getByRole("button", { name: "Details" }));
+    expect(within(card).getByText("Why it matters:")).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Hide details" })).toBeInTheDocument();
+    const kw = cards().find((c) => c.textContent.includes("Add a converting search term"));
+    expect(within(kw).getByTestId("ai-advisor-where")).toHaveTextContent('SP › Demo | Yoga Mats | Auto › Auto all › "non slip yoga mat for hot yoga" → Demo | Yoga Mats | Exact › Mats exact');
   });
 
   test("header shows profile, marketplace, analysis and comparison periods and last analyzed time", async () => {
     renderSection();
     const box = await screen.findByTestId("ai-advisor-meta");
     expect(box).toHaveTextContent("Demo Store (US) · US");
-    expect(box).toHaveTextContent(/Compared with/);
+    expect(box).toHaveTextContent(/Analysis period/);
     expect(box).toHaveTextContent(/Last analyzed/);
-    expect(box).toHaveTextContent("Billed to AI credits");
   });
 
   test("budget card: donor and receiver separately, current and proposed budgets, total unchanged, all five sections", async () => {
     renderSection();
     await waitFor(() => expect(cards().length).toBeGreaterThan(0));
     const card = cards().find((c) => c.textContent.includes("Move daily budget"));
-    const where = within(card).getByLabelText("Where to make this change");
+    fireEvent.click(within(card).getByRole("button", { name: "Details" }));
+    const where = within(card).getByRole("region", { name: "Where to make this change" });
     expect(where).toHaveTextContent("Donor: lower this budget");
     expect(where).toHaveTextContent("Receiver: raise this budget");
     expect(where).toHaveTextContent("Demo | Yoga Mats | Auto");
@@ -80,7 +97,8 @@ describe("saved insights (no AI on load)", () => {
     await waitFor(() => expect(cards().length).toBeGreaterThan(0));
     fireEvent.click(screen.getByRole("button", { name: "View all (6)" }));
     const card = cards().find((c) => c.textContent.includes("Lower a bid"));
-    const where = within(card).getByLabelText("Where to make this change");
+    fireEvent.click(within(card).getByRole("button", { name: "Details" }));
+    const where = within(card).getByRole("region", { name: "Where to make this change" });
     for (const text of ["Sponsored Products", "Demo | Yoga Mats | Exact", "Mats exact", "yoga mat thick", "Exact", "Keyword/target bid", "$1.25"]) expect(where).toHaveTextContent(text);
     expect(where).toHaveTextContent(/Proposed bid/);
   });
@@ -90,7 +108,8 @@ describe("saved insights (no AI on load)", () => {
     await waitFor(() => expect(cards().length).toBeGreaterThan(0));
     fireEvent.click(screen.getByRole("button", { name: "View all (6)" }));
     const card = cards().find((c) => c.textContent.includes("garden kneeling pad") && c.textContent.includes("negative"));
-    const where = within(card).getByLabelText("Where to make this change");
+    fireEvent.click(within(card).getByRole("button", { name: "Details" }));
+    const where = within(card).getByRole("region", { name: "Where to make this change" });
     expect(where).toHaveTextContent("garden kneeling pad");
     expect(where).toHaveTextContent("Auto all");
     expect(where).toHaveTextContent("close-match");
@@ -103,7 +122,7 @@ describe("saved insights (no AI on load)", () => {
     renderSection();
     await waitFor(() => expect(cards().length).toBeGreaterThan(0));
     const card = cards()[0];
-    fireEvent.click(within(card).getByRole("button", { name: "Evidence" }));
+    fireEvent.click(within(card).getByRole("button", { name: "Details" }));
     expect(card).toHaveTextContent("Analysis period");
     expect(card).toHaveTextContent("Orders and ACOS counted until (attribution settled)");
     expect(card).toHaveTextContent("30% · profile target");
@@ -123,6 +142,7 @@ describe("saved insights (no AI on load)", () => {
     expect(screen.getByText(/only the 5,000 keywords\/targets with the most spend were checked/)).toBeInTheDocument();
     expect(screen.getByText(/The last refresh did not finish \(TIMED_OUT\)/)).toBeInTheDocument();
     expect(screen.getByTestId("ai-advisor-outdated")).toBeInTheDocument();
+    fireEvent.click(within(cards()[0]).getByRole("button", { name: "Details" }));
     expect(cards()[0]).toHaveTextContent("budget $60.00 → $75.00");
   });
 
@@ -261,7 +281,7 @@ describe("manual generation with usage details first", () => {
     fireEvent.click(await within(dialog).findByRole("button", { name: "Cancel generation" }));
     expect(seenSignal.aborted).toBe(true);
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    expect(cards().length).toBe(5);
+    expect(cards().length).toBe(3);
   });
 
   test("out of credits and own-key errors use the shared messages", async () => {
@@ -276,7 +296,7 @@ describe("manual generation with usage details first", () => {
 describe("feedback", () => {
   test("dismiss with a reason hides the card (listed under Show dismissed); restore brings it back", async () => {
     renderSection();
-    await waitFor(() => expect(cards()).toHaveLength(5));
+    await waitFor(() => expect(cards()).toHaveLength(3));
     const card = cards()[0];
     const title = within(card).getByRole("heading").textContent;
     fireEvent.click(within(card).getByRole("button", { name: "Dismiss" }));
@@ -294,7 +314,7 @@ describe("feedback", () => {
 
   test("mark reviewed", async () => {
     renderSection();
-    await waitFor(() => expect(cards()).toHaveLength(5));
+    await waitFor(() => expect(cards()).toHaveLength(3));
     fireEvent.click(within(cards()[1]).getByRole("button", { name: "Mark reviewed" }));
     await waitFor(() => expect(within(cards()[1]).getByText("Reviewed")).toBeInTheDocument());
     expect(Api.ApiAdvisorFeedback).toHaveBeenCalledWith(expect.objectContaining({ action: "REVIEWED" }));

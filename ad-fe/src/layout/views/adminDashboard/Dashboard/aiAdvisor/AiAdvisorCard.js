@@ -3,17 +3,14 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ChevronDown, ChevronUp, MapPin, AlertTriangle, CheckCircle2, XCircle, RotateCcw, ExternalLink, Copy, Sparkles, ListChecks } from "lucide-react";
 import {
-  TYPE_LABELS, PRIORITY_LABELS, CONFIDENCE_LABELS, LEVEL_LABELS, TARGET_TYPE_LABELS, MATCH_LABELS, BID_SOURCE_LABELS,
-  AD_TYPE_LABELS, METRIC_LABELS, DISMISS_REASONS, msg, formatMetric, navigationFor,
+  TYPE_LABELS, PRIORITY_LABELS, CONFIDENCE_LABELS, TARGET_TYPE_LABELS, MATCH_LABELS, BID_SOURCE_LABELS,
+  AD_TYPE_LABELS, METRIC_LABELS, DISMISS_REASONS, msg, formatMetric, navigationFor, whereSummary,
 } from "./aiAdvisorText";
 
-const PRIORITY_CLS = {
-  HIGH: "text-rose-700 bg-rose-50 dark:text-rose-300 dark:bg-rose-950/40",
-  MEDIUM: "text-amber-700 bg-amber-50 dark:text-amber-300 dark:bg-amber-950/40",
-  LOW: "text-slate-600 bg-slate-100 dark:text-slate-300 dark:bg-white/[0.06]",
-};
 const STATUS_LABELS = { ENABLED: "Enabled", PAUSED: "Paused", ARCHIVED: "Archived" };
+const PRIORITY_DOT = { HIGH: "bg-rose-500", MEDIUM: "bg-amber-400", LOW: "bg-slate-300 dark:bg-slate-500" };
 const chip = "inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold whitespace-nowrap";
+const btnSm = "h-7 px-2 rounded-md text-[11.5px] font-semibold inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors disabled:opacity-50";
 const btn = "h-8 px-2.5 rounded-lg text-[12px] font-semibold inline-flex items-center gap-1.5 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/[0.04] transition-colors disabled:opacity-50";
 
 function Field({ label, value }) {
@@ -115,96 +112,68 @@ export default function AiAdvisorCard({ finding, fmt, onFeedback, busy, demo, hi
   const id = `ai-advisor-finding-${f.id}`;
   const changeValue = (v) => (typeof v === "number" ? fmt.money(v) : t(STATUS_LABELS[String(v || "").toUpperCase()] || String(v || "—")));
 
+  const metricLine = (f.keyMetrics || []).slice(0, 3);
+  const firstLink = links[0];
+
   return (
     <article id={id} data-testid="ai-advisor-card" aria-labelledby={`${id}-title`}
-      className={`rounded-xl border px-4 py-3.5 bg-white/60 dark:bg-white/[0.02] transition-shadow ${highlight ? "ring-2 ring-sky-400" : ""} ${state === "DISMISSED" ? "opacity-60 border-slate-200 dark:border-white/[0.06]" : "border-slate-200/80 dark:border-white/[0.08]"}`}>
-      <div className="flex flex-wrap items-center gap-1.5 mb-1.5">
-        <span className={`${chip} ${PRIORITY_CLS[f.priority] || PRIORITY_CLS.MEDIUM}`}>{t(PRIORITY_LABELS[f.priority] || f.priority)}</span>
-        <span className={`${chip} text-sky-700 bg-sky-50 dark:text-sky-300 dark:bg-sky-950/40`}>{t(TYPE_LABELS[f.type] || f.type)}</span>
-        <span className={`${chip} text-slate-600 bg-slate-100 dark:text-slate-300 dark:bg-white/[0.06]`}>{t(LEVEL_LABELS[f.entityLevel] || f.entityLevel)}</span>
-        {f.outcome === "NEEDS_INVESTIGATION" && <span className={`${chip} text-violet-700 bg-violet-50 dark:text-violet-300 dark:bg-violet-950/40`}>{t("Investigate")}</span>}
-        {f.outdated && <span className={`${chip} text-amber-800 bg-amber-100 dark:text-amber-200 dark:bg-amber-900/40`} data-testid="ai-advisor-outdated"><AlertTriangle className="w-3 h-3 mr-1" aria-hidden="true" />{t("Values changed since analysis")}</span>}
-        {state === "REVIEWED" && <span className={`${chip} text-emerald-700 bg-emerald-50 dark:text-emerald-300 dark:bg-emerald-950/40`}>{t("Reviewed")}</span>}
-        {state === "DISMISSED" && <span className={`${chip} text-slate-600 bg-slate-100 dark:text-slate-300 dark:bg-white/[0.06]`}>{t("Dismissed")}{f.userState?.reason ? `: ${t(DISMISS_REASONS[f.userState.reason] || f.userState.reason)}` : ""}</span>}
-      </div>
-      <h4 id={`${id}-title`} className="m-0 text-[14px] font-bold text-slate-900 dark:text-white">{msg(t, f.title, fmt)}</h4>
-
-      {f.outdated && (f.changes || []).length > 0 && (
-        <p className="mt-1.5 mb-0 text-[11.5px] text-amber-800 dark:text-amber-200">
-          {t("Changed since the analysis:")} {(f.changes || []).map((c) => `${t(c.field === "bid" || c.field === "defaultBid" ? "bid" : c.field === "budget" ? "budget" : "status")} ${changeValue(c.saved)} → ${c.current === null ? t("not found") : changeValue(c.current)}`).join("; ")}. {t("Refresh AI insights before acting on this card.")}
-        </p>
-      )}
-
-      {/* Where to make this change */}
-      <section className="mt-2.5 rounded-lg bg-slate-50 dark:bg-white/[0.03] border border-slate-100 dark:border-white/[0.05] px-3 py-2.5" aria-label={t("Where to make this change")}>
-        <div className="flex items-center gap-1.5 text-[11.5px] font-bold text-slate-700 dark:text-slate-200 mb-2"><MapPin className="w-3.5 h-3.5" aria-hidden="true" />{t("Where to make this change")}</div>
-        <div className="space-y-3">
-          {mainItems.slice(0, 4).map((item, i) => (
-            <div key={i}>
-              {(mainItems.length > 1 || item.role === "DESTINATION" || item.role === "DONOR" || item.role === "RECEIVER" || item.role === "SOURCE") && <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">{t(ROLE_LABELS[item.role] || item.role)}</div>}
-              <LocationFields item={item} finding={f} fmt={fmt} />
-            </div>
-          ))}
-          {mainItems.length > 4 && <div className="text-[11.5px] text-slate-500">{t("+{{count}} more in the details below", { count: mainItems.length - 4 + (f.hiddenItems || 0) })}</div>}
-          {f.type === "BUDGET_REALLOCATION" && f.action?.kind === "TRANSFER_BUDGET" && <div className="text-[11.5px] text-slate-500 dark:text-slate-400">{t("Total configured daily budget: unchanged.")}</div>}
-          {primary?.inheritedCount > 1 && <div className="text-[11.5px] text-slate-500 dark:text-slate-400">{t("This default bid is used by {{count}} keywords/targets in the ad group without their own bid.", { count: primary.inheritedCount })}</div>}
-        </div>
-      </section>
-
-      {/* key metrics */}
-      <div className="mt-2.5 grid grid-cols-2 cq-sm:grid-cols-4 gap-2">
-        {(f.keyMetrics || []).slice(0, 4).map((k) => (
-          <div key={k.key} className="rounded-lg border border-slate-100 dark:border-white/[0.06] px-2.5 py-1.5">
-            <div className="text-[10.5px] text-slate-400 dark:text-slate-500">{t(METRIC_LABELS[k.key] || k.key)}</div>
-            <div className="text-[13.5px] font-bold text-slate-900 dark:text-white tabular-nums">
-              {formatMetric(fmt, k.value, k.unit)}
-              {k.from !== undefined && k.from !== null && <span className="ml-1 text-[11px] font-medium text-slate-500">({t("was")} {formatMetric(fmt, k.from, k.unit)})</span>}
-            </div>
+      className={`rounded-xl border px-3.5 py-3 bg-white/60 dark:bg-white/[0.02] transition-shadow ${highlight ? "ring-2 ring-sky-400" : ""} ${state === "DISMISSED" ? "opacity-60 border-slate-200 dark:border-white/[0.06]" : "border-slate-200/80 dark:border-white/[0.08]"}`}>
+      {/* compact view: title, where, a few metrics, the next step */}
+      <div className="flex items-start gap-2">
+        <span className={`mt-1.5 w-2 h-2 rounded-full shrink-0 ${PRIORITY_DOT[f.priority] || PRIORITY_DOT.MEDIUM}`} title={t(PRIORITY_LABELS[f.priority] || f.priority)} aria-label={t(PRIORITY_LABELS[f.priority] || f.priority)} role="img" />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <h4 id={`${id}-title`} className="m-0 text-[13.5px] font-bold text-slate-900 dark:text-white">{msg(t, f.title, fmt)}</h4>
+            <span className="text-[11px] text-slate-400 dark:text-slate-500">{t(TYPE_LABELS[f.type] || f.type)}</span>
+            {f.outcome === "NEEDS_INVESTIGATION" && <span className={`${chip} text-violet-700 bg-violet-50 dark:text-violet-300 dark:bg-violet-950/40`}>{t("Investigate")}</span>}
+            {f.outdated && <span className={`${chip} text-amber-800 bg-amber-100 dark:text-amber-200 dark:bg-amber-900/40`} data-testid="ai-advisor-outdated"><AlertTriangle className="w-3 h-3 mr-1" aria-hidden="true" />{t("Values changed since analysis")}</span>}
+            {state === "REVIEWED" && <span className={`${chip} text-emerald-700 bg-emerald-50 dark:text-emerald-300 dark:bg-emerald-950/40`}>{t("Reviewed")}</span>}
+            {state === "DISMISSED" && <span className={`${chip} text-slate-600 bg-slate-100 dark:text-slate-300 dark:bg-white/[0.06]`}>{t("Dismissed")}{f.userState?.reason ? `: ${t(DISMISS_REASONS[f.userState.reason] || f.userState.reason)}` : ""}</span>}
           </div>
-        ))}
+          <p className="m-0 mt-1 flex items-start gap-1 text-[12px] text-slate-600 dark:text-slate-300 min-w-0" data-testid="ai-advisor-where" aria-label={t("Where to make this change")}>
+            <MapPin className="w-3.5 h-3.5 mt-0.5 shrink-0 text-slate-400" aria-hidden="true" />
+            <span className="min-w-0 break-words">{whereSummary(t, f, fmt)}</span>
+          </p>
+          {metricLine.length > 0 && (
+            <p className="m-0 mt-1 text-[12px] text-slate-500 dark:text-slate-400 tabular-nums">
+              {metricLine.map((k, i) => (
+                <span key={k.key}>{i > 0 ? " · " : ""}{t(METRIC_LABELS[k.key] || k.key)} <b className="font-semibold text-slate-800 dark:text-slate-100">{formatMetric(fmt, k.value, k.unit)}</b>{k.from !== undefined && k.from !== null ? <span> ({t("was")} {formatMetric(fmt, k.from, k.unit)})</span> : null}</span>
+              ))}
+            </p>
+          )}
+          <p className="m-0 mt-1.5 text-[12.5px] text-slate-800 dark:text-slate-100"><span className="font-semibold">{t("Next step:")}</span> {msg(t, f.nextStep, fmt)}</p>
+        </div>
       </div>
 
-      <dl className="mt-2.5 space-y-1.5 m-0 text-[12.5px] text-slate-700 dark:text-slate-200">
-        <div><dt className="inline font-semibold">{t("Based on:")}</dt> <dd className="inline m-0">{msg(t, f.basis, fmt)}</dd></div>
-        <div><dt className="inline font-semibold">{t("Why it matters:")}</dt> <dd className="inline m-0">{why}</dd></div>
-        <div><dt className="inline font-semibold">{t("What to do next:")}</dt> <dd className="inline m-0">{msg(t, f.nextStep, fmt)}</dd></div>
-        <div><dt className="inline font-semibold">{t("What may improve:")}</dt> <dd className="inline m-0">{improve}</dd></div>
-      </dl>
-
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        {links.map((l) => (
-          <Link key={l.kind} to={l.to} className={btn} data-demo-allow>
-            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />{t(l.label)}
+      <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-4">
+        <button type="button" className={btnSm} onClick={() => setOpen((v) => !v)} aria-expanded={open} aria-controls={`${id}-evidence`} data-demo-allow>
+          {open ? <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" /> : <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />}{open ? t("Hide details") : t("Details")}
+        </button>
+        {firstLink && (
+          <Link to={firstLink.to} className={btnSm} data-demo-allow>
+            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />{t(firstLink.label)}
           </Link>
-        ))}
-        {copyQuery && (
-          <button type="button" className={btn} data-demo-allow onClick={() => navigator.clipboard?.writeText(copyQuery)} title={t("The search terms page can't be opened filtered; copy the term and search for it there.")}>
-            <Copy className="w-3.5 h-3.5" aria-hidden="true" />{t("Copy search term")}
-          </button>
         )}
         <span className="flex-1" />
         {state !== "REVIEWED" && state !== "DISMISSED" && (
-          <button type="button" className={btn} disabled={busy} data-demo-block={demo ? true : undefined} onClick={() => onFeedback(f, "REVIEWED")}>
+          <button type="button" className={btnSm} disabled={busy} data-demo-block={demo ? true : undefined} onClick={() => onFeedback(f, "REVIEWED")}>
             <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />{t("Mark reviewed")}
           </button>
         )}
-        {state !== "DISMISSED" ? (
-          <button type="button" className={btn} disabled={busy} data-demo-block={demo ? true : undefined} onClick={() => setDismissing((v) => !v)} aria-expanded={dismissing}>
-            <XCircle className="w-3.5 h-3.5" aria-hidden="true" />{t("Dismiss")}
-          </button>
-        ) : (
-          <button type="button" className={btn} disabled={busy} data-demo-block={demo ? true : undefined} onClick={() => onFeedback(f, "RESTORE")}>
-            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />{t("Restore")}
-          </button>
-        )}
         {state === "REVIEWED" && (
-          <button type="button" className={btn} disabled={busy} data-demo-block={demo ? true : undefined} onClick={() => onFeedback(f, "RESTORE")}>
+          <button type="button" className={btnSm} disabled={busy} data-demo-block={demo ? true : undefined} onClick={() => onFeedback(f, "RESTORE")}>
             <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />{t("Undo review")}
           </button>
         )}
-        <button type="button" className={btn} onClick={() => setOpen((v) => !v)} aria-expanded={open} aria-controls={`${id}-evidence`} data-demo-allow>
-          {open ? <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" /> : <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />}{t("Evidence")}
-        </button>
+        {state !== "DISMISSED" ? (
+          <button type="button" className={btnSm} disabled={busy} data-demo-block={demo ? true : undefined} onClick={() => setDismissing((v) => !v)} aria-expanded={dismissing}>
+            <XCircle className="w-3.5 h-3.5" aria-hidden="true" />{t("Dismiss")}
+          </button>
+        ) : (
+          <button type="button" className={btnSm} disabled={busy} data-demo-block={demo ? true : undefined} onClick={() => onFeedback(f, "RESTORE")}>
+            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />{t("Restore")}
+          </button>
+        )}
       </div>
 
       {dismissing && (
@@ -223,6 +192,43 @@ export default function AiAdvisorCard({ finding, fmt, onFeedback, busy, demo, hi
 
       {open && (
         <div id={`${id}-evidence`} className="mt-3 border-t border-slate-100 dark:border-white/[0.06] pt-3 space-y-3 text-[12px] text-slate-700 dark:text-slate-200">
+          {f.outdated && (f.changes || []).length > 0 && (
+            <p className="m-0 text-[11.5px] text-amber-800 dark:text-amber-200">
+              {t("Changed since the analysis:")} {(f.changes || []).map((c) => `${t(c.field === "bid" || c.field === "defaultBid" ? "bid" : c.field === "budget" ? "budget" : "status")} ${changeValue(c.saved)} → ${c.current === null ? t("not found") : changeValue(c.current)}`).join("; ")}. {t("Refresh AI insights before acting on this card.")}
+            </p>
+          )}
+          <section className="rounded-lg bg-slate-50 dark:bg-white/[0.03] border border-slate-100 dark:border-white/[0.05] px-3 py-2.5" aria-label={t("Where to make this change")}>
+            <div className="flex items-center gap-1.5 text-[11.5px] font-bold text-slate-700 dark:text-slate-200 mb-2"><MapPin className="w-3.5 h-3.5" aria-hidden="true" />{t("Where to make this change")}</div>
+            <div className="space-y-3">
+              {mainItems.slice(0, 4).map((item, i) => (
+                <div key={i}>
+                  {(mainItems.length > 1 || ["DESTINATION", "DONOR", "RECEIVER", "SOURCE"].includes(item.role)) && <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">{t(ROLE_LABELS[item.role] || item.role)}</div>}
+                  <LocationFields item={item} finding={f} fmt={fmt} />
+                </div>
+              ))}
+              {mainItems.length > 4 && <div className="text-[11.5px] text-slate-500">{t("+{{count}} more in the details below", { count: mainItems.length - 4 + (f.hiddenItems || 0) })}</div>}
+              {f.type === "BUDGET_REALLOCATION" && f.action?.kind === "TRANSFER_BUDGET" && <div className="text-[11.5px] text-slate-500 dark:text-slate-400">{t("Total configured daily budget: unchanged.")}</div>}
+              {primary?.inheritedCount > 1 && <div className="text-[11.5px] text-slate-500 dark:text-slate-400">{t("This default bid is used by {{count}} keywords/targets in the ad group without their own bid.", { count: primary.inheritedCount })}</div>}
+            </div>
+          </section>
+          <dl className="space-y-1.5 m-0 text-[12.5px]">
+            <div><dt className="inline font-semibold">{t("Based on:")}</dt> <dd className="inline m-0">{msg(t, f.basis, fmt)}</dd></div>
+            <div><dt className="inline font-semibold">{t("Why it matters:")}</dt> <dd className="inline m-0">{why}</dd></div>
+            <div><dt className="inline font-semibold">{t("What to do next:")}</dt> <dd className="inline m-0">{msg(t, f.nextStep, fmt)}</dd></div>
+            <div><dt className="inline font-semibold">{t("What may improve:")}</dt> <dd className="inline m-0">{improve}</dd></div>
+          </dl>
+          {(links.length > 1 || copyQuery) && (
+            <div className="flex flex-wrap gap-1.5">
+              {links.slice(1).map((l) => (
+                <Link key={l.kind} to={l.to} className={btnSm} data-demo-allow><ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />{t(l.label)}</Link>
+              ))}
+              {copyQuery && (
+                <button type="button" className={btnSm} data-demo-allow onClick={() => navigator.clipboard?.writeText(copyQuery)} title={t("The search terms page can't be opened filtered; copy the term and search for it there.")}>
+                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />{t("Copy search term")}
+                </button>
+              )}
+            </div>
+          )}
           <div className="grid grid-cols-1 cq-sm:grid-cols-2 gap-2">
             <Field label={t("Analysis period")} value={f.evidence?.periods ? `${fmt.date(f.evidence.periods.start)} – ${fmt.date(f.evidence.periods.end)}` : null} />
             <Field label={t("Compared with")} value={f.evidence?.periods?.compStart ? `${fmt.date(f.evidence.periods.compStart)} – ${fmt.date(f.evidence.periods.compEnd)}` : null} />

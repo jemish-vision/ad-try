@@ -8773,9 +8773,7 @@
   "Sponsored Brands/Display campaigns are often run for awareness; no campaign goal is recorded, so judge ACOS against its purpose.": "Sponsored Brands/Display कैंपेन अक्सर ब्रांड जागरूकता के लिए चलाए जाते हैं; कोई कैंपेन लक्ष्य दर्ज नहीं है, इसलिए ACOS को उसके उद्देश्य के अनुसार आँकें।",
   "Delivery fell while the campaign ran out of budget on {{days}} days: see the budget finding for this campaign.": "{{days}} दिनों तक कैंपेन का बजट खत्म होने पर डिलीवरी गिरी: इस कैंपेन के लिए बजट निष्कर्ष देखें।",
   "Delivery fell without a recorded budget limit: check bids, the status of ad groups and targets, and product eligibility before changing the budget.": "दर्ज बजट सीमा के बिना डिलीवरी गिरी: बजट बदलने से पहले बिड, विज्ञापन समूहों और टारगेट की स्थिति, और प्रोडक्ट की पात्रता जाँचें।",
-  "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors below.": "कन्वर्ज़न गिरा: विज्ञापित प्रोडक्ट की कीमत, स्टॉक, रिव्यू और प्रोडक्ट पेज जाँचें, नीचे दिए सबसे बड़े योगदानकर्ताओं से शुरू करें।",
   "CPC rose without more clicks: review the bids on the largest contributors and any recent bid or placement changes.": "क्लिक बढ़े बिना CPC बढ़ा: सबसे बड़े योगदानकर्ताओं की बिड और हाल के किसी भी बिड या प्लेसमेंट बदलाव की समीक्षा करें।",
-  "Review the largest contributors below; their bid and search-term findings are linked where they exist.": "नीचे दिए सबसे बड़े योगदानकर्ताओं की समीक्षा करें; जहाँ मौजूद हैं, उनके बिड और सर्च-टर्म निष्कर्ष लिंक किए गए हैं।",
   "Campaign performance worsened: {{flags}}": "कैंपेन का प्रदर्शन बिगड़ा: {{flags}}",
   "Compared {{start}} – {{end}} with {{compStart}} – {{compEnd}} (same weekdays); conversion and ACOS use mature days only.": "{{start}} – {{end}} की तुलना {{compStart}} – {{compEnd}} से की गई (समान सप्ताह के दिन); कन्वर्ज़न और ACOS केवल मैच्योर दिनों का उपयोग करते हैं।",
   "The campaign is getting less for its spend than in the previous period.": "कैंपेन को अपने खर्च पर पिछली अवधि की तुलना में कम मिल रहा है।",
@@ -8890,7 +8888,6 @@
   "Continue and generate": "जारी रखें और बनाएँ",
   "AI insights updated": "AI इनसाइट अपडेट हो गए",
   "AI Advertising Advisor": "AI विज्ञापन सलाहकार",
-  "Specific next steps for wasted spend, underperforming campaigns, budgets, bids and winning keywords. Suggestions only: nothing is changed in Amazon Ads.": "बेकार खर्च, कमज़ोर प्रदर्शन वाले कैंपेन, बजट, बिड और जीतने वाले कीवर्ड के लिए ठोस अगले कदम। केवल सुझाव: Amazon Ads में कुछ भी नहीं बदला जाता।",
   "Try again": "फिर कोशिश करें",
   "Insights are being generated for this profile...": "इस प्रोफ़ाइल के लिए इनसाइट बन रहे हैं...",
   "No AI insights yet for this profile": "इस प्रोफ़ाइल के लिए अभी कोई AI इनसाइट नहीं",
@@ -8986,5 +8983,13 @@
   "profile target": "प्रोफ़ाइल लक्ष्य",
   "account average (no target set)": "खाते का औसत (कोई लक्ष्य तय नहीं)",
   "Saved insights could not be loaded.": "सहेजी गई इनसाइट्स लोड नहीं हो सकीं।",
-  "These details were already used for a generation. Review them again to generate once more.": "ये विवरण पहले ही एक जनरेशन में उपयोग हो चुके हैं। फिर से जनरेट करने के लिए इन्हें दोबारा देखें।"
+  "These details were already used for a generation. Review them again to generate once more.": "ये विवरण पहले ही एक जनरेशन में उपयोग हो चुके हैं। फिर से जनरेट करने के लिए इन्हें दोबारा देखें।",
+  "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors listed in Details.": "कन्वर्ज़न घटा है: विज्ञापित उत्पादों की कीमत, स्टॉक, रिव्यू और प्रोडक्ट पेज जाँचें, \"विवरण\" में सूचीबद्ध सबसे बड़े योगदानकर्ताओं से शुरू करें।",
+  "Review the largest contributors listed in Details; their bid and search-term findings are linked where they exist.": "\"विवरण\" में सूचीबद्ध सबसे बड़े योगदानकर्ताओं की समीक्षा करें; उनकी बोली और सर्च टर्म से जुड़े सुझाव जहाँ उपलब्ध हैं, लिंक किए गए हैं।",
+  "Hide details": "विवरण छिपाएँ",
+  "{{count}} items": "{{count}} आइटम",
+  "Donor": "दाता",
+  "Receiver": "प्राप्तकर्ता",
+  "Next step:": "अगला कदम:",
+  "Suggestions only: nothing is changed in Amazon Ads.": "केवल सुझाव: Amazon Ads में कुछ भी नहीं बदला जाता।"
 }

@@ -8773,9 +8773,7 @@
   "Sponsored Brands/Display campaigns are often run for awareness; no campaign goal is recorded, so judge ACOS against its purpose.": "Sponsored Brands/Display campaigns are often run for awareness; no campaign goal is recorded, so judge ACOS against its purpose.",
   "Delivery fell while the campaign ran out of budget on {{days}} days: see the budget finding for this campaign.": "Delivery fell while the campaign ran out of budget on {{days}} days: see the budget finding for this campaign.",
   "Delivery fell without a recorded budget limit: check bids, the status of ad groups and targets, and product eligibility before changing the budget.": "Delivery fell without a recorded budget limit: check bids, the status of ad groups and targets, and product eligibility before changing the budget.",
-  "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors below.": "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors below.",
   "CPC rose without more clicks: review the bids on the largest contributors and any recent bid or placement changes.": "CPC rose without more clicks: review the bids on the largest contributors and any recent bid or placement changes.",
-  "Review the largest contributors below; their bid and search-term findings are linked where they exist.": "Review the largest contributors below; their bid and search-term findings are linked where they exist.",
   "Campaign performance worsened: {{flags}}": "Campaign performance worsened: {{flags}}",
   "Compared {{start}} – {{end}} with {{compStart}} – {{compEnd}} (same weekdays); conversion and ACOS use mature days only.": "Compared {{start}} – {{end}} with {{compStart}} – {{compEnd}} (same weekdays); conversion and ACOS use mature days only.",
   "The campaign is getting less for its spend than in the previous period.": "The campaign is getting less for its spend than in the previous period.",
@@ -8890,7 +8888,6 @@
   "Continue and generate": "Continue and generate",
   "AI insights updated": "AI insights updated",
   "AI Advertising Advisor": "AI Advertising Advisor",
-  "Specific next steps for wasted spend, underperforming campaigns, budgets, bids and winning keywords. Suggestions only: nothing is changed in Amazon Ads.": "Specific next steps for wasted spend, underperforming campaigns, budgets, bids and winning keywords. Suggestions only: nothing is changed in Amazon Ads.",
   "Try again": "Try again",
   "Insights are being generated for this profile...": "Insights are being generated for this profile...",
   "No AI insights yet for this profile": "No AI insights yet for this profile",
@@ -8986,5 +8983,13 @@
   "profile target": "profile target",
   "account average (no target set)": "account average (no target set)",
   "Saved insights could not be loaded.": "Saved insights could not be loaded.",
-  "These details were already used for a generation. Review them again to generate once more.": "These details were already used for a generation. Review them again to generate once more."
+  "These details were already used for a generation. Review them again to generate once more.": "These details were already used for a generation. Review them again to generate once more.",
+  "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors listed in Details.": "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors listed in Details.",
+  "Review the largest contributors listed in Details; their bid and search-term findings are linked where they exist.": "Review the largest contributors listed in Details; their bid and search-term findings are linked where they exist.",
+  "Hide details": "Hide details",
+  "{{count}} items": "{{count}} items",
+  "Donor": "Donor",
+  "Receiver": "Receiver",
+  "Next step:": "Next step:",
+  "Suggestions only: nothing is changed in Amazon Ads.": "Suggestions only: nothing is changed in Amazon Ads."
 }

@@ -8773,9 +8773,7 @@
   "Sponsored Brands/Display campaigns are often run for awareness; no campaign goal is recorded, so judge ACOS against its purpose.": "Sponsored Brands/Display 广告活动通常用于品牌曝光；未记录广告活动目标，因此请结合其用途来判断 ACOS。",
   "Delivery fell while the campaign ran out of budget on {{days}} days: see the budget finding for this campaign.": "在广告活动有 {{days}} 天预算耗尽期间，投放量下降：请参阅该广告活动的预算发现。",
   "Delivery fell without a recorded budget limit: check bids, the status of ad groups and targets, and product eligibility before changing the budget.": "投放量下降，但没有预算受限的记录：更改预算前，请检查出价、广告组和投放的状态以及商品资格。",
-  "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors below.": "转化下降：请检查所推广商品的价格、库存、评价和商品页面，从下方影响最大的因素开始。",
   "CPC rose without more clicks: review the bids on the largest contributors and any recent bid or placement changes.": "CPC 上升但点击没有增加：请检查影响最大的因素的出价，以及近期的出价或位置变更。",
-  "Review the largest contributors below; their bid and search-term findings are linked where they exist.": "请查看下方影响最大的因素；如有相关的出价和搜索词发现，已提供链接。",
   "Campaign performance worsened: {{flags}}": "广告活动表现变差：{{flags}}",
   "Compared {{start}} – {{end}} with {{compStart}} – {{compEnd}} (same weekdays); conversion and ACOS use mature days only.": "将 {{start}} – {{end}} 与 {{compStart}} – {{compEnd}}（相同的星期）进行对比；转化和 ACOS 仅使用成熟天数。",
   "The campaign is getting less for its spend than in the previous period.": "该广告活动的花费所获得的回报低于上一时间段。",
@@ -8890,7 +8888,6 @@
   "Continue and generate": "继续并生成",
   "AI insights updated": "AI 洞察已更新",
   "AI Advertising Advisor": "AI 广告顾问",
-  "Specific next steps for wasted spend, underperforming campaigns, budgets, bids and winning keywords. Suggestions only: nothing is changed in Amazon Ads.": "针对浪费的花费、表现不佳的广告活动、预算、出价和优质关键词的具体后续步骤。仅为建议：不会对 Amazon Ads 做任何更改。",
   "Try again": "重试",
   "Insights are being generated for this profile...": "正在为此账号生成洞察...",
   "No AI insights yet for this profile": "此账号暂无 AI 洞察",
@@ -8986,5 +8983,13 @@
   "profile target": "配置文件目标",
   "account average (no target set)": "账户平均值（未设置目标）",
   "Saved insights could not be loaded.": "无法加载已保存的洞察。",
-  "These details were already used for a generation. Review them again to generate once more.": "这些信息已用于一次生成。请重新确认后再次生成。"
+  "These details were already used for a generation. Review them again to generate once more.": "这些信息已用于一次生成。请重新确认后再次生成。",
+  "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors listed in Details.": "转化率下降：请检查所推广商品的价格、库存、评论和商品页面，从“详情”中列出的主要影响项开始。",
+  "Review the largest contributors listed in Details; their bid and search-term findings are linked where they exist.": "请查看“详情”中列出的主要影响项；如有相关的出价和搜索词建议，已附上链接。",
+  "Hide details": "隐藏详情",
+  "{{count}} items": "{{count}} 项",
+  "Donor": "调出方",
+  "Receiver": "调入方",
+  "Next step:": "下一步：",
+  "Suggestions only: nothing is changed in Amazon Ads.": "仅为建议：不会在 Amazon Ads 中更改任何内容。"
 }

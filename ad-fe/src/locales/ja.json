@@ -8773,9 +8773,7 @@
   "Sponsored Brands/Display campaigns are often run for awareness; no campaign goal is recorded, so judge ACOS against its purpose.": "Sponsored Brands/Displayキャンペーンは認知拡大を目的に運用されることが多く、キャンペーンの目標が記録されていないため、ACOSはその目的に照らして判断してください。",
   "Delivery fell while the campaign ran out of budget on {{days}} days: see the budget finding for this campaign.": "{{days}}日間キャンペーンが予算切れになる中で配信が減少しました。このキャンペーンの予算に関する検出結果を参照してください。",
   "Delivery fell without a recorded budget limit: check bids, the status of ad groups and targets, and product eligibility before changing the budget.": "予算上限の記録なしに配信が減少しました。予算を変更する前に、入札額、広告グループとターゲットのステータス、商品の適格性を確認してください。",
-  "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors below.": "コンバージョンが低下しました。宣伝中の商品の価格、在庫、レビュー、商品ページを、下記の影響が大きい要因から順に確認してください。",
   "CPC rose without more clicks: review the bids on the largest contributors and any recent bid or placement changes.": "クリックが増えないままCPCが上昇しました。影響が大きい要因の入札額と、最近の入札額や掲載位置の変更を見直してください。",
-  "Review the largest contributors below; their bid and search-term findings are linked where they exist.": "下記の影響が大きい要因を確認してください。入札額と検索キーワードに関する検出結果があれば、リンクされています。",
   "Campaign performance worsened: {{flags}}": "キャンペーンのパフォーマンスが悪化しました：{{flags}}",
   "Compared {{start}} – {{end}} with {{compStart}} – {{compEnd}} (same weekdays); conversion and ACOS use mature days only.": "{{start}}～{{end}}を{{compStart}}～{{compEnd}}（同じ曜日）と比較しました。コンバージョンとACOSは成熟した日数のみを使用しています。",
   "The campaign is getting less for its spend than in the previous period.": "このキャンペーンは、前の期間よりコストに対する成果が低下しています。",
@@ -8890,7 +8888,6 @@
   "Continue and generate": "続行して生成",
   "AI insights updated": "AIインサイトを更新しました",
   "AI Advertising Advisor": "AI広告アドバイザー",
-  "Specific next steps for wasted spend, underperforming campaigns, budgets, bids and winning keywords. Suggestions only: nothing is changed in Amazon Ads.": "無駄なコスト、パフォーマンスの低いキャンペーン、予算、入札額、成果の出ているキーワードに対する具体的な次のステップ。提案のみで、Amazon Adsでは何も変更されません。",
   "Try again": "再試行",
   "Insights are being generated for this profile...": "このプロファイルのインサイトを生成中です...",
   "No AI insights yet for this profile": "このプロファイルのAIインサイトはまだありません",
@@ -8986,5 +8983,13 @@
   "profile target": "プロファイル目標",
   "account average (no target set)": "アカウント平均（目標未設定）",
   "Saved insights could not be loaded.": "保存されたインサイトを読み込めませんでした。",
-  "These details were already used for a generation. Review them again to generate once more.": "この内容はすでに生成に使用されました。もう一度生成するには内容を再確認してください。"
+  "These details were already used for a generation. Review them again to generate once more.": "この内容はすでに生成に使用されました。もう一度生成するには内容を再確認してください。",
+  "Conversion fell: check price, stock, reviews and the product page of the advertised products, starting with the largest contributors listed in Details.": "コンバージョンが低下しました。「詳細」に記載された影響の大きい項目から、広告商品の価格・在庫・レビュー・商品ページを確認してください。",
+  "Review the largest contributors listed in Details; their bid and search-term findings are linked where they exist.": "「詳細」に記載された影響の大きい項目を確認してください。入札や検索語句に関する提案がある場合はリンクされています。",
+  "Hide details": "詳細を閉じる",
+  "{{count}} items": "{{count}} 件",
+  "Donor": "減額側",
+  "Receiver": "増額側",
+  "Next step:": "次のステップ：",
+  "Suggestions only: nothing is changed in Amazon Ads.": "提案のみです。Amazon Ads では何も変更されません。"
 }
