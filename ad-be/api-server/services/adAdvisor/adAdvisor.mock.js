@@ -52,7 +52,9 @@ function sampleContext(now = new Date()) {
       { adType: 'SP', campaignId: 800003, adGroupId: 900003, asin: 'B0DEMO0002', status: 'ENABLED', ...both(), prev: m(), prevMature: m() },
     ],
     placements: { 'SP:800001': { biddingStrategy: 'Dynamic bids - down only', modifiers: { 'Top of Search': 30 } } },
-    changes: [],
+    changes: [
+      { adType: 'SP', campaignId: 800002, adGroupId: 900002, targetId: 'T-700003', entity: 'TARGET', kind: 'BID', changeType: 'Update Targeting Bid', oldValue: '0.8', newValue: '1', source: 'Targeting', at: moment.utc(end).subtract(3, 'days').format('YYYY-MM-DD') },
+    ],
     negatives: [],
     blockedTerms: [],
     appliedTerms: [],

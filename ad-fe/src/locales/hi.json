@@ -8821,7 +8821,6 @@
   "Current bid": "मौजूदा बिड",
   "Proposed bid": "प्रस्तावित बिड",
   "Starting bid": "शुरुआती बिड",
-  "before": "पहले",
   "Investigate": "जाँच करें",
   "Values changed since analysis": "विश्लेषण के बाद बदले मान",
   "Reviewed": "समीक्षित",
@@ -8997,5 +8996,9 @@
   "Why it matters": "यह क्यों मायने रखता है",
   "Expected effect and trade-offs": "अपेक्षित प्रभाव और समझौते",
   "Related findings": "संबंधित निष्कर्ष",
-  "This item": "यह आइटम"
+  "This item": "यह आइटम",
+  "Start with:": "यहाँ से शुरू करें:",
+  "Recent change (may be related):": "हाल का बदलाव (संबंधित हो सकता है):",
+  "Conversion": "कन्वर्ज़न",
+  "Figures up to {{date}}: orders for the latest days are still being attributed.": "{{date}} तक के आंकड़े: पिछले कुछ दिनों के ऑर्डर अभी एट्रिब्यूट किए जा रहे हैं।"
 }

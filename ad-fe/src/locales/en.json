@@ -8821,7 +8821,6 @@
   "Current bid": "Current bid",
   "Proposed bid": "Proposed bid",
   "Starting bid": "Starting bid",
-  "before": "before",
   "Investigate": "Investigate",
   "Values changed since analysis": "Values changed since analysis",
   "Reviewed": "Reviewed",
@@ -8997,5 +8996,9 @@
   "Why it matters": "Why it matters",
   "Expected effect and trade-offs": "Expected effect and trade-offs",
   "Related findings": "Related findings",
-  "This item": "This item"
+  "This item": "This item",
+  "Start with:": "Start with:",
+  "Recent change (may be related):": "Recent change (may be related):",
+  "Conversion": "Conversion",
+  "Figures up to {{date}}: orders for the latest days are still being attributed.": "Figures up to {{date}}: orders for the latest days are still being attributed."
 }

@@ -8821,7 +8821,6 @@
   "Current bid": "現在の入札額",
   "Proposed bid": "提案する入札額",
   "Starting bid": "開始入札額",
-  "before": "変更前",
   "Investigate": "調査する",
   "Values changed since analysis": "分析後に変更された値",
   "Reviewed": "確認済み",
@@ -8997,5 +8996,9 @@
   "Why it matters": "重要な理由",
   "Expected effect and trade-offs": "期待される効果とトレードオフ",
   "Related findings": "関連する指摘",
-  "This item": "この項目"
+  "This item": "この項目",
+  "Start with:": "まず確認：",
+  "Recent change (may be related):": "最近の変更（関連している可能性あり）：",
+  "Conversion": "コンバージョン",
+  "Figures up to {{date}}: orders for the latest days are still being attributed.": "{{date}}までの数値です。直近数日の注文はまだ帰属処理中です。"
 }

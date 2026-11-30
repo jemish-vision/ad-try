@@ -8821,7 +8821,6 @@
   "Current bid": "Aktuelles Gebot",
   "Proposed bid": "Vorgeschlagenes Gebot",
   "Starting bid": "Startgebot",
-  "before": "vorher",
   "Investigate": "Untersuchen",
   "Values changed since analysis": "Seit der Analyse geänderte Werte",
   "Reviewed": "Geprüft",
@@ -8997,5 +8996,9 @@
   "Why it matters": "Warum es wichtig ist",
   "Expected effect and trade-offs": "Erwartete Wirkung und Abwägungen",
   "Related findings": "Verwandte Erkenntnisse",
-  "This item": "Dieser Eintrag"
+  "This item": "Dieser Eintrag",
+  "Start with:": "Beginnen Sie mit:",
+  "Recent change (may be related):": "Letzte Änderung (möglicherweise relevant):",
+  "Conversion": "Conversion",
+  "Figures up to {{date}}: orders for the latest days are still being attributed.": "Zahlen bis {{date}}: Bestellungen der letzten Tage werden noch zugeordnet."
 }

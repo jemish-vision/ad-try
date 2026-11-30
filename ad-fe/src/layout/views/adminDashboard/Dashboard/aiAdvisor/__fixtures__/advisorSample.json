@@ -58,12 +58,13 @@
       "total": 3,
       "outcomes": {
        "SUPPORTED": 1,
-       "NO_ACTION": 2
+       "NO_ACTION": 1,
+       "NEEDS_INVESTIGATION": 1
       },
       "cases": {
        "D1:SUPPORTED": 1,
        "D14:NO_ACTION": 1,
-       "D1:NO_ACTION": 1
+       "D7:NEEDS_INVESTIGATION": 1
       }
      },
      "B": {
@@ -571,32 +572,28 @@
        "status": "ENABLED"
       },
       "metrics": {
-       "impressions": 61000,
-       "clicks": 1100,
-       "spend": 980,
-       "sales": 2100,
-       "orders": 41,
-       "acos": 46.67,
-       "roas": 2.14,
+       "impressions": 50000,
+       "clicks": 900,
+       "spend": 800,
+       "sales": 1650,
+       "orders": 33,
+       "acos": 48.48,
+       "roas": 2.06,
        "cpc": 0.89,
        "ctr": 1.8,
-       "cvr": 3.73,
-       "matureAcos": 48.48,
-       "matureCvr": 3.67
+       "cvr": 3.67
       },
       "comparison": {
-       "impressions": 52000,
-       "clicks": 900,
-       "spend": 700,
-       "sales": 2300,
-       "orders": 46,
-       "acos": 30.43,
-       "roas": 3.29,
+       "impressions": 42000,
+       "clicks": 720,
+       "spend": 560,
+       "sales": 1850,
+       "orders": 37,
+       "acos": 30.27,
+       "roas": 3.3,
        "cpc": 0.78,
-       "ctr": 1.73,
-       "cvr": 5.11,
-       "matureAcos": 30.27,
-       "matureCvr": 5.14
+       "ctr": 1.71,
+       "cvr": 5.14
       }
      },
      {
@@ -671,7 +668,16 @@
       "acos": 60.2,
       "roas": -37.6
      },
-     "observedChanges": [],
+     "observedChanges": [
+      {
+       "date": "2026-11-25",
+       "kind": "BID",
+       "changeType": "Update Targeting Bid",
+       "oldValue": "0.8",
+       "newValue": "1",
+       "source": "Targeting"
+      }
+     ],
      "budgetLimit": {
       "days": [],
       "timeInBudget": null,

@@ -31,41 +31,6 @@ export const dashboardTourConfig = {
             content: "Analyze performance trends over time. Compare multiple metrics side-by-side to uncover hidden patterns.",
             blockTargetInteraction: true 
         },
-        {
-            target: "#dashboard-ai-advisor",
-            icon: Sparkle,
-            title: "AI Advertising Advisor",
-            content: "Specific next steps for wasted spend, underperforming campaigns, budgets, bids and winning keywords. Saved insights load without new AI usage; nothing is changed in Amazon Ads.",
-            blockTargetInteraction: true
-        },
-        {
-            target: "#ai-advisor-generate",
-            icon: Sparkle,
-            title: "Generate or Refresh on Request",
-            content: "AI insights are created only when you ask. Before anything runs you see the profile, the period and whether it uses AI credits or your own API key.",
-            blockTargetInteraction: true
-        },
-        {
-            target: "#ai-advisor-meta",
-            icon: Clock,
-            title: "Period and Freshness",
-            content: "Shows the analysed and compared periods and when the analysis ran. A notice appears when newer report data has arrived.",
-            blockTargetInteraction: true
-        },
-        {
-            target: "#ai-advisor-cards",
-            icon: MapPin,
-            title: "Where to Act",
-            content: "Each card names the exact campaign, ad group, keyword, target or search term, the metrics behind it and the next step. Values changed since the analysis are flagged.",
-            blockTargetInteraction: true
-        },
-        {
-            target: "#ai-advisor-coverage",
-            icon: ListChecks,
-            title: "What Was Checked",
-            content: "How many cases were checked for each recommendation type, and which had too little data or are not supported for their ad type.",
-            blockTargetInteraction: true
-        },
         { 
             target: "#dashboard-campaign-breakdowns", 
             icon: Megaphone, 
@@ -114,6 +79,41 @@ export const dashboardTourConfig = {
             title: "Out-of-Stock Running Ads", 
             content: "Identify campaigns actively spending advertising budget on products that are currently out of stock so you can avoid wasted spend.",
             blockTargetInteraction: true 
+        },
+        {
+            target: "#dashboard-ai-advisor",
+            icon: Sparkle,
+            title: "AI Advertising Advisor",
+            content: "Specific next steps for wasted spend, underperforming campaigns, budgets, bids and winning keywords. Saved insights load without new AI usage; nothing is changed in Amazon Ads.",
+            blockTargetInteraction: true
+        },
+        {
+            target: "#ai-advisor-generate",
+            icon: Sparkle,
+            title: "Generate or Refresh on Request",
+            content: "AI insights are created only when you ask. Before anything runs you see the profile, the period and whether it uses AI credits or your own API key.",
+            blockTargetInteraction: true
+        },
+        {
+            target: "#ai-advisor-meta",
+            icon: Clock,
+            title: "Period and Freshness",
+            content: "Shows the analysed and compared periods and when the analysis ran. A notice appears when newer report data has arrived.",
+            blockTargetInteraction: true
+        },
+        {
+            target: "#ai-advisor-cards",
+            icon: MapPin,
+            title: "Where to Act",
+            content: "Each card names the exact campaign, ad group, keyword, target or search term, the metrics behind it and the next step. Values changed since the analysis are flagged.",
+            blockTargetInteraction: true
+        },
+        {
+            target: "#ai-advisor-coverage",
+            icon: ListChecks,
+            title: "What Was Checked",
+            content: "How many cases were checked for each recommendation type, and which had too little data or are not supported for their ad type.",
+            blockTargetInteraction: true
         },
         { 
             target: "#dash-matrix-section", 

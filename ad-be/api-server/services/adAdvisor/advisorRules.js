@@ -726,7 +726,7 @@ function evaluate(ctx, cfg) {
       type: TYPES.B, caseId: headline.caseId, outcome: 'NEEDS_INVESTIGATION', card: true, entityKey: key, entityLevel: 'CAMPAIGN',
       priority: (flags.some((f) => f.code === 'ACOS_UP') || delivery) && cur.spend >= cfg.minPriorSpend * 3 ? 'HIGH' : 'MEDIUM',
       action: { kind: 'INVESTIGATE_CAMPAIGN', flags: flags.map((f) => f.code) },
-      items: [{ role: 'CAMPAIGN', location: campaignLoc(c), current: { budget: c.budget ?? null, status: c.status }, metrics: { ...metricsOf(cur), matureAcos: rcm.acos, matureCvr: rcm.cvr }, comparison: { ...metricsOf(prev), matureAcos: rpm.acos, matureCvr: rpm.cvr } }, ...contribTargets, ...contribProducts],
+      items: [{ role: 'CAMPAIGN', location: campaignLoc(c), current: { budget: c.budget ?? null, status: c.status }, metrics: metricsOf(curM), comparison: metricsOf(prevM) }, ...contribTargets, ...contribProducts],
       keyMetrics: flags.slice(0, 3).map((f) => ({ key: f.code, value: f.to, from: f.from, changePct: f.pct, unit: f.unit })),
       title: T('Campaign performance worsened: {{flags}}', { flags: flags.map((f) => f.code) }),
       basis: T('Compared {{start}} – {{end}} with {{compStart}} – {{compEnd}} (same weekdays); conversion and ACOS use mature days only.', { start: p.start, end: p.end, compStart: p.compStart, compEnd: p.compEnd }),

@@ -65,13 +65,32 @@ describe("saved insights (no AI on load)", () => {
     expect(where).toHaveTextContent("To");
     expect(where).toHaveTextContent("Demo | Yoga Blocks | Exact");
     expect(where).toHaveTextContent("$15.00 $18.00");
-    expect(card).toHaveTextContent("Receiver ACOS 17.11% · goal 30%");
+    expect(within(card).getByTestId("ai-advisor-found")).toHaveTextContent("Receiver ACOS17.11% · goal 30%");
     expect(card).not.toHaveTextContent("Out-of-budget days"); // at most 3 numbers up front
     for (const hidden of ["Why it matters", "Expected effect and trade-offs", "Limitations"]) expect(within(card).queryByText(hidden)).not.toBeInTheDocument();
     fireEvent.click(within(card).getByRole("button", { name: "Full analysis" }));
     const headings = within(card).getAllByRole("heading", { level: 5 }).map((h) => h.textContent);
     expect(headings).toEqual(["Why it matters", "Expected effect and trade-offs", "Evidence", "Limitations"]);
     expect(within(card).getByRole("button", { name: "Hide analysis" })).toBeInTheDocument();
+  });
+
+  test("campaign card: what changed (before → now, with the change), where to start, the most recent recorded change", async () => {
+    renderSection();
+    await waitFor(() => expect(cards().length).toBeGreaterThan(0));
+    const card = cards().find((c) => c.textContent.includes("Campaign performance worsened"));
+    expect(within(card).getByTestId("ai-advisor-found")).toHaveTextContent("ACOS30.27% 48.48%▲ 60.2%"); // before → now, change
+    expect(within(card).getByTestId("ai-advisor-start-with")).toHaveTextContent("Start with:loose-match");
+    expect(within(card).getByTestId("ai-advisor-recent-change")).toHaveTextContent("Recent change (may be related): Nov 25, 2026 · Update Targeting Bid 0.8 → 1");
+    fireEvent.click(within(card).getByRole("button", { name: "Full analysis" }));
+    // the basis would only repeat the periods for campaign trends
+    expect(card).not.toHaveTextContent("(same weekdays)");
+    const table = within(card).getByTestId("ai-advisor-item-table");
+    expect(within(table).getAllByRole("columnheader").map((h) => h.textContent)).toEqual(["Item", "Spend", "Sales", "Orders", "ACOS", "Conversion"]);
+    expect(within(table).getAllByRole("row")).toHaveLength(3); // header + campaign + contributor
+    // the table uses the same (attributed) days as step 2, and says so
+    expect(within(card).getByTestId("ai-advisor-mature-note")).toHaveTextContent("Figures up to Nov 21, 2026: orders for the latest days are still being attributed.");
+    expect(within(table).getAllByRole("row")[1]).toHaveTextContent("48.48%");
+    expect(within(table).getAllByRole("row")[1]).toHaveTextContent("was 30.27%");
   });
 
   test("winning keyword: from the search term to the destination ad group and keyword (exact)", async () => {

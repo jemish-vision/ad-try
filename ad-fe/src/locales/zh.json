@@ -8821,7 +8821,6 @@
   "Current bid": "当前出价",
   "Proposed bid": "建议出价",
   "Starting bid": "起始出价",
-  "before": "之前",
   "Investigate": "调查",
   "Values changed since analysis": "分析后已更改的值",
   "Reviewed": "已审阅",
@@ -8997,5 +8996,9 @@
   "Why it matters": "为何重要",
   "Expected effect and trade-offs": "预期效果与权衡",
   "Related findings": "相关发现",
-  "This item": "此项"
+  "This item": "此项",
+  "Start with:": "先从这里开始：",
+  "Recent change (may be related):": "最近的更改（可能相关）：",
+  "Conversion": "转化率",
+  "Figures up to {{date}}: orders for the latest days are still being attributed.": "数据截至 {{date}}：最近几天的订单仍在归因中。"
 }

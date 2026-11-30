@@ -37,21 +37,38 @@ const ROLE_LABELS = {
   CONTRIBUTOR: "Largest contributor",
 };
 
-function MetricsRow({ m, prev, fmt }) {
+const nameOf = (l = {}) => l.query || l.keywordText || l.expression || l.asin || l.adGroupName || l.campaignName || "—";
+
+/** Small table: one row per item; each cell shows the current value with the previous one under it. */
+function ItemsTable({ items, fmt }) {
   const { t } = useTranslation();
-  if (!m) return null;
-  const cols = [
-    ["spend", m.spend, "money"], ["sales", m.sales, "money"], ["orders", m.orders], ["clicks", m.clicks],
-    ["acos", m.acos, "pct"], ["cpc", m.cpc, "money"], ["cvr", m.cvr, "pct"],
-  ];
+  const cols = [["spend", "money"], ["sales", "money"], ["orders"], ["acos", "pct"], ["cvr", "pct"]];
   return (
-    <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] text-slate-600 dark:text-slate-300">
-      {cols.map(([k, v, unit]) => (
-        <span key={k}>
-          <span className="text-slate-400">{t(METRIC_LABELS[k])}:</span> {formatMetric(fmt, v, unit)}
-          {prev && prev[k] !== undefined && prev[k] !== null ? <span className="text-slate-400"> ({t("before")} {formatMetric(fmt, prev[k], unit)})</span> : null}
-        </span>
-      ))}
+    <div className="overflow-x-auto">
+      <table className="w-full min-w-[520px] text-[12px] tabular-nums" data-testid="ai-advisor-item-table">
+        <thead>
+          <tr className="text-[10.5px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+            <th className="text-left font-semibold py-1 pr-3">{t("Item")}</th>
+            {cols.map(([k]) => <th key={k} className="text-right font-semibold py-1 px-2">{t(k === "cvr" ? "Conversion" : METRIC_LABELS[k])}</th>)}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-100 dark:divide-white/[0.05]">
+          {items.map((item, i) => (
+            <tr key={i} className="align-top">
+              <td className="py-1.5 pr-3 max-w-[260px]">
+                <div className="text-[10.5px] text-slate-400">{t(ROLE_LABELS[item.role] || item.role)}</div>
+                <div className="text-slate-800 dark:text-slate-100 break-words">{nameOf(item.location)}</div>
+              </td>
+              {cols.map(([k, unit]) => (
+                <td key={k} className="py-1.5 px-2 text-right">
+                  <div className="font-semibold text-slate-800 dark:text-slate-100">{formatMetric(fmt, item.metrics?.[k], unit)}</div>
+                  {item.comparison && item.comparison[k] !== undefined && item.comparison[k] !== null && <div className="text-[10.5px] text-slate-400">{t("was")} {formatMetric(fmt, item.comparison[k], unit)}</div>}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -144,8 +161,11 @@ export default function AiAdvisorCard({ finding, fmt, onFeedback, busy, demo, hi
     where = <Crumbs location={primary?.location} t={t} extra={groupCount > 1 ? <span className={`${chip} text-slate-600 bg-slate-100 dark:text-slate-300 dark:bg-white/[0.06]`}>{t("{{count}} items", { count: groupCount + (f.hiddenItems || 0) })}</span> : null} />;
   }
 
+  // campaign findings: name the keywords/targets to look at first
+  const contributors = items.filter((i) => i.role === "CONTRIBUTOR" && i.location?.entity !== "PRODUCT_AD").slice(0, 2);
   // ② what we found
   const found = (f.keyMetrics || []).filter((k) => k.key !== "bid" && k.key !== "entities").slice(0, 3);
+  const recentChange = (f.evidence?.observedChanges || [])[0] || null;
 
   return (
     <article id={id} data-testid="ai-advisor-card" aria-labelledby={`${id}-title`}
@@ -164,19 +184,40 @@ export default function AiAdvisorCard({ finding, fmt, onFeedback, busy, demo, hi
       <ol className="m-0 mt-2.5 p-0 list-none space-y-2.5">
         <Step n={1} label={t("Where to change")}>
           <div data-testid="ai-advisor-where" aria-label={t("Where to make this change")}>{where}</div>
+          {contributors.length > 0 && (
+            <div className="mt-1 flex flex-wrap items-center gap-1 text-[12px]" data-testid="ai-advisor-start-with">
+              <span className="text-slate-500 dark:text-slate-400">{t("Start with:")}</span>
+              {contributors.map((c, i) => <span key={i} className="px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-white/[0.08] font-semibold text-slate-800 dark:text-slate-100 break-words [overflow-wrap:anywhere]">{nameOf(c.location)}</span>)}
+            </div>
+          )}
         </Step>
         {found.length > 0 && (
           <Step n={2} label={t("What we found")}>
-            <div className="flex flex-wrap gap-x-5 gap-y-1">
+            <div className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-0.5 items-baseline tabular-nums" data-testid="ai-advisor-found">
               {found.map((k) => (
-                <div key={k.key} className="tabular-nums">
-                  <span className="text-[11.5px] text-slate-500 dark:text-slate-400">{t(METRIC_LABELS[k.key] || k.key)} </span>
-                  <span className="text-[13.5px] font-bold text-slate-900 dark:text-white">{formatMetric(fmt, k.value, k.unit)}</span>
-                  {k.from !== undefined && k.from !== null ? <span className="text-[11.5px] text-slate-400"> · {t("was")} {formatMetric(fmt, k.from, k.unit)}</span>
-                    : /acos/i.test(k.key) && goal ? <span className="text-[11.5px] text-slate-400"> · {t("goal {{value}}", { value: fmt.pct(goal) })}</span> : null}
-                </div>
+                <React.Fragment key={k.key}>
+                  <span className="text-[12px] text-slate-500 dark:text-slate-400">{t(METRIC_LABELS[k.key] || k.key)}</span>
+                  <span className="text-[12.5px] text-slate-700 dark:text-slate-200">
+                    {k.from !== undefined && k.from !== null ? (
+                      <>
+                        {formatMetric(fmt, k.from, k.unit)} <ArrowRight className="inline w-3 h-3 -mt-0.5 text-slate-400" aria-hidden="true" /> <b className="text-[13.5px] text-slate-900 dark:text-white">{formatMetric(fmt, k.value, k.unit)}</b>
+                        {Number.isFinite(k.changePct) && <span className="ml-1.5 text-[11.5px] font-semibold text-rose-600 dark:text-rose-400">{k.changePct < 0 ? "▼" : "▲"} {fmt.pct(Math.abs(k.changePct))}</span>}
+                      </>
+                    ) : (
+                      <>
+                        <b className="text-[13.5px] text-slate-900 dark:text-white">{formatMetric(fmt, k.value, k.unit)}</b>
+                        {/acos/i.test(k.key) && goal ? <span className="text-[11.5px] text-slate-400"> · {t("goal {{value}}", { value: fmt.pct(goal) })}</span> : null}
+                      </>
+                    )}
+                  </span>
+                </React.Fragment>
               ))}
             </div>
+            {recentChange && (
+              <p className="m-0 mt-1 text-[11.5px] text-slate-500 dark:text-slate-400" data-testid="ai-advisor-recent-change">
+                {t("Recent change (may be related):")} {fmt.date(recentChange.date)} · {recentChange.changeType}{recentChange.oldValue || recentChange.newValue ? ` ${recentChange.oldValue || "—"} → ${recentChange.newValue || "—"}` : ""}
+              </p>
+            )}
           </Step>
         )}
         <Step n={found.length > 0 ? 3 : 2} label={t("What to do")}>
@@ -244,7 +285,7 @@ export default function AiAdvisorCard({ finding, fmt, onFeedback, busy, demo, hi
             {f.reviewAfter && <span className="block mt-0.5 text-[11.5px] text-slate-400">{t("Review again after")} {fmt.date(f.reviewAfter)}</span>}
           </Section>
           <Section title={t("Evidence")}>
-            <p className="m-0">{msg(t, f.basis, fmt)}</p>
+            {f.type !== "UNDERPERFORMING_CAMPAIGN" && <p className="m-0">{msg(t, f.basis, fmt)}</p>}
             <p className="m-0 mt-1 text-[11.5px] text-slate-400">
               {f.evidence?.periods ? `${fmt.date(f.evidence.periods.start)} – ${fmt.date(f.evidence.periods.end)}` : ""}
               {f.evidence?.periods?.compStart ? ` · ${t("Compared with")} ${fmt.date(f.evidence.periods.compStart)} – ${fmt.date(f.evidence.periods.compEnd)}` : ""}
@@ -252,15 +293,10 @@ export default function AiAdvisorCard({ finding, fmt, onFeedback, busy, demo, hi
               {` · ${t(CONFIDENCE_LABELS[f.confidence] || f.confidence)}`}
             </p>
             <div className="mt-2 space-y-1.5" data-testid="ai-advisor-item-data">
-              {[...mainItems, ...supporting].filter((item) => item.metrics).map((item, i) => (
-                <div key={i} className="text-[12px]">
-                  <div className="text-[11.5px] text-slate-500 dark:text-slate-400">
-                    <span className="font-semibold">{t(ROLE_LABELS[item.role] || item.role)}:</span>{" "}
-                    <span className="text-slate-700 dark:text-slate-200">{item.location?.query || item.location?.keywordText || item.location?.expression || item.location?.asin || item.location?.adGroupName || item.location?.campaignName}</span>
-                  </div>
-                  <MetricsRow m={item.metrics} prev={item.comparison} fmt={fmt} />
-                </div>
-              ))}
+              {f.type === "UNDERPERFORMING_CAMPAIGN" && f.evidence?.periods?.matureEnd && f.evidence.periods.matureEnd < f.evidence.periods.end && (
+                <div className="text-[11.5px] text-slate-500 dark:text-slate-400" data-testid="ai-advisor-mature-note">{t("Figures up to {{date}}: orders for the latest days are still being attributed.", { date: fmt.date(f.evidence.periods.matureEnd) })}</div>
+              )}
+              <ItemsTable items={[...mainItems, ...supporting].filter((item) => item.metrics)} fmt={fmt} />
               {f.type === "BUDGET_REALLOCATION" && f.action?.kind === "TRANSFER_BUDGET" && <div className="text-[11.5px] text-slate-500 dark:text-slate-400">{t("Total configured daily budget: unchanged.")}</div>}
               {primary?.inheritedCount > 1 && <div className="text-[11.5px] text-slate-500 dark:text-slate-400">{t("This default bid is used by {{count}} keywords/targets in the ad group without their own bid.", { count: primary.inheritedCount })}</div>}
             </div>
@@ -277,8 +313,8 @@ export default function AiAdvisorCard({ finding, fmt, onFeedback, busy, demo, hi
             <Section title={t("Limitations")}>
               <ul className="m-0 pl-4 list-disc space-y-0.5 text-[12px]">
                 {f.limitations.map((l, i) => <li key={i}>{msg(t, l, fmt)}</li>)}
-                <li>{t("This is not a forecast: no savings or revenue are guaranteed.")}</li>
               </ul>
+              <p className="m-0 mt-1 text-[11.5px] text-slate-400">{t("This is not a forecast: no savings or revenue are guaranteed.")}</p>
             </Section>
           )}
           {(links.length > 1 || copyQuery || related.length > 0) && (

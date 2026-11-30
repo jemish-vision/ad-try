@@ -1170,11 +1170,6 @@ export default function AdminDashboard() {
           />
         </div>
 
-        {/* ── AI Advertising Advisor (saved insights; generated only on request) ── */}
-        <div className="w-full mb-5">
-          <AiAdvisorSection profileId={currentProfileId} currencyCode={activeCurrencyCode} />
-        </div>
-
         {/* ── Row 4: Assigned vs. Without Assign Campaigns ── */}
         <div id="dashboard-campaign-breakdowns" className="w-full mb-5">
           <AssignedCampaignsWidget
@@ -1285,6 +1280,11 @@ export default function AdminDashboard() {
             />
           </div>
         )}
+
+        {/* ── AI Advertising Advisor (saved insights; generated only on request), below the out-of-stock card ── */}
+        <div className="w-full mt-5 mb-5">
+          <AiAdvisorSection profileId={currentProfileId} currencyCode={activeCurrencyCode} />
+        </div>
 
         {/* ── Product Performance Matrix & Top Products: Only visible in Seller View ── */}
         {dashboardMode === "seller" && (
