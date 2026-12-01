@@ -87,6 +87,12 @@ const { getCacheWithLog, setCacheWithLog, deletePatternWithLog } = require("../s
 const { write_logs: ams_write_logs } = require("../../winston/ams/logger");
 const { cron_logs } = require("../../winston/cronAutomation/logger");
 const { ARN_MAP } = require("../helper/amsArn");
+const {
+  acquireMessageLease,
+  releaseMessageLease,
+  markMessageCompleted,
+  isDuplicateKeyError,
+} = require("../../ams-worker/realtimeBatch.cjs");
 
 const {
   buildSqsQueueAlertEmail,
@@ -9026,23 +9032,73 @@ exports.processQueue = async () => {
 };
 
 async function processAMSQueue() {
-  const messages = await retryWithBackoff(
-    () =>
-      SQSMessageSchema.aggregate([
+  const MAX_RETRIES = 3;
+  const LEASE_MS = 180_000;
+  const now = new Date();
+  let messages = [];
+
+  if (typeof SQSMessageSchema.findOneAndUpdate === "function") {
+    const leaseOwner = `ams-queue-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+    const leaseUntil = new Date(now.getTime() + LEASE_MS);
+    const eligibleMatch = {
+      status: { $nin: ["QUARANTINED", "COMPLETED"] },
+      $and: [
         {
-          $match: {
-            $or: [
-              { retryCount: { $exists: false } },
-              { retryCount: { $lt: 3 } }
-            ]
-          }
+          $or: [
+            { retryCount: { $exists: false } },
+            { retryCount: { $lt: MAX_RETRIES } },
+          ],
         },
-        { $sort: { createdAt: 1 } },
-        { $limit: 500 },
-      ]),
-    3,
-    3000,
-  );
+        {
+          $or: [
+            { nextRetryAt: { $exists: false } },
+            { nextRetryAt: null },
+            { nextRetryAt: { $lte: now } },
+          ],
+        },
+        {
+          $or: [
+            { leaseUntil: { $exists: false } },
+            { leaseUntil: null },
+            { leaseUntil: { $lte: now } },
+          ],
+        },
+      ],
+    };
+
+    for (let i = 0; i < 500; i++) {
+      const claimed = await retryWithBackoff(
+        () =>
+          SQSMessageSchema.findOneAndUpdate(
+            eligibleMatch,
+            { $set: { status: "PROCESSING", leaseOwner, leaseUntil } },
+            { sort: { createdAt: 1 }, returnDocument: "after", new: true },
+          ).lean(),
+        3,
+        3000,
+      );
+      if (!claimed) break;
+      messages.push(claimed);
+    }
+  } else {
+    messages = await retryWithBackoff(
+      () =>
+        SQSMessageSchema.aggregate([
+          {
+            $match: {
+              $or: [
+                { retryCount: { $exists: false } },
+                { retryCount: { $lt: MAX_RETRIES } },
+              ],
+            },
+          },
+          { $sort: { createdAt: 1 } },
+          { $limit: 500 },
+        ]),
+      3,
+      3000,
+    );
+  }
 
   if (messages.length === 0) return 0;
 
@@ -9054,8 +9110,42 @@ async function processAMSQueue() {
 
   const deleteIds = [];
   const failedIds = [];
+  const quarantinedIds = [];
 
   let count = 1;
+
+  const markQuarantined = async (messageId, reason, retryIncrement = 0) => {
+    quarantinedIds.push(messageId);
+    ams_write_logs({
+      message: `[AMS Quarantine] Message [${messageId}] moved to QUARANTINED: ${reason}`,
+      log_type: "error",
+    });
+    if (typeof SQSMessageSchema.updateOne !== "function") return;
+    await retryWithBackoff(
+      () =>
+        SQSMessageSchema.updateOne(
+          { _id: messageId },
+          {
+            ...(retryIncrement > 0 ? { $inc: { retryCount: retryIncrement } } : {}),
+            $set: {
+              status: "QUARANTINED",
+              leaseOwner: null,
+              leaseUntil: null,
+              lastError: reason,
+              quarantineReason: reason,
+              quarantinedAt: new Date(),
+            },
+          },
+        ),
+      3,
+      2000,
+    ).catch((dbErr) => {
+      ams_write_logs({
+        message: `Failed to quarantine message [${messageId}]: ${dbErr.message}`,
+        log_type: "error",
+      });
+    });
+  };
 
   await Promise.all(
     messages.map((message) =>
@@ -9082,6 +9172,8 @@ async function processAMSQueue() {
                 requestBody: body,
               }),
             );
+            deleteIds.push(message._id);
+            return;
           }
 
           const profile = profiles.find(
@@ -9090,60 +9182,85 @@ async function processAMSQueue() {
               p.advertiserId === body.advertiser_id,
           );
 
-          if (profile) {
-            switch (body.dataset_id) {
-              case "budget-usage":
-                await updateCampaignBudgetUsage(body, profile);
-                break;
-              case "sp-traffic":
-              case "sb-traffic":
-              case "sd-traffic":
-                await updateKeywordsHourlyData(body, profile);
-                break;
-              case "sp-conversion":
-              case "sb-conversion":
-              case "sd-conversion":
-                await updateConversionData(body, profile);
-                break;
-              case "campaigns":
-              case "ads-campaign-management-campaigns":
-                await updateCampaignManagementData(body, profile);
-                break;
-              case "adgroups":
-              case "ads-campaign-management-adgroups":
-                await updateAdgroupManagementData(body, profile);
-                break;
-              case "targets":
-              case "ads-campaign-management-targets":
-                await updateTargetManagementData(body, profile);
-                break;
-            }
+          if (!profile) {
+            throw new Error(
+              `No active matching profile for marketplace=${body.marketplace_id || "missing"} advertiser=${body.advertiser_id || "missing"}`,
+            );
+          }
+
+          switch (body.dataset_id) {
+            case "budget-usage":
+              await updateCampaignBudgetUsage(body, profile);
+              break;
+            case "sp-traffic":
+            case "sb-traffic":
+            case "sd-traffic":
+              await updateKeywordsHourlyData(body, profile);
+              break;
+            case "sp-conversion":
+            case "sb-conversion":
+            case "sd-conversion":
+              await updateConversionData(body, profile);
+              break;
+            case "campaigns":
+            case "ads-campaign-management-campaigns":
+              await updateCampaignManagementData(body, profile);
+              break;
+            case "adgroups":
+            case "ads-campaign-management-adgroups":
+              await updateAdgroupManagementData(body, profile);
+              break;
+            case "targets":
+            case "ads-campaign-management-targets":
+              await updateTargetManagementData(body, profile);
+              break;
+            default:
+              await markQuarantined(
+                message._id,
+                `Unsupported dataset_id: ${body.dataset_id || "missing"}`,
+              );
+              return;
           }
 
           deleteIds.push(message._id);
         } catch (error) {
-          failedIds.push(message._id);
+          const nextRetryCount = (Number(message.retryCount) || 0) + 1;
           ams_write_logs({
-            message: `Message processing failed [${message._id}]: ${error.message}`,
+            message: `Message processing failed [${message._id}] (attempt ${nextRetryCount}/${MAX_RETRIES}): ${error.message}`,
             log_type: "error",
           });
-          await retryWithBackoff(
-            () =>
-              SQSMessageSchema.updateOne(
-                { _id: message._id },
-                {
-                  $inc: { retryCount: 1 },
-                  $set: { lastError: error.message }
-                }
-              ),
-            3,
-            2000
-          ).catch((dbErr) => {
-            ams_write_logs({
-              message: `Failed to update retryCount for message [${message._id}]: ${dbErr.message}`,
-              log_type: "error",
-            });
-          });
+
+          if (nextRetryCount >= MAX_RETRIES) {
+            await markQuarantined(message._id, error.message, 1);
+          } else {
+            failedIds.push(message._id);
+            const nextRetryAt = new Date(Date.now() + nextRetryCount * 30_000);
+            if (typeof SQSMessageSchema.updateOne === "function") {
+              await retryWithBackoff(
+                () =>
+                  SQSMessageSchema.updateOne(
+                    { _id: message._id },
+                    {
+                      $inc: { retryCount: 1 },
+                      $set: {
+                        status: "PENDING",
+                        leaseOwner: null,
+                        leaseUntil: null,
+                        nextRetryAt,
+                        lastError: error.message,
+                      },
+                    },
+                  ),
+                3,
+                2000,
+              ).catch((dbErr) => {
+                ams_write_logs({
+                  message: `Failed to update retryCount for message [${message._id}]: ${dbErr.message}`,
+                  log_type: "error",
+                });
+              });
+            }
+          }
         }
       }),
     ),
@@ -9158,8 +9275,8 @@ async function processAMSQueue() {
   }
 
   ams_write_logs({
-    message: `Queue batch done — Success: ${deleteIds.length}, Failed: ${failedIds.length}`,
-    log_type: "info",
+    message: `Queue batch done — Success: ${deleteIds.length}, Failed (will retry): ${failedIds.length}, Quarantined: ${quarantinedIds.length}`,
+    log_type: quarantinedIds.length ? "error" : "info",
   });
 
   return messages.length;
@@ -9260,6 +9377,57 @@ const updateCampaignHourlyData = async (
   }
 };
 
+const updateCampaignConversionTotals = async (
+  adTypeSchema,
+  type,
+  profile,
+  reportDate,
+  campaignId,
+) => {
+  const campaignHourlyData = await keywordsHourlyPerformanceSchema.aggregate([
+    {
+      $match: {
+        profileId: profile?.profileId,
+        configId: profile?.configId,
+        campaignId: campaignId,
+        reportDate: reportDate,
+        type,
+      },
+    },
+    {
+      $group: {
+        _id: "$campaignId",
+        totalSales: { $sum: { $ifNull: ["$sales", 0] } },
+        totalUnits: { $sum: { $ifNull: ["$units", 0] } },
+        totalOrders: { $sum: { $ifNull: ["$orders", 0] } },
+      },
+    },
+  ]);
+
+  const totals = campaignHourlyData?.[0];
+  if (totals) {
+    await adTypeSchema
+      .findOneAndUpdate(
+        {
+          profileId: profile?.profileId,
+          configId: profile?.configId,
+          campaignId: campaignId,
+          reportDate: reportDate,
+        },
+        {
+          $set: {
+            "streaming.sales": totals.totalSales,
+            "streaming.units": totals.totalUnits,
+            "streaming.orders": totals.totalOrders,
+            "streaming.lastSyncAt": new Date(),
+          },
+        },
+        { upsert: true },
+      )
+      .lean();
+  }
+};
+
 async function updateCampaignBudgetUsage(data, profile) {
   if (String(data.budget_scope_type || "").toUpperCase() === "PORTFOLIO") return true;
   const timestamp = eventDate(data.usage_updated_timestamp);
@@ -9327,61 +9495,94 @@ async function updateKeywordsHourlyData(data, profile) {
     adTypeSchema = sdCampaignsSchema;
   }
 
-  try {
-    await processedSQSMessageSchema.create(
-      [{ idempotencyId: data.idempotency_id }],
-    );
-  } catch (error) {
-    const isDuplicate = error?.code === 11000
-      || error?.keyPattern?.idempotencyId
-      || error?.writeErrors?.some((e) => e.code === 11000)
-      || (typeof error?.message === "string" && error.message.includes("E11000"));
-    if (isDuplicate) return true;
-    write_logs({ message: `[updateKeywordsHourlyData Error] ${error?.message || error}`, log_type: "error" });
-    return true;
+  const idempotencyKey = data?.idempotency_id ? String(data.idempotency_id) : null;
+  const useLease = Boolean(idempotencyKey && typeof processedSQSMessageSchema?.findOneAndUpdate === "function");
+  const leaseOwner = useLease ? `staged-traffic-${process.pid}-${Math.random().toString(36).slice(2, 10)}` : null;
+  let leaseDoc = null;
+
+  if (useLease) {
+    const lease = await acquireMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+    if (lease.status === "COMPLETED") return true;
+    if (lease.status === "BUSY") throw new Error(`Traffic message ${idempotencyKey} is currently leased`);
+    leaseDoc = lease.doc;
   }
 
-  await keywordsHourlyPerformanceSchema
-    .findOneAndUpdate(
-      {
-        configId: profile.configId,
-        profileId: profile.profileId,
+  try {
+    if (!leaseDoc?.hourlyApplied) {
+      await keywordsHourlyPerformanceSchema
+        .findOneAndUpdate(
+          {
+            configId: profile.configId,
+            profileId: profile.profileId,
+            reportDate,
+            campaignId: Number(data.campaign_id),
+            adGroupId: Number(data.ad_group_id),
+            keywordId: Number(data.keyword_id || data.target_id),
+            placement: placementName,
+            startTime,
+            type,
+          },
+          {
+            $inc: {
+              impressions: data.impressions || 0,
+              clicks: data.clicks || 0,
+              spends: data.cost || 0,
+            },
+            $set: {
+              keywordText: data.keyword_text,
+              matchType: data.match_type,
+              marketplaceId: data.marketplace_id,
+              endTime: endTime,
+            },
+          },
+          { upsert: true, new: true },
+        )
+        .lean();
+
+      if (useLease) {
+        await processedSQSMessageSchema.updateOne(
+          { idempotencyId: idempotencyKey, leaseOwner },
+          { $set: { hourlyApplied: true } },
+        );
+      }
+    }
+
+    if (!leaseDoc?.campaignApplied) {
+      await incrementCampaignTotals(
+        adTypeSchema,
+        profile,
         reportDate,
-        campaignId: Number(data.campaign_id),
-        adGroupId: Number(data.ad_group_id),
-        keywordId: Number(data.keyword_id || data.target_id),
-        placement: placementName,
-        startTime,
-        type,
-      },
-      {
-        $inc: {
+        Number(data.campaign_id),
+        {
           impressions: data.impressions || 0,
           clicks: data.clicks || 0,
-          spends: data.cost || 0,
+          spend: data.cost || 0,
         },
-        $set: {
-          keywordText: data.keyword_text,
-          matchType: data.match_type,
-          marketplaceId: data.marketplace_id,
-          endTime: endTime,
-        },
-      },
-      { upsert: true, new: true },
-    )
-    .lean();
+      );
 
-  await incrementCampaignTotals(
-    adTypeSchema,
-    profile,
-    reportDate,
-    Number(data.campaign_id),
-    {
-      impressions: data.impressions || 0,
-      clicks: data.clicks || 0,
-      spend: data.cost || 0,
-    },
-  );
+      if (useLease) {
+        await processedSQSMessageSchema.updateOne(
+          { idempotencyId: idempotencyKey, leaseOwner },
+          { $set: { campaignApplied: true } },
+        );
+      }
+    }
+
+    if (useLease) {
+      await markMessageCompleted(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+    } else if (idempotencyKey) {
+      try {
+        await processedSQSMessageSchema.create([{ idempotencyId: idempotencyKey }]);
+      } catch (error) {
+        if (!isDuplicateKeyError(error)) throw error;
+      }
+    }
+  } catch (error) {
+    if (useLease) {
+      await releaseMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner).catch(() => {});
+    }
+    throw error;
+  }
 
   return true;
 }
@@ -9424,64 +9625,114 @@ async function updateConversionData(data, profile) {
     adTypeSchema = sdCampaignsSchema;
   }
 
-  try {
-    await processedSQSMessageSchema.create(
-      [{ idempotencyId: data.idempotency_id }],
-    );
-  } catch (error) {
-    const isDuplicate = error?.code === 11000
-      || error?.keyPattern?.idempotencyId
-      || error?.writeErrors?.some((e) => e.code === 11000)
-      || (typeof error?.message === "string" && error.message.includes("E11000"));
-    if (isDuplicate) return true;
-    write_logs({ message: `[updateConversionData Error] ${error?.message || error}`, log_type: "error" });
-    return true;
+  const currentSales = Number(data.attributed_sales_7d ?? data.attributed_sales_14d ?? 0) || 0;
+  const currentUnits = Number(
+    data.attributed_units_ordered_7d ?? data.attributed_units_ordered_14d ?? data.units_sold_14d ?? 0,
+  ) || 0;
+  const currentOrders = Number(
+    data.attributed_conversions_7d ?? data.attributed_conversions_14d ?? data.attributed_units_ordered_7d ?? 0,
+  ) || 0;
+
+  const rawConvTs = data.last_updated_date_time || data.event_time || data.usage_updated_timestamp || data.timestamp;
+  const parsedConvTs = rawConvTs ? new Date(rawConvTs) : null;
+  const convTs = parsedConvTs && Number.isFinite(parsedConvTs.getTime()) ? parsedConvTs : null;
+
+  const idempotencyKey = data?.idempotency_id ? String(data.idempotency_id) : null;
+  const useLease = Boolean(idempotencyKey && typeof processedSQSMessageSchema?.findOneAndUpdate === "function");
+  const leaseOwner = useLease ? `staged-conv-${process.pid}-${Math.random().toString(36).slice(2, 10)}` : null;
+  let leaseDoc = null;
+
+  if (useLease) {
+    const lease = await acquireMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+    if (lease.status === "COMPLETED") return true;
+    if (lease.status === "BUSY") throw new Error(`Conversion message ${idempotencyKey} is currently leased`);
+    leaseDoc = lease.doc;
   }
 
-  const prevDoc = await keywordsHourlyPerformanceSchema
-    .findOneAndUpdate(
-      {
-        configId: profile.configId,
-        profileId: profile.profileId,
-        reportDate,
-        campaignId: Number(data.campaign_id),
-        adGroupId: Number(data.ad_group_id),
-        keywordId: Number(data.keyword_id || data.target_id),
-        placement: placementName,
-        startTime,
-        type,
-      },
-      {
-        $set: {
-          marketplaceId: data.marketplace_id,
-          sales: data.attributed_sales_7d,
-          units: data.attributed_units_ordered_7d,
-          orders: data.attributed_units_ordered_7d,
-          endTime: endTime,
-        },
-      },
-      { upsert: true, new: false },
-    )
-    .lean();
-
-  const prevSales = Number(prevDoc?.sales) || 0;
-  const prevUnits = Number(prevDoc?.units) || 0;
-  const prevOrders = Number(prevDoc?.orders) || 0;
-  const currentSales = Number(data.attributed_sales_7d) || 0;
-  const currentUnits = Number(data.attributed_units_ordered_7d) || 0;
-  const currentOrders = Number(data.attributed_units_ordered_7d) || 0;
-
-  await incrementCampaignTotals(
-    adTypeSchema,
-    profile,
+  const hourlyFilter = {
+    configId: profile.configId,
+    profileId: profile.profileId,
     reportDate,
-    Number(data.campaign_id),
-    {
-      sales: currentSales - prevSales,
-      units: currentUnits - prevUnits,
-      orders: currentOrders - prevOrders,
-    },
-  );
+    campaignId: Number(data.campaign_id),
+    adGroupId: Number(data.ad_group_id),
+    keywordId: Number(data.keyword_id || data.target_id),
+    placement: placementName,
+    startTime,
+    type,
+  };
+
+  try {
+    if (!leaseDoc?.conversionApplied) {
+      let staleSnapshot = false;
+      if (convTs && typeof keywordsHourlyPerformanceSchema.findOne === "function") {
+        const existingHourly = await keywordsHourlyPerformanceSchema
+          .findOne(hourlyFilter)
+          .select("conversionUpdatedAt")
+          .lean();
+        if (existingHourly?.conversionUpdatedAt && new Date(existingHourly.conversionUpdatedAt) > convTs) {
+          staleSnapshot = true;
+        }
+      }
+
+      if (!staleSnapshot) {
+        const setFields = {
+          marketplaceId: data.marketplace_id,
+          sales: currentSales,
+          units: currentUnits,
+          orders: currentOrders,
+          endTime: endTime,
+        };
+        if (convTs) setFields.conversionUpdatedAt = convTs;
+
+        await keywordsHourlyPerformanceSchema
+          .findOneAndUpdate(
+            hourlyFilter,
+            { $set: setFields },
+            { upsert: true, new: true },
+          )
+          .lean();
+      }
+
+      if (useLease) {
+        await processedSQSMessageSchema.updateOne(
+          { idempotencyId: idempotencyKey, leaseOwner },
+          { $set: { conversionApplied: true } },
+        );
+      }
+    }
+
+    if (!leaseDoc?.campaignApplied) {
+      await updateCampaignConversionTotals(
+        adTypeSchema,
+        type,
+        profile,
+        reportDate,
+        Number(data.campaign_id),
+      );
+
+      if (useLease) {
+        await processedSQSMessageSchema.updateOne(
+          { idempotencyId: idempotencyKey, leaseOwner },
+          { $set: { campaignApplied: true } },
+        );
+      }
+    }
+
+    if (useLease) {
+      await markMessageCompleted(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+    } else if (idempotencyKey) {
+      try {
+        await processedSQSMessageSchema.create([{ idempotencyId: idempotencyKey }]);
+      } catch (error) {
+        if (!isDuplicateKeyError(error)) throw error;
+      }
+    }
+  } catch (error) {
+    if (useLease) {
+      await releaseMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner).catch(() => {});
+    }
+    throw error;
+  }
 
   return true;
 }
@@ -9496,37 +9747,38 @@ async function updateCampaignManagementData(data, profile) {
     }
   }
 
-  const campaignIdentity = parsedData?.campaign_id || parsedData?.campaignId || parsedData?.data?.campaign_id;
-  const streamTimestamp = parsedData?.last_updated_date_time || parsedData?.event_timestamp;
-  const streamType = normalizeCampaignAdType(parsedData?.advertising_product_type || parsedData?.ad_product);
-  if (campaignIdentity && (parsedData?.state || parsedData?.delivery_status || parsedData?.serving_status)) {
-    const timestamp = eventDate(streamTimestamp);
-    const previous = await bidDataSchema.findOne({
-      configId: profile.configId, profileId: Number(profile.profileId),
-      campaign_id: { $in: [String(campaignIdentity), Number(campaignIdentity)] }, dataset_id: "ads-campaign-management-campaigns",
-    }).sort({ last_updated_date_time: -1, createdAt: -1 }).lean();
-    const common = { configId: profile.configId, profileId: profile.profileId, campaignId: campaignIdentity, adType: streamType };
-    if (previous?.state && previous?.last_updated_date_time && Number.isFinite(+new Date(previous.last_updated_date_time))) {
-      await observeCampaignStatus({ ...common, dimension: "STATE", value: String(previous.state).toUpperCase(), timestamp: previous.last_updated_date_time });
-    }
-    if (parsedData.state) await observeCampaignStatus({ ...common, dimension: "STATE", value: String(parsedData.state).toUpperCase(), timestamp });
-    const delivery = parsedData.delivery_status || parsedData.serving_status;
-    if (delivery) await observeCampaignStatus({ ...common, dimension: "DELIVERY", value: String(delivery).toUpperCase(), timestamp });
+  const idempotencyKey = parsedData?.idempotency_id ? String(parsedData.idempotency_id) : null;
+  const useLease = Boolean(
+    idempotencyKey &&
+    typeof processedSQSMessageSchema?.findOneAndUpdate === "function" &&
+    typeof acquireMessageLease === "function",
+  );
+  const leaseOwner = useLease ? `staged-camp-mgmt-${process.pid}-${Math.random().toString(36).slice(2, 10)}` : null;
+
+  if (useLease) {
+    const lease = await acquireMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+    if (lease.status === "COMPLETED") return true;
+    if (lease.status === "BUSY") throw new Error(`Campaign management message ${idempotencyKey} is currently leased`);
   }
 
   try {
-    if (parsedData?.idempotency_id) {
-      await new processedSQSMessageSchema({
-        idempotencyId: parsedData.idempotency_id,
-      }).save();
+    const campaignIdentity = parsedData?.campaign_id || parsedData?.campaignId || parsedData?.data?.campaign_id;
+    const streamTimestamp = parsedData?.last_updated_date_time || parsedData?.event_timestamp;
+    const streamType = normalizeCampaignAdType(parsedData?.advertising_product_type || parsedData?.ad_product);
+    if (campaignIdentity && (parsedData?.state || parsedData?.delivery_status || parsedData?.serving_status)) {
+      const timestamp = eventDate(streamTimestamp);
+      const previous = await bidDataSchema.findOne({
+        configId: profile.configId, profileId: Number(profile.profileId),
+        campaign_id: { $in: [String(campaignIdentity), Number(campaignIdentity)] }, dataset_id: "ads-campaign-management-campaigns",
+      }).sort({ last_updated_date_time: -1, createdAt: -1 }).lean();
+      const common = { configId: profile.configId, profileId: profile.profileId, campaignId: campaignIdentity, adType: streamType };
+      if (previous?.state && previous?.last_updated_date_time && Number.isFinite(+new Date(previous.last_updated_date_time))) {
+        await observeCampaignStatus({ ...common, dimension: "STATE", value: String(previous.state).toUpperCase(), timestamp: previous.last_updated_date_time });
+      }
+      if (parsedData.state) await observeCampaignStatus({ ...common, dimension: "STATE", value: String(parsedData.state).toUpperCase(), timestamp });
+      const delivery = parsedData.delivery_status || parsedData.serving_status;
+      if (delivery) await observeCampaignStatus({ ...common, dimension: "DELIVERY", value: String(delivery).toUpperCase(), timestamp });
     }
-  } catch (e) {
-    ams_write_logs({
-      message: `[updateCampaignManagementData SQS Deduplication] ${e?.message || e}`,
-      log_type: "error",
-    });
-    return true;
-  }
 
   try {
     const campaignId = parsedData?.campaign_id || parsedData?.campaignId || parsedData?.data?.campaign_id;
@@ -9681,17 +9933,31 @@ async function updateCampaignManagementData(data, profile) {
     });
   }
 
-  try {
     await new bidDataSchema({
       configId: profile?.configId,
       profileId: Number(profile?.profileId) || profile?.profileId,
       ...(typeof parsedData === "object" && parsedData !== null ? parsedData : {}),
     }).save();
+
+    if (useLease) {
+      await markMessageCompleted(processedSQSMessageSchema, idempotencyKey, leaseOwner, { managementApplied: true });
+    } else if (idempotencyKey) {
+      try {
+        await new processedSQSMessageSchema({ idempotencyId: idempotencyKey }).save();
+      } catch (dupErr) {
+        const isDup = dupErr?.code === 11000 || dupErr?.code === 11001 || (typeof dupErr?.message === "string" && dupErr.message.includes("E11000"));
+        if (!isDup) throw dupErr;
+      }
+    }
   } catch (e) {
+    if (useLease) {
+      await releaseMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner).catch(() => {});
+    }
     ams_write_logs({
       message: `[updateCampaignManagementData Save] ${e?.message || e}`,
       log_type: "error",
     });
+    throw e;
   }
 
   return true;
@@ -9707,22 +9973,23 @@ async function updateAdgroupManagementData(data, profile) {
     }
   }
 
-  try {
-    if (parsedData?.idempotency_id) {
-      await new processedSQSMessageSchema({
-        idempotencyId: parsedData.idempotency_id,
-      }).save();
-    }
-  } catch (e) {
-    ams_write_logs({
-      message: `[updateAdgroupManagementData SQS Deduplication] ${e?.message || e}`,
-      log_type: "error",
-    });
-    return true;
+  const idempotencyKey = parsedData?.idempotency_id ? String(parsedData.idempotency_id) : null;
+  const useLease = Boolean(
+    idempotencyKey &&
+    typeof processedSQSMessageSchema?.findOneAndUpdate === "function" &&
+    typeof acquireMessageLease === "function",
+  );
+  const leaseOwner = useLease ? `staged-ag-mgmt-${process.pid}-${Math.random().toString(36).slice(2, 10)}` : null;
+
+  if (useLease) {
+    const lease = await acquireMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+    if (lease.status === "COMPLETED") return true;
+    if (lease.status === "BUSY") throw new Error(`Adgroup management message ${idempotencyKey} is currently leased`);
   }
 
   try {
-    const adGroupId = parsedData?.ad_group_id || parsedData?.adGroupId || parsedData?.data?.ad_group_id;
+    try {
+      const adGroupId = parsedData?.ad_group_id || parsedData?.adGroupId || parsedData?.data?.ad_group_id;
     const campaignId = parsedData?.campaign_id || parsedData?.campaignId || parsedData?.data?.campaign_id;
 
     if (adGroupId && profile?.configId) {
@@ -9882,17 +10149,30 @@ async function updateAdgroupManagementData(data, profile) {
     });
   }
 
-  try {
     await new bidDataSchema({
       configId: profile?.configId,
       profileId: Number(profile?.profileId) || profile?.profileId,
       ...(typeof parsedData === "object" && parsedData !== null ? parsedData : {}),
     }).save();
+
+    if (useLease) {
+      await markMessageCompleted(processedSQSMessageSchema, idempotencyKey, leaseOwner, { managementApplied: true });
+    } else if (idempotencyKey) {
+      try {
+        await new processedSQSMessageSchema({ idempotencyId: idempotencyKey }).save();
+      } catch (dupErr) {
+        if (!isDuplicateKeyError(dupErr)) throw dupErr;
+      }
+    }
   } catch (e) {
+    if (useLease) {
+      await releaseMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner).catch(() => {});
+    }
     ams_write_logs({
       message: `[updateAdgroupManagementData Save] ${e?.message || e}`,
       log_type: "error",
     });
+    throw e;
   }
 
   return true;
@@ -9908,36 +10188,29 @@ async function updateTargetManagementData(data, profile) {
     }
   }
 
-  try {
-    if (parsedData?.idempotency_id) {
-      await new processedSQSMessageSchema({
-        idempotencyId: parsedData.idempotency_id,
-      }).save();
-    }
-  } catch (e) {
-    ams_write_logs({
-      message: `[updateTargetManagementData SQS Deduplication] ${e?.message || e}`,
-      log_type: "error",
-    });
-    return true;
+  const idempotencyKey = parsedData?.idempotency_id ? String(parsedData.idempotency_id) : null;
+  const useLease = Boolean(
+    idempotencyKey &&
+    typeof processedSQSMessageSchema?.findOneAndUpdate === "function" &&
+    typeof acquireMessageLease === "function",
+  );
+  const leaseOwner = useLease ? `staged-tgt-mgmt-${process.pid}-${Math.random().toString(36).slice(2, 10)}` : null;
+
+  if (useLease) {
+    const lease = await acquireMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+    if (lease.status === "COMPLETED") return true;
+    if (lease.status === "BUSY") throw new Error(`Target management message ${idempotencyKey} is currently leased`);
   }
 
-  // 1. Maintain backward compatibility with bidData
   try {
+    // 1. Maintain backward compatibility with bidData
     await new bidDataSchema({
       configId: profile?.configId,
       profileId: Number(profile?.profileId) || profile?.profileId,
       ...(typeof parsedData === "object" && parsedData !== null ? parsedData : {}),
     }).save();
-  } catch (e) {
-    ams_write_logs({
-      message: `[updateTargetManagementData Save bidData] ${e?.message || e}`,
-      log_type: "error",
-    });
-  }
 
-  // 2. Save structured record in targetingHistory table
-  try {
+    // 2. Save structured record in targetingHistory table
     const rawTargetId = String(parsedData?.target_id || parsedData?.targetId || "");
     const campaignId = String(parsedData?.campaign_id || parsedData?.campaignId || "");
     const adGroupId = String(parsedData?.ad_group_id || parsedData?.adGroupId || "");
@@ -10092,6 +10365,15 @@ async function updateTargetManagementData(data, profile) {
     // (e.g. user just updated bid from our portal, or identical AMS event received),
     // DO NOT insert a duplicate entry in targetingHistory!
     if (newBid !== null && prevRecord && Number(prevRecord.bid) === Number(newBid)) {
+      if (useLease) {
+        await markMessageCompleted(processedSQSMessageSchema, idempotencyKey, leaseOwner, { managementApplied: true });
+      } else if (idempotencyKey) {
+        try {
+          await new processedSQSMessageSchema({ idempotencyId: idempotencyKey }).save();
+        } catch (dupErr) {
+          if (!isDuplicateKeyError(dupErr)) throw dupErr;
+        }
+      }
       return true;
     }
 
@@ -10126,11 +10408,25 @@ async function updateTargetManagementData(data, profile) {
       creation_date_time: parsedData?.creation_date_time || "",
       source: "Amazon Marketing Stream",
     }).save();
+
+    if (useLease) {
+      await markMessageCompleted(processedSQSMessageSchema, idempotencyKey, leaseOwner, { managementApplied: true });
+    } else if (idempotencyKey) {
+      try {
+        await new processedSQSMessageSchema({ idempotencyId: idempotencyKey }).save();
+      } catch (dupErr) {
+        if (!isDuplicateKeyError(dupErr)) throw dupErr;
+      }
+    }
   } catch (historyErr) {
+    if (useLease) {
+      await releaseMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner).catch(() => {});
+    }
     ams_write_logs({
       message: `[updateTargetManagementData Save targetingHistory] ${historyErr?.message || historyErr}`,
       log_type: "error",
     });
+    throw historyErr;
   }
 
   return true;

@@ -32,6 +32,7 @@ const keywordsHourlyPerformanceSchema = new mongoose.Schema(
     orders: { type: Number, default: 0 },
 
     currency: { type: String },
+    conversionUpdatedAt: { type: Date, default: null },
 
     // Retention & Consolidation Flag
     isHourlyAggregated: { type: Boolean, default: false },

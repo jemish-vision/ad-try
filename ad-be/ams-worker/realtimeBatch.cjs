@@ -3,6 +3,8 @@ const mongoose = require("mongoose");
 const moment = require("moment-timezone");
 
 const TRAFFIC_DATASETS = new Set(["sp-traffic", "sb-traffic", "sd-traffic"]);
+const DEFAULT_LEASE_TTL_MS = 180_000;
+const LEASE_CONCURRENCY = 25;
 
 function finiteNumber(value, field) {
     const number = Number(value);
@@ -10,6 +12,39 @@ function finiteNumber(value, field) {
         throw new Error(`Invalid ${field}`);
     }
     return number;
+}
+
+function isDuplicateKeyError(error) {
+    if (!error) return false;
+    if (error.code === 11000 || error.code === 11001) return true;
+    if (Array.isArray(error.writeErrors) && error.writeErrors.length > 0) {
+        return error.writeErrors.every((entry) => entry && (entry.code === 11000 || entry.code === 11001));
+    }
+    return typeof error.message === "string" && error.message.includes("E11000");
+}
+
+function isLegacyCompleted(doc) {
+    return Boolean(doc) && (doc.state === "COMPLETED" || doc.state === undefined);
+}
+
+async function execQuery(queryOrPromise) {
+    if (queryOrPromise && typeof queryOrPromise.lean === "function") {
+        return queryOrPromise.lean();
+    }
+    return queryOrPromise;
+}
+
+async function mapWithConcurrency(items, concurrency, fn) {
+    const results = new Array(items.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+        while (cursor < items.length) {
+            const index = cursor++;
+            results[index] = await fn(items[index], index);
+        }
+    });
+    await Promise.all(workers);
+    return results;
 }
 
 function trafficInstructions(body, profile) {
@@ -111,62 +146,335 @@ function stagedDocument(item, queueUrl) {
     };
 }
 
-async function claimNewMessages(batch, queueUrl, processedModel) {
-    const keys = batch.map((item) => messageKey(item, queueUrl));
-    const existing = await processedModel.find(
-        { idempotencyId: { $in: keys } },
-        { idempotencyId: 1 },
-    ).lean();
-    const claimed = new Set(existing.map((doc) => doc.idempotencyId));
-    const fresh = [];
+/**
+ * Atomically acquire an exclusive lease for an idempotency key on standalone MongoDB.
+ * Legacy records without a `state` field are treated as COMPLETED.
+ */
+async function acquireMessageLease(processedModel, key, leaseOwner, now = new Date(), leaseTtlMs = DEFAULT_LEASE_TTL_MS) {
+    const nowMs = now.getTime();
+    const leaseUntil = new Date(nowMs + leaseTtlMs);
 
-    for (let index = 0; index < batch.length; index++) {
-        if (claimed.has(keys[index])) continue;
-        claimed.add(keys[index]);
-        fresh.push({ item: batch[index], key: keys[index] });
+    try {
+        await processedModel.updateOne(
+            { idempotencyId: key },
+            {
+                $setOnInsert: {
+                    idempotencyId: key,
+                    state: "IN_PROGRESS",
+                    leaseOwner: null,
+                    leaseUntil: new Date(0),
+                    campaignApplied: false,
+                    hourlyApplied: false,
+                    stagedApplied: false,
+                    conversionApplied: false,
+                    managementApplied: false,
+                    createdAt: now,
+                },
+            },
+            { upsert: true },
+        );
+    } catch (error) {
+        if (!isDuplicateKeyError(error)) throw error;
     }
 
-    if (fresh.length) {
-        try {
-            await processedModel.insertMany(
-                fresh.map(({ key }) => ({ idempotencyId: key })),
-                { ordered: false },
-            );
-        } catch (error) {
-            // E11000 duplicate keys are expected when parallel workers encounter the same idempotencyId
-            if (!error.writeErrors && error.code !== 11000) throw error;
-        }
+    const leasedDoc = await execQuery(
+        processedModel.findOneAndUpdate(
+            {
+                idempotencyId: key,
+                state: "IN_PROGRESS",
+                $or: [
+                    { leaseUntil: { $lte: now } },
+                    { leaseUntil: { $exists: false } },
+                    { leaseUntil: null },
+                ],
+            },
+            { $set: { leaseOwner, leaseUntil } },
+            { returnDocument: "after", new: true },
+        ),
+    );
+
+    if (leasedDoc) {
+        return { status: "LEASED", doc: leasedDoc };
     }
-    return fresh.map(({ item }) => item);
+
+    const existing = await execQuery(processedModel.findOne({ idempotencyId: key }));
+    if (isLegacyCompleted(existing)) {
+        return { status: "COMPLETED", doc: existing };
+    }
+    return { status: "BUSY", doc: existing || null };
 }
 
-function groupUpdates(items, queueUrl) {
-    const updates = { SP: [], SB: [], SD: [], hourly: [], staged: [] };
-    for (const item of items) {
-        if (item.kind === "traffic") {
-            updates[item.instructions.campaignKind].push(item.instructions.campaignOp);
-            updates.hourly.push(item.instructions.hourlyOp);
+async function releaseMessageLease(processedModel, key, leaseOwner) {
+    await processedModel.updateOne(
+        { idempotencyId: key, state: "IN_PROGRESS", leaseOwner },
+        { $set: { leaseUntil: new Date(0) }, $unset: { leaseOwner: "" } },
+    );
+}
+
+async function markMessageCompleted(processedModel, key, leaseOwner, extraSet = {}) {
+    await processedModel.updateOne(
+        { idempotencyId: key, leaseOwner },
+        {
+            $set: { state: "COMPLETED", completedAt: new Date(), ...extraSet },
+            $unset: { leaseOwner: "", leaseUntil: "" },
+        },
+    );
+}
+
+async function runBulkWithPartialTracking(model, ops, { ignoreDuplicate = false } = {}) {
+    if (!ops.length) {
+        return { succeededIndexes: new Set(), failedErrors: new Map() };
+    }
+    try {
+        await model.bulkWrite(ops, { ordered: false });
+        return {
+            succeededIndexes: new Set(ops.map((_, index) => index)),
+            failedErrors: new Map(),
+        };
+    } catch (error) {
+        const failedErrors = new Map();
+        if (Array.isArray(error?.writeErrors) && error.writeErrors.length > 0) {
+            for (const writeErr of error.writeErrors) {
+                if (ignoreDuplicate && (writeErr.code === 11000 || writeErr.code === 11001)) {
+                    continue;
+                }
+                const message = writeErr.errmsg || writeErr.message || error.message || "Bulk write item failed";
+                failedErrors.set(writeErr.index, new Error(message));
+            }
+            const succeededIndexes = new Set();
+            for (let i = 0; i < ops.length; i++) {
+                if (!failedErrors.has(i)) succeededIndexes.add(i);
+            }
+            return { succeededIndexes, failedErrors };
+        }
+        for (let i = 0; i < ops.length; i++) {
+            failedErrors.set(i, error instanceof Error ? error : new Error(String(error)));
+        }
+        return { succeededIndexes: new Set(), failedErrors };
+    }
+}
+
+async function persistStepProgress(processedModel, entries, leaseOwner, flagField) {
+    if (!entries.length) return;
+    const keys = entries.map((entry) => entry.key);
+    await processedModel.updateMany(
+        { idempotencyId: { $in: keys }, state: "IN_PROGRESS", leaseOwner },
+        { $set: { [flagField]: true } },
+    );
+    for (const entry of entries) {
+        entry.doc[flagField] = true;
+    }
+}
+
+/**
+ * Persist a batch without MongoDB transactions (safe on standalone MongoDB instances).
+ * Uses atomic per-message leases and step progress so crashes, retries, and concurrent
+ * workers never lose writes or double-increment metrics.
+ */
+async function persistBatch(batch, queueUrl, models, _connection, options = {}) {
+    if (!batch || batch.length === 0) return [];
+
+    const now = options.now instanceof Date ? options.now : new Date();
+    const nowMs = now.getTime();
+    const leaseTtlMs = Number(options.leaseTtlMs) > 0 ? Number(options.leaseTtlMs) : DEFAULT_LEASE_TTL_MS;
+    const leaseOwner = options.leaseOwner || crypto.randomUUID();
+
+    // Group in-batch duplicates under one idempotency key while preserving all receipt handles.
+    const entriesByKey = new Map();
+    for (const item of batch) {
+        const key = messageKey(item, queueUrl);
+        if (!entriesByKey.has(key)) {
+            entriesByKey.set(key, {
+                key,
+                item,
+                receipts: new Set([item.receiptHandle]),
+                doc: null,
+                error: null,
+            });
         } else {
-            updates.staged.push({ insertOne: { document: stagedDocument(item, queueUrl) } });
+            entriesByKey.get(key).receipts.add(item.receiptHandle);
         }
     }
-    return updates;
-}
 
-async function writeUpdates(updates, models) {
-    for (const [kind, model] of [["SP", models.sp], ["SB", models.sb], ["SD", models.sd]]) {
-        if (updates[kind].length) await model.bulkWrite(updates[kind], { ordered: false });
+    const entries = [...entriesByKey.values()];
+    const existingDocs = await execQuery(
+        models.processed.find(
+            { idempotencyId: { $in: entries.map((entry) => entry.key) } },
+            { idempotencyId: 1, state: 1, leaseUntil: 1, campaignApplied: 1, hourlyApplied: 1, stagedApplied: 1 },
+        ),
+    );
+    const existingMap = new Map((existingDocs || []).map((doc) => [doc.idempotencyId, doc]));
+
+    const ackReceipts = new Set();
+    const candidates = [];
+
+    for (const entry of entries) {
+        const existing = existingMap.get(entry.key);
+        if (isLegacyCompleted(existing)) {
+            for (const r of entry.receipts) ackReceipts.add(r);
+            continue;
+        }
+        if (existing?.state === "IN_PROGRESS" && existing.leaseUntil && new Date(existing.leaseUntil).getTime() > nowMs) {
+            // Another active worker owns this message; leave it in SQS.
+            continue;
+        }
+        candidates.push(entry);
     }
-    if (updates.hourly.length) await models.hourly.bulkWrite(updates.hourly, { ordered: false });
-    if (updates.staged.length) await models.staged.bulkWrite(updates.staged, { ordered: false });
+
+    const leasedEntries = [];
+    if (candidates.length > 0) {
+        const leaseResults = await mapWithConcurrency(
+            candidates,
+            LEASE_CONCURRENCY,
+            async (entry) => ({
+                entry,
+                outcome: await acquireMessageLease(models.processed, entry.key, leaseOwner, now, leaseTtlMs),
+            }),
+        );
+
+        for (const { entry, outcome } of leaseResults) {
+            if (outcome.status === "COMPLETED") {
+                for (const r of entry.receipts) ackReceipts.add(r);
+            } else if (outcome.status === "LEASED") {
+                entry.doc = outcome.doc;
+                leasedEntries.push(entry);
+            }
+            // If BUSY, another worker acquired the lease; do not write or ack.
+        }
+    }
+
+    if (leasedEntries.length === 0) {
+        return [...ackReceipts];
+    }
+
+    // 1. Traffic campaign updates (only for entries not yet campaignApplied)
+    const campaignTargets = { SP: [], SB: [], SD: [] };
+    for (const entry of leasedEntries) {
+        if (entry.item.kind === "traffic" && !entry.doc.campaignApplied) {
+            campaignTargets[entry.item.instructions.campaignKind].push(entry);
+        }
+    }
+    for (const [kind, model] of [["SP", models.sp], ["SB", models.sb], ["SD", models.sd]]) {
+        const subset = campaignTargets[kind];
+        if (!subset.length) continue;
+        const ops = subset.map((entry) => entry.item.instructions.campaignOp);
+        const { succeededIndexes, failedErrors } = await runBulkWithPartialTracking(model, ops);
+        const succeededEntries = [];
+        for (const idx of succeededIndexes) succeededEntries.push(subset[idx]);
+        for (const [idx, err] of failedErrors.entries()) subset[idx].error = subset[idx].error || err;
+        await persistStepProgress(models.processed, succeededEntries, leaseOwner, "campaignApplied");
+    }
+
+    // 2. Traffic hourly updates (only for entries not yet hourlyApplied)
+    const hourlyTargets = leasedEntries.filter(
+        (entry) => entry.item.kind === "traffic" && !entry.doc.hourlyApplied,
+    );
+    if (hourlyTargets.length > 0) {
+        const ops = hourlyTargets.map((entry) => entry.item.instructions.hourlyOp);
+        const { succeededIndexes, failedErrors } = await runBulkWithPartialTracking(models.hourly, ops);
+        const succeededEntries = [];
+        for (const idx of succeededIndexes) succeededEntries.push(hourlyTargets[idx]);
+        for (const [idx, err] of failedErrors.entries()) hourlyTargets[idx].error = hourlyTargets[idx].error || err;
+        await persistStepProgress(models.processed, succeededEntries, leaseOwner, "hourlyApplied");
+    }
+
+    // 3. Staged messages (only for entries not yet stagedApplied; idempotent $setOnInsert by deterministic _id)
+    const stagedTargets = leasedEntries.filter(
+        (entry) => entry.item.kind !== "traffic" && !entry.doc.stagedApplied,
+    );
+    if (stagedTargets.length > 0) {
+        const ops = stagedTargets.map((entry) => {
+            const doc = stagedDocument(entry.item, queueUrl);
+            return {
+                updateOne: {
+                    filter: { _id: doc._id },
+                    update: { $setOnInsert: doc },
+                    upsert: true,
+                },
+            };
+        });
+        const { succeededIndexes, failedErrors } = await runBulkWithPartialTracking(models.staged, ops, { ignoreDuplicate: true });
+        const succeededEntries = [];
+        for (const idx of succeededIndexes) succeededEntries.push(stagedTargets[idx]);
+        for (const [idx, err] of failedErrors.entries()) stagedTargets[idx].error = stagedTargets[idx].error || err;
+        await persistStepProgress(models.processed, succeededEntries, leaseOwner, "stagedApplied");
+    }
+
+    // 4. Finalize completed entries vs release leases on incomplete entries
+    const completedEntries = [];
+    const incompleteEntries = [];
+    const errors = [];
+
+    for (const entry of leasedEntries) {
+        const isDone = entry.item.kind === "traffic"
+            ? Boolean(entry.doc.campaignApplied && entry.doc.hourlyApplied)
+            : Boolean(entry.doc.stagedApplied);
+
+        if (isDone && !entry.error) {
+            completedEntries.push(entry);
+        } else {
+            incompleteEntries.push(entry);
+            if (entry.error) errors.push(entry.error);
+        }
+    }
+
+    if (completedEntries.length > 0) {
+        const res = await models.processed.updateMany(
+            { idempotencyId: { $in: completedEntries.map((entry) => entry.key) }, leaseOwner },
+            {
+                $set: { state: "COMPLETED", completedAt: new Date() },
+                $unset: { leaseOwner: "", leaseUntil: "" },
+            },
+        );
+        // Only ack receipts if completion persisted (guard against lost lease on expired TTL).
+        if (res?.matchedCount === undefined || res.matchedCount === completedEntries.length) {
+            for (const entry of completedEntries) {
+                for (const r of entry.receipts) ackReceipts.add(r);
+            }
+        } else {
+            const finalized = await execQuery(
+                models.processed.find(
+                    { idempotencyId: { $in: completedEntries.map((entry) => entry.key) }, state: "COMPLETED" },
+                    { idempotencyId: 1 },
+                ),
+            );
+            const finalizedSet = new Set((finalized || []).map((doc) => doc.idempotencyId));
+            for (const entry of completedEntries) {
+                if (finalizedSet.has(entry.key)) {
+                    for (const r of entry.receipts) ackReceipts.add(r);
+                }
+            }
+        }
+    }
+
+    if (incompleteEntries.length > 0) {
+        await models.processed.updateMany(
+            { idempotencyId: { $in: incompleteEntries.map((entry) => entry.key) }, state: "IN_PROGRESS", leaseOwner },
+            { $set: { leaseUntil: new Date(0) }, $unset: { leaseOwner: "" } },
+        ).catch(() => {});
+    }
+
+    if (errors.length > 0 && typeof options.onPartialFailure === "function") {
+        options.onPartialFailure(errors);
+    }
+
+    if (ackReceipts.size === 0 && errors.length > 0) {
+        throw errors[0];
+    }
+
+    return [...ackReceipts];
 }
 
-// Persist batch without MongoDB transactions (supports standalone MongoDB instances)
-async function persistBatch(batch, queueUrl, models, connection) {
-    const newMessages = await claimNewMessages(batch, queueUrl, models.processed);
-    const updates = groupUpdates(newMessages, queueUrl);
-    await writeUpdates(updates, models);
-    return [...new Set(batch.map((item) => item.receiptHandle))];
-}
-
-module.exports = { TRAFFIC_DATASETS, trafficInstructions, persistBatch, messageKey };
+module.exports = {
+    TRAFFIC_DATASETS,
+    DEFAULT_LEASE_TTL_MS,
+    trafficInstructions,
+    persistBatch,
+    messageKey,
+    acquireMessageLease,
+    releaseMessageLease,
+    markMessageCompleted,
+    isDuplicateKeyError,
+    isLegacyCompleted,
+    execQuery,
+};
