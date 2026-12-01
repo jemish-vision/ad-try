@@ -243,9 +243,9 @@ const HOURLY_IDENTITY_FIELDS = [
     "keywordId", "placement", "startTime", "type",
 ];
 const CAMPAIGN_IDENTITY_FIELDS = ["configId", "profileId", "campaignId", "reportDate", "type"];
-// Traffic message ids remembered on each hourly row. A row normally receives a handful
-// of messages, so this bounds the array while covering any realistic redelivery.
-const HOURLY_MESSAGE_HISTORY = 100;
+// Keep application evidence for the lifetime of the hourly row. A count-limited list
+// can evict an unfinished message after its $inc landed but before progress persisted.
+// Later traffic must not make retrying that message apply its delta again.
 const OR_CHUNK_SIZE = 200;
 
 function identityOf(doc, fields) {
@@ -335,7 +335,7 @@ async function applyHourlyTraffic(hourlyModel, writes) {
                 update: {
                     $inc: write.inc,
                     $set: write.set,
-                    $push: { streamMessageIds: { $each: [write.key], $slice: -HOURLY_MESSAGE_HISTORY } },
+                    $push: { streamMessageIds: { $each: [write.key] } },
                 },
             },
         });
@@ -711,5 +711,4 @@ module.exports = {
     applyHourlyTraffic,
     applyHourlyConversion,
     recomputeCampaignTotals,
-    HOURLY_MESSAGE_HISTORY,
 };

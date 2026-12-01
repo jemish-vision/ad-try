@@ -14,7 +14,7 @@
 
 Standalone MongoDB has no multi-document transactions, so every write is safe to repeat on its own:
 
-- **Hourly traffic rows.** The `$inc` and the message id are written in one single-document update (`streamMessageIds`, last 100 ids per row). A message already on the row is skipped, even if the worker crashed after the write and before saving its progress.
+- **Hourly traffic rows.** The `$inc` and the message id are written in one single-document update (`streamMessageIds`, retained for the row's lifetime). A message already on the row is skipped, even if the worker crashed after the write and before saving its progress and more than 100 later messages arrived. Do not truncate the IDs independently of the row: outstanding retries still need this evidence. Metadata grows with the number of unique messages for the hourly identity and is removed with the row under its retention policy.
 - **Campaign-day totals** (`streaming.*`). These are recalculated from the hourly rows, never incremented. `streaming.computedAt` stops a slower recalculation from overwriting a newer one. They are written with `bulkWrite`, because the campaign models' `findOneAndUpdate` hook would reset ACoS, ROAS, CPC, CVR and CTR.
 - **Conversion snapshots.** A snapshot replaces the hourly values only if it is newer than the stored one (`conversionUpdatedAt`). The version is a timestamp in the message if there is one, otherwise the SQS sent time, otherwise the time it was staged.
 - **Management events.** The raw event row (`bidData`) gets an id derived from the message's idempotency id, so a retry cannot store it twice.

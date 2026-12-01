@@ -10,7 +10,7 @@ const moment = require("moment-timezone");
 const realtimeBatch = require("../../ams-worker/realtimeBatch.cjs");
 const { createFakeModel } = require("../helpers/fakeMongoModel");
 
-const { persistBatch, trafficInstructions, recomputeCampaignTotals, HOURLY_MESSAGE_HISTORY } = realtimeBatch;
+const { persistBatch, trafficInstructions, recomputeCampaignTotals } = realtimeBatch;
 
 // These tests check final figures, not call counts: each scenario must leave the hourly
 // row and the campaign-day totals exactly as if every message had been applied once.
@@ -255,15 +255,48 @@ test("a slower recalculation never overwrites newer campaign totals", async () =
   assert.equal(doc.streaming.clicks, 999);
 });
 
-test("each hourly row remembers a bounded number of message ids", async () => {
+test("a crashed message is not counted twice after more than 100 later messages for its hour", async () => {
   const models = makeModels();
-  const batch = Array.from({ length: HOURLY_MESSAGE_HISTORY + 5 }, (_, i) => (
+  const original = trafficItem("t-rollover", { clicks: 1, impressions: 1, cost: 1 });
+  models.processed.injectFault({
+    method: "updateMany",
+    when: (_filter, update) => update.$set?.hourlyApplied,
+    error: new Error("crash before hourly progress"),
+  });
+  await assert.rejects(persistBatch([original], QUEUE, models), /crash before hourly progress/);
+
+  await persistBatch(Array.from({ length: 101 }, (_, i) => (
+    trafficItem(`t-intervening-${i}`, { clicks: 1, impressions: 1, cost: 1 })
+  )), QUEUE, models);
+  assert.equal(hourlyFor(models)[0].clicks, 102);
+
+  const receipts = await Promise.all([
+    persistBatch([original], QUEUE, models, null, { now: LATER(), leaseOwner: "retry-a" }),
+    persistBatch([original], QUEUE, models, null, { now: LATER(), leaseOwner: "retry-b" }),
+  ]);
+  assert.ok(receipts.some((result) => result.includes(original.receiptHandle)));
+  assertTraffic(models, { impressions: 102, clicks: 102, spend: 102 });
+  assert.equal(models.processed.docs.find((doc) => doc.idempotencyId === "t-rollover").state, "COMPLETED");
+  assert.equal(hourlyFor(models)[0].streamMessageIds.filter((id) => id === "t-rollover").length, 1);
+});
+
+test("hourly application evidence survives later traffic and completed-marker expiry", async () => {
+  const models = makeModels();
+  const messageCount = 205;
+  const batch = Array.from({ length: messageCount }, (_, i) => (
     trafficItem(`t-many-${i}`, { clicks: 1, impressions: 1, cost: 1 })
   ));
   await persistBatch(batch, QUEUE, models);
   const row = hourlyFor(models)[0];
-  assert.equal(row.clicks, HOURLY_MESSAGE_HISTORY + 5);
-  assert.equal(row.streamMessageIds.length, HOURLY_MESSAGE_HISTORY);
+  assert.equal(row.clicks, messageCount);
+  assert.equal(row.streamMessageIds.length, messageCount);
+
+  // Simulate expiry of the separate completed marker; row-level evidence must
+  // still prevent a replay of the earliest message from changing its totals.
+  await models.processed.deleteOne({ idempotencyId: "t-many-0" });
+  assert.deepEqual(await persistBatch([batch[0]], QUEUE, models), [batch[0].receiptHandle]);
+  assertTraffic(models, { impressions: messageCount, clicks: messageCount, spend: messageCount });
+  assert.equal(row.streamMessageIds.length, messageCount);
 });
 
 test("legacy markers count as completed; other marker errors are not swallowed", async () => {
