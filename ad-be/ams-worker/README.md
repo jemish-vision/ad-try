@@ -23,13 +23,7 @@ Invalid JSON, unsupported datasets, and messages without one clear active profil
 
 ## Staged queue (`processAMSQueue` in `campaign.controller.js`)
 
-Rows are claimed one at a time with a lease that is renewed while the batch runs. A failed row is retried after 30 and then 60 seconds; after 3 failures it is marked `QUARANTINED` and kept. List or requeue stuck rows with:
-
-```bash
-npm run ams-quarantine -- list
-npm run ams-quarantine -- requeue --all          # dry run
-npm run ams-quarantine -- requeue --all --apply
-```
+Rows are claimed one at a time with a lease that is renewed while the batch runs. A failed row is retried after 30 and then 60 seconds; after 3 failures it is marked `QUARANTINED` and kept.
 
 ## Indexes and tests
 

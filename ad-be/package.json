@@ -32,7 +32,6 @@
     "test-queues": "node --test test/queues/*.test.js",
     "shadow-verify": "node scripts/run-shadow-dryrun-verification.js",
     "monitor-queues": "node scripts/monitor-queues.js",
-    "ams-quarantine": "node scripts/ams-quarantine.js",
     "test-ams": "node --test test/unit/amsV1Durability.test.js"
   },
   "repository": {
