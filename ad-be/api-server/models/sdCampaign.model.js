@@ -112,6 +112,17 @@ const sdCampaignsSchema = new mongoose.Schema(
     importSourceVersion: {
       type: Number,
     },
+    // AMS stream totals for this campaign-day, recalculated from hourly rows.
+    streaming: {
+      impressions: { type: Number, default: 0 },
+      clicks: { type: Number, default: 0 },
+      spend: { type: Number, default: 0 },
+      sales: { type: Number, default: 0 },
+      units: { type: Number, default: 0 },
+      orders: { type: Number, default: null },
+      lastSyncAt: { type: Date },
+      computedAt: { type: Date },
+    },
   },
   { timestamps: true }
 );

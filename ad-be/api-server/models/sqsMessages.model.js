@@ -5,6 +5,8 @@ const SQSMessageSchema = new mongoose.Schema({
     receiptHandle: { type: String },
     body: { type: Object },
     message: { type: String },
+    // SQS SentTimestamp: orders conversion snapshots for the same hour.
+    sentAt: { type: Date, default: null },
     status: {
         type: String,
         enum: ["PENDING", "PROCESSING", "QUARANTINED"],

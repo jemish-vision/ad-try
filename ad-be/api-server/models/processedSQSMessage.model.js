@@ -45,7 +45,8 @@ const processedSQSMessageSchema = new mongoose.Schema({
   createdAt: {
     type: Date,
     default: Date.now,
-    expires: '7d' // Automatically deletes record after 7 days
+    // Longer than SQS's 14-day maximum retention, so a late redelivery is still recognised.
+    expires: '15d'
   }
 });
 

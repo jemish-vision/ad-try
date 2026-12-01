@@ -217,10 +217,12 @@ async function prepareMessage(message) {
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Invalid JSON object");
     if (!message.MessageId || !message.ReceiptHandle) throw new Error("Missing SQS identity");
 
+    const sentTimestamp = Number(message.Attributes?.SentTimestamp);
     const item = {
         body,
         messageId: message.MessageId,
         receiptHandle: message.ReceiptHandle,
+        sentAt: Number.isFinite(sentTimestamp) && sentTimestamp > 0 ? new Date(sentTimestamp) : null,
     };
     if (TRAFFIC_DATASETS.has(body.dataset_id)) {
         const profile = await findActiveProfile(body);
@@ -242,6 +244,7 @@ async function receiveAndBufferMessages(buffer, workerId) {
         MaxNumberOfMessages: 10,
         WaitTimeSeconds: 20,
         VisibilityTimeout: 120,
+        MessageSystemAttributeNames: ["SentTimestamp"],
     }), { abortSignal: buffer.abortController.signal });
 
     const validItems = [];

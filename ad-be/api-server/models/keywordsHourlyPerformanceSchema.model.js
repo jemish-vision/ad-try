@@ -33,6 +33,8 @@ const keywordsHourlyPerformanceSchema = new mongoose.Schema(
 
     currency: { type: String },
     conversionUpdatedAt: { type: Date, default: null },
+    // Recent AMS traffic message ids already added to this row (exactly-once $inc).
+    streamMessageIds: { type: [String], default: undefined, select: false },
 
     // Retention & Consolidation Flag
     isHourlyAggregated: { type: Boolean, default: false },

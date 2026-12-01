@@ -131,6 +131,8 @@ const campaignsSchema = new mongoose.Schema(
       units: { type: Number, default: 0 },
       orders: { type: Number, default: null },
       lastSyncAt: { type: Date },
+      // When these totals were recalculated from hourly rows; newer results win.
+      computedAt: { type: Date },
     },
     budgetTracking: {
       isOutOfBudget: { type: Boolean },

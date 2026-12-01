@@ -75,12 +75,6 @@ function trafficInstructions(body, profile) {
         "Top of Search": "Top of Search",
     }[body.placement] || "";
     const type = body.dataset_id.slice(0, 2).toUpperCase();
-    const campaignFilter = {
-        profileId: profile.profileId,
-        configId: profile.configId,
-        campaignId,
-        reportDate,
-    };
     const hourlyFilter = {
         configId: profile.configId,
         profileId: profile.profileId,
@@ -101,29 +95,17 @@ function trafficInstructions(body, profile) {
 
     return {
         campaignKind: type,
-        campaignOp: {
-            updateOne: {
-                filter: campaignFilter,
-                update: {
-                    $inc: {
-                        "streaming.impressions": impressions,
-                        "streaming.clicks": clicks,
-                        "streaming.spend": cost,
-                    },
-                    $set: { "streaming.lastSyncAt": new Date() },
-                },
-                upsert: true,
-            },
+        hourly: {
+            filter: hourlyFilter,
+            inc: { impressions, clicks, spends: cost },
+            set: hourlySet,
         },
-        hourlyOp: {
-            updateOne: {
-                filter: hourlyFilter,
-                update: {
-                    $inc: { impressions, clicks, spends: cost },
-                    $set: hourlySet,
-                },
-                upsert: true,
-            },
+        campaign: {
+            configId: profile.configId,
+            profileId: profile.profileId,
+            campaignId,
+            reportDate,
+            type,
         },
     };
 }
@@ -143,6 +125,8 @@ function stagedDocument(item, queueUrl) {
         receiptHandle: item.receiptHandle,
         body: item.body,
         message: item.message,
+        // When SQS received the message: orders conversion snapshots that carry no timestamp.
+        sentAt: item.sentAt instanceof Date && Number.isFinite(item.sentAt.getTime()) ? item.sentAt : null,
     };
 }
 
@@ -254,6 +238,247 @@ async function runBulkWithPartialTracking(model, ops, { ignoreDuplicate = false 
     }
 }
 
+const HOURLY_IDENTITY_FIELDS = [
+    "configId", "profileId", "reportDate", "campaignId", "adGroupId",
+    "keywordId", "placement", "startTime", "type",
+];
+const CAMPAIGN_IDENTITY_FIELDS = ["configId", "profileId", "campaignId", "reportDate", "type"];
+// Traffic message ids remembered on each hourly row. A row normally receives a handful
+// of messages, so this bounds the array while covering any realistic redelivery.
+const HOURLY_MESSAGE_HISTORY = 100;
+const OR_CHUNK_SIZE = 200;
+
+function identityOf(doc, fields) {
+    return JSON.stringify(fields.map((field) => {
+        const value = doc?.[field];
+        return value === undefined || value === null ? null : String(value);
+    }));
+}
+
+function pickFields(doc, fields) {
+    const out = {};
+    for (const field of fields) out[field] = doc[field];
+    return out;
+}
+
+/**
+ * Make sure one document exists per identity, then return the lowest _id for each.
+ * Writes then target that single document by _id, so the per-document conditions
+ * below stay correct even if historical duplicates exist (non-unique index fallback).
+ */
+async function resolveTargetDocuments(model, filtersByIdentity, fields, setOnInsertByIdentity) {
+    const failed = new Map();
+    const identities = [...filtersByIdentity.keys()];
+    const ensureOps = identities.map((identity) => ({
+        updateOne: {
+            filter: filtersByIdentity.get(identity),
+            update: { $setOnInsert: setOnInsertByIdentity.get(identity) },
+            upsert: true,
+        },
+    }));
+    const ensured = await runBulkWithPartialTracking(model, ensureOps, { ignoreDuplicate: true });
+    for (const [index, error] of ensured.failedErrors.entries()) failed.set(identities[index], error);
+
+    const ids = new Map();
+    const lookups = identities.filter((identity) => !failed.has(identity));
+    for (let index = 0; index < lookups.length; index += OR_CHUNK_SIZE) {
+        const chunk = lookups.slice(index, index + OR_CHUNK_SIZE);
+        const projection = Object.fromEntries([["_id", 1], ...fields.map((field) => [field, 1])]);
+        const docs = await execQuery(model.find(
+            { $or: chunk.map((identity) => filtersByIdentity.get(identity)) },
+            projection,
+            { sort: { _id: 1 } },
+        ));
+        for (const doc of docs || []) {
+            const identity = identityOf(doc, fields);
+            if (!ids.has(identity)) ids.set(identity, doc._id);
+        }
+    }
+    for (const identity of lookups) {
+        if (!ids.has(identity)) failed.set(identity, new Error("Target document missing after upsert"));
+    }
+    return { ids, failed };
+}
+
+/**
+ * Apply traffic deltas to hourly rows exactly once per message.
+ * The $inc and the message id are written in one single-document update, so a crash,
+ * retry or second worker can never add the same message twice (no transactions needed).
+ */
+async function applyHourlyTraffic(hourlyModel, writes) {
+    const filtersByIdentity = new Map();
+    const setOnInsertByIdentity = new Map();
+    for (const write of writes) {
+        const identity = identityOf(write.filter, HOURLY_IDENTITY_FIELDS);
+        if (!filtersByIdentity.has(identity)) {
+            filtersByIdentity.set(identity, pickFields(write.filter, HOURLY_IDENTITY_FIELDS));
+            setOnInsertByIdentity.set(identity, { ...write.set });
+        }
+    }
+    const { ids, failed } = await resolveTargetDocuments(
+        hourlyModel, filtersByIdentity, HOURLY_IDENTITY_FIELDS, setOnInsertByIdentity,
+    );
+
+    const failedErrors = new Map();
+    const opIndexes = [];
+    const ops = [];
+    writes.forEach((write, index) => {
+        const identity = identityOf(write.filter, HOURLY_IDENTITY_FIELDS);
+        if (failed.has(identity)) {
+            failedErrors.set(index, failed.get(identity));
+            return;
+        }
+        opIndexes.push(index);
+        ops.push({
+            updateOne: {
+                filter: { _id: ids.get(identity), streamMessageIds: { $ne: write.key } },
+                update: {
+                    $inc: write.inc,
+                    $set: write.set,
+                    $push: { streamMessageIds: { $each: [write.key], $slice: -HOURLY_MESSAGE_HISTORY } },
+                },
+            },
+        });
+    });
+    // A non-match means this message id is already on the row: it was applied before.
+    const applied = await runBulkWithPartialTracking(hourlyModel, ops);
+    for (const [opIndex, error] of applied.failedErrors.entries()) failedErrors.set(opIndexes[opIndex], error);
+    return { failedErrors };
+}
+
+/**
+ * Store a conversion snapshot on its hourly row unless a newer snapshot is already there.
+ * The version check and the write are one single-document update.
+ */
+async function applyHourlyConversion(hourlyModel, { filter, set, version }) {
+    const identity = identityOf(filter, HOURLY_IDENTITY_FIELDS);
+    const { ids, failed } = await resolveTargetDocuments(
+        hourlyModel,
+        new Map([[identity, pickFields(filter, HOURLY_IDENTITY_FIELDS)]]),
+        HOURLY_IDENTITY_FIELDS,
+        new Map([[identity, { marketplaceId: set.marketplaceId, endTime: set.endTime }]]),
+    );
+    if (failed.has(identity)) throw failed.get(identity);
+
+    if (!version) {
+        await hourlyModel.updateOne({ _id: ids.get(identity) }, { $set: set });
+        return { applied: true };
+    }
+    const result = await hourlyModel.updateOne(
+        {
+            _id: ids.get(identity),
+            $or: [
+                { conversionUpdatedAt: { $exists: false } },
+                { conversionUpdatedAt: null },
+                { conversionUpdatedAt: { $lte: version } },
+            ],
+        },
+        { $set: { ...set, conversionUpdatedAt: version } },
+    );
+    return { applied: result?.matchedCount !== 0 };
+}
+
+/**
+ * Recalculate campaign-day streaming totals from the hourly rows.
+ * Setting totals from the source (instead of $inc) is safe to repeat. computedAt stops
+ * a slower worker that read older hourly data from overwriting a newer result.
+ * bulkWrite updateOne is used on purpose: the campaign models' findOneAndUpdate hook
+ * rewrites updates and would reset acos/roas/cpc/cvr/ctr.
+ */
+async function recomputeCampaignTotals(hourlyModel, campaignModels, targets) {
+    const failed = new Map();
+    const unique = new Map();
+    for (const target of targets) {
+        const identity = identityOf(target, CAMPAIGN_IDENTITY_FIELDS);
+        if (!unique.has(identity)) unique.set(identity, pickFields(target, CAMPAIGN_IDENTITY_FIELDS));
+    }
+    if (!unique.size) return { failed };
+
+    const computedAt = new Date();
+    const totals = new Map();
+    const identities = [...unique.keys()];
+    try {
+        for (let index = 0; index < identities.length; index += OR_CHUNK_SIZE) {
+            const chunk = identities.slice(index, index + OR_CHUNK_SIZE).map((identity) => unique.get(identity));
+            const sum = (field) => ({ $sum: { $ifNull: [`$${field}`, 0] } });
+            const rows = await hourlyModel.aggregate([
+                { $match: { $or: chunk } },
+                {
+                    $group: {
+                        _id: {
+                            configId: "$configId", profileId: "$profileId", campaignId: "$campaignId",
+                            reportDate: "$reportDate", type: "$type",
+                        },
+                        impressions: sum("impressions"),
+                        clicks: sum("clicks"),
+                        spends: sum("spends"),
+                        sales: sum("sales"),
+                        units: sum("units"),
+                        orders: sum("orders"),
+                    },
+                },
+            ]);
+            for (const row of rows || []) totals.set(identityOf(row._id, CAMPAIGN_IDENTITY_FIELDS), row);
+        }
+    } catch (error) {
+        for (const identity of identities) failed.set(identity, error);
+        return { failed };
+    }
+
+    for (const kind of ["SP", "SB", "SD"]) {
+        const model = campaignModels[kind];
+        const kindIdentities = identities.filter((identity) => unique.get(identity).type === kind && totals.has(identity));
+        if (!kindIdentities.length) continue;
+        if (!model) {
+            for (const identity of kindIdentities) failed.set(identity, new Error(`No campaign model for ${kind}`));
+            continue;
+        }
+        const campaignFilter = (identity) => {
+            const { configId, profileId, campaignId, reportDate } = unique.get(identity);
+            return { profileId, configId, campaignId, reportDate };
+        };
+        const ensured = await runBulkWithPartialTracking(model, kindIdentities.map((identity) => ({
+            updateOne: {
+                filter: campaignFilter(identity),
+                update: { $setOnInsert: { "streaming.lastSyncAt": computedAt } },
+                upsert: true,
+            },
+        })), { ignoreDuplicate: true });
+        for (const [index, error] of ensured.failedErrors.entries()) failed.set(kindIdentities[index], error);
+
+        const ready = kindIdentities.filter((identity) => !failed.has(identity));
+        const written = await runBulkWithPartialTracking(model, ready.map((identity) => {
+            const row = totals.get(identity);
+            return {
+                updateOne: {
+                    filter: {
+                        ...campaignFilter(identity),
+                        $or: [
+                            { "streaming.computedAt": { $exists: false } },
+                            { "streaming.computedAt": null },
+                            { "streaming.computedAt": { $lte: computedAt } },
+                        ],
+                    },
+                    update: {
+                        $set: {
+                            "streaming.impressions": row.impressions,
+                            "streaming.clicks": row.clicks,
+                            "streaming.spend": row.spends,
+                            "streaming.sales": row.sales,
+                            "streaming.units": row.units,
+                            "streaming.orders": row.orders,
+                            "streaming.computedAt": computedAt,
+                            "streaming.lastSyncAt": new Date(),
+                        },
+                    },
+                },
+            };
+        }));
+        for (const [index, error] of written.failedErrors.entries()) failed.set(ready[index], error);
+    }
+    return { failed };
+}
+
 async function persistStepProgress(processedModel, entries, leaseOwner, flagField) {
     if (!entries.length) return;
     const keys = entries.map((entry) => entry.key);
@@ -347,35 +572,41 @@ async function persistBatch(batch, queueUrl, models, _connection, options = {}) 
         return [...ackReceipts];
     }
 
-    // 1. Traffic campaign updates (only for entries not yet campaignApplied)
-    const campaignTargets = { SP: [], SB: [], SD: [] };
-    for (const entry of leasedEntries) {
-        if (entry.item.kind === "traffic" && !entry.doc.campaignApplied) {
-            campaignTargets[entry.item.instructions.campaignKind].push(entry);
-        }
-    }
-    for (const [kind, model] of [["SP", models.sp], ["SB", models.sb], ["SD", models.sd]]) {
-        const subset = campaignTargets[kind];
-        if (!subset.length) continue;
-        const ops = subset.map((entry) => entry.item.instructions.campaignOp);
-        const { succeededIndexes, failedErrors } = await runBulkWithPartialTracking(model, ops);
-        const succeededEntries = [];
-        for (const idx of succeededIndexes) succeededEntries.push(subset[idx]);
-        for (const [idx, err] of failedErrors.entries()) subset[idx].error = subset[idx].error || err;
-        await persistStepProgress(models.processed, succeededEntries, leaseOwner, "campaignApplied");
-    }
-
-    // 2. Traffic hourly updates (only for entries not yet hourlyApplied)
+    // 1. Hourly traffic rows first: they are the source of every traffic total.
     const hourlyTargets = leasedEntries.filter(
         (entry) => entry.item.kind === "traffic" && !entry.doc.hourlyApplied,
     );
     if (hourlyTargets.length > 0) {
-        const ops = hourlyTargets.map((entry) => entry.item.instructions.hourlyOp);
-        const { succeededIndexes, failedErrors } = await runBulkWithPartialTracking(models.hourly, ops);
-        const succeededEntries = [];
-        for (const idx of succeededIndexes) succeededEntries.push(hourlyTargets[idx]);
+        const { failedErrors } = await applyHourlyTraffic(models.hourly, hourlyTargets.map((entry) => ({
+            key: entry.key,
+            ...entry.item.instructions.hourly,
+        })));
         for (const [idx, err] of failedErrors.entries()) hourlyTargets[idx].error = hourlyTargets[idx].error || err;
-        await persistStepProgress(models.processed, succeededEntries, leaseOwner, "hourlyApplied");
+        await persistStepProgress(
+            models.processed,
+            hourlyTargets.filter((_, idx) => !failedErrors.has(idx)),
+            leaseOwner,
+            "hourlyApplied",
+        );
+    }
+
+    // 2. Campaign-day totals recalculated from the hourly rows (safe to repeat).
+    const campaignTargets = leasedEntries.filter(
+        (entry) => entry.item.kind === "traffic" && entry.doc.hourlyApplied && !entry.doc.campaignApplied,
+    );
+    if (campaignTargets.length > 0) {
+        const { failed } = await recomputeCampaignTotals(
+            models.hourly,
+            { SP: models.sp, SB: models.sb, SD: models.sd },
+            campaignTargets.map((entry) => entry.item.instructions.campaign),
+        );
+        const succeeded = [];
+        for (const entry of campaignTargets) {
+            const error = failed.get(identityOf(entry.item.instructions.campaign, CAMPAIGN_IDENTITY_FIELDS));
+            if (error) entry.error = entry.error || error;
+            else succeeded.push(entry);
+        }
+        await persistStepProgress(models.processed, succeeded, leaseOwner, "campaignApplied");
     }
 
     // 3. Staged messages (only for entries not yet stagedApplied; idempotent $setOnInsert by deterministic _id)
@@ -477,4 +708,8 @@ module.exports = {
     isDuplicateKeyError,
     isLegacyCompleted,
     execQuery,
+    applyHourlyTraffic,
+    applyHourlyConversion,
+    recomputeCampaignTotals,
+    HOURLY_MESSAGE_HISTORY,
 };
