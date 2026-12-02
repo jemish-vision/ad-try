@@ -9000,5 +9000,21 @@
   "Start with:": "先从这里开始：",
   "Recent change (may be related):": "最近的更改（可能相关）：",
   "Conversion": "转化率",
-  "Figures up to {{date}}: orders for the latest days are still being attributed.": "数据截至 {{date}}：最近几天的订单仍在归因中。"
+  "Figures up to {{date}}: orders for the latest days are still being attributed.": "数据截至 {{date}}：最近几天的订单仍在归因中。",
+  "Amazon Marketing Stream V2": "Amazon Marketing Stream V2",
+  "Loading V2 status...": "正在加载 V2 状态...",
+  "V2 is switched off": "V2 已关闭",
+  "Not connected to V2 yet": "尚未连接到 V2",
+  "Collecting in shadow mode (reports still use V1)": "正在以影子模式收集（报告仍使用 V1）",
+  "Live: some reports come from V2": "已上线：部分报告来自 V2",
+  "V2 status could not be loaded": "无法加载 V2 状态",
+  "Global Account": "全局账户",
+  "Not allowed into V2": "未允许使用 V2",
+  "No V2 subscription": "无 V2 订阅",
+  "Last data received": "最近接收数据",
+  "Reports source": "报告数据来源",
+  "Budget tracking source": "预算跟踪来源",
+  "{{minutes}} min ago": "{{minutes}} 分钟前",
+  "{{hours}} h ago": "{{hours}} 小时前",
+  "{{days}} d ago": "{{days}} 天前"
 }

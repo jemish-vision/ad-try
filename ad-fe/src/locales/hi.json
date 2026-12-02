@@ -9000,5 +9000,21 @@
   "Start with:": "यहाँ से शुरू करें:",
   "Recent change (may be related):": "हाल का बदलाव (संबंधित हो सकता है):",
   "Conversion": "कन्वर्ज़न",
-  "Figures up to {{date}}: orders for the latest days are still being attributed.": "{{date}} तक के आंकड़े: पिछले कुछ दिनों के ऑर्डर अभी एट्रिब्यूट किए जा रहे हैं।"
+  "Figures up to {{date}}: orders for the latest days are still being attributed.": "{{date}} तक के आंकड़े: पिछले कुछ दिनों के ऑर्डर अभी एट्रिब्यूट किए जा रहे हैं।",
+  "Amazon Marketing Stream V2": "Amazon Marketing Stream V2",
+  "Loading V2 status...": "V2 स्थिति लोड हो रही है...",
+  "V2 is switched off": "V2 बंद है",
+  "Not connected to V2 yet": "अभी V2 से कनेक्ट नहीं है",
+  "Collecting in shadow mode (reports still use V1)": "शैडो मोड में डेटा एकत्र हो रहा है (रिपोर्ट अभी भी V1 का उपयोग करती हैं)",
+  "Live: some reports come from V2": "लाइव: कुछ रिपोर्ट V2 से आती हैं",
+  "V2 status could not be loaded": "V2 स्थिति लोड नहीं हो सकी",
+  "Global Account": "ग्लोबल अकाउंट",
+  "Not allowed into V2": "V2 के लिए अनुमति नहीं",
+  "No V2 subscription": "कोई V2 सब्सक्रिप्शन नहीं",
+  "Last data received": "अंतिम डेटा प्राप्त",
+  "Reports source": "रिपोर्ट का स्रोत",
+  "Budget tracking source": "बजट ट्रैकिंग का स्रोत",
+  "{{minutes}} min ago": "{{minutes}} मिनट पहले",
+  "{{hours}} h ago": "{{hours}} घंटे पहले",
+  "{{days}} d ago": "{{days}} दिन पहले"
 }

@@ -9001,5 +9001,21 @@
   "Start with:": "Comece por:",
   "Recent change (may be related):": "Alteração recente (pode estar relacionada):",
   "Conversion": "Conversão",
-  "Figures up to {{date}}: orders for the latest days are still being attributed.": "Valores até {{date}}: os pedidos dos últimos dias ainda estão sendo atribuídos."
+  "Figures up to {{date}}: orders for the latest days are still being attributed.": "Valores até {{date}}: os pedidos dos últimos dias ainda estão sendo atribuídos.",
+  "Amazon Marketing Stream V2": "Amazon Marketing Stream V2",
+  "Loading V2 status...": "Carregando o status do V2...",
+  "V2 is switched off": "O V2 está desativado",
+  "Not connected to V2 yet": "Ainda não conectado ao V2",
+  "Collecting in shadow mode (reports still use V1)": "Coletando em modo sombra (os relatórios ainda usam o V1)",
+  "Live: some reports come from V2": "Ativo: alguns relatórios vêm do V2",
+  "V2 status could not be loaded": "Não foi possível carregar o status do V2",
+  "Global Account": "Conta global",
+  "Not allowed into V2": "Não liberado para o V2",
+  "No V2 subscription": "Nenhuma assinatura V2",
+  "Last data received": "Últimos dados recebidos",
+  "Reports source": "Origem dos relatórios",
+  "Budget tracking source": "Origem do acompanhamento do orçamento",
+  "{{minutes}} min ago": "há {{minutes}} min",
+  "{{hours}} h ago": "há {{hours}} h",
+  "{{days}} d ago": "há {{days}} d"
 }

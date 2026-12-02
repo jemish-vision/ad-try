@@ -9000,5 +9000,21 @@
   "Start with:": "まず確認：",
   "Recent change (may be related):": "最近の変更（関連している可能性あり）：",
   "Conversion": "コンバージョン",
-  "Figures up to {{date}}: orders for the latest days are still being attributed.": "{{date}}までの数値です。直近数日の注文はまだ帰属処理中です。"
+  "Figures up to {{date}}: orders for the latest days are still being attributed.": "{{date}}までの数値です。直近数日の注文はまだ帰属処理中です。",
+  "Amazon Marketing Stream V2": "Amazon Marketing Stream V2",
+  "Loading V2 status...": "V2 のステータスを読み込み中...",
+  "V2 is switched off": "V2 はオフです",
+  "Not connected to V2 yet": "まだ V2 に接続されていません",
+  "Collecting in shadow mode (reports still use V1)": "シャドーモードで収集中（レポートは引き続き V1 を使用）",
+  "Live: some reports come from V2": "ライブ：一部のレポートは V2 のデータです",
+  "V2 status could not be loaded": "V2 のステータスを読み込めませんでした",
+  "Global Account": "グローバルアカウント",
+  "Not allowed into V2": "V2 は未許可",
+  "No V2 subscription": "V2 サブスクリプションなし",
+  "Last data received": "最終データ受信",
+  "Reports source": "レポートのデータ元",
+  "Budget tracking source": "予算トラッキングのデータ元",
+  "{{minutes}} min ago": "{{minutes}} 分前",
+  "{{hours}} h ago": "{{hours}} 時間前",
+  "{{days}} d ago": "{{days}} 日前"
 }
