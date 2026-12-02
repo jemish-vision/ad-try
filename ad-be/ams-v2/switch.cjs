@@ -60,7 +60,7 @@ async function missingCoverage(models, { configId, profileId }, dates, options =
         }
         return missing;
     }
-    const { adProducts = AD_PRODUCTS, boundary, timezone, now = new Date(), graceHours = RECENT_GRACE_HOURS } = options;
+    const { adProducts = AD_PRODUCTS, boundary, timezone, now = new Date(), graceHours = RECENT_GRACE_HOURS, plans } = options;
     const recentFrom = new Date(now.getTime() - graceHours * 3_600_000);
     const missing = [];
     const recent = [];
@@ -71,23 +71,30 @@ async function missingCoverage(models, { configId, profileId }, dates, options =
         return `${h.padStart(2, "0")}:${m.padStart(2, "0")}`;
     };
     for (const reportDate of dates) {
-        const v1 = await models.Hourly.find({
-            configId, profileId, reportDate, type: { $in: adProducts }, source: { $ne: SOURCE },
-        }).select("type startTime").lean();
+        const scope = { configId, profileId, reportDate, type: { $in: adProducts } };
+        const v1 = await models.Hourly.find({ ...scope, source: { $ne: SOURCE } }).select("type startTime").lean();
+        // During the wait, V1 can already route late messages to its side collection.
+        const shadow = plans ? await models.Shadow.find(scope).select("type startTime").lean() : [];
         const needed = new Map(); // `${adProduct}|HH:00` -> instant
-        for (const row of v1) {
+        for (const row of [...v1, ...shadow]) {
             const startTime = hourOf(row.startTime);
             const at = hourInstant(reportDate, startTime, timezone);
             if (boundary && at < boundary) continue;
             needed.set(`${row.type}|${startTime}`, at);
         }
         if (!needed.size) continue;
-        const pointer = await Publication.findOne({ configId, profileId, reportDate }).lean();
         const covered = new Set();
-        if (pointer?.generationId) {
-            const rows = await models.ReportRow.find({ generationId: pointer.generationId, grain: "HOURLY", adProduct: { $in: adProducts } })
-                .select("adProduct startTime").lean();
-            for (const row of rows) covered.add(`${row.adProduct}|${hourOf(row.startTime)}`);
+        if (plans) {
+            for (const { filter } of plans.get(reportDate).merged.values()) {
+                covered.add(`${filter.type}|${hourOf(filter.startTime)}`);
+            }
+        } else {
+            const pointer = await Publication.findOne({ configId, profileId, reportDate }).lean();
+            if (pointer?.generationId) {
+                const rows = await models.ReportRow.find({ generationId: pointer.generationId, grain: "HOURLY", adProduct: { $in: adProducts } })
+                    .select("adProduct startTime").lean();
+                for (const row of rows) covered.add(`${row.adProduct}|${hourOf(row.startTime)}`);
+            }
         }
         for (const [key, at] of [...needed.entries()].sort()) {
             if (covered.has(key)) continue;
@@ -185,19 +192,25 @@ async function switchSource(ctx, request) {
         plans.push({ partition, plan: await planPartition(step, partition) });
     }
     const bad = plans.flatMap(({ plan }) => plan.skippedRows);
-    if (bad.length && !request.force) {
+    const { missing } = await missingCoverage(models, { configId, profileId }, dates, {
+        adProducts, boundary, timezone: profile.timezone, now,
+        plans: new Map(plans.map(({ partition, plan }) => [partition.reportDate, plan])),
+    });
+    const problems = [];
+    if (bad.length) problems.push(`${bad.length} published V2 row(s) cannot be written in V1's report format (${bad.slice(0, 5).join("; ")})`);
+    if (missing.length) problems.push(`V2 coverage is missing for ${missing.length} hour(s) with V1 data (${missing.slice(0, 5).join("; ")})`);
+    if (problems.length && !request.force) {
         // Undo: earlier ownership back, wait for the writers again, and put back any V1 rows the
         // writers or the V2 worker moved meanwhile.
-        log("warn", `${bad.length} published V2 row(s) cannot be written in V1's report format: switching back`);
+        log("warn", `${problems.join(". ")}. Switching back.`);
         for (const p of previous) {
-            await restoreIntervals(models.SourceOwnership, p.scope, { intervals: p.intervals, expectedRevision: p.revision, updatedBy, note: "undo: V2 rows could not be written" });
+            await restoreIntervals(models.SourceOwnership, p.scope, { intervals: p.intervals, expectedRevision: p.revision, updatedBy, note: "undo: V2 report validation failed" });
         }
         await sleep(waitMs);
         await ownership.refresh();
         for (const { partition } of plans) await restoreV1Rows(step, partition);
         await invalidate(profile);
-        throw new Error(`${bad.length} published V2 row(s) cannot be written in V1's report format, so their hours would show no data `
-            + `(${bad.slice(0, 5).join("; ")}${bad.length > 5 ? "; …" : ""}). The switch was undone: reports read V1 as before.`);
+        throw new Error(`${problems.join(". ")}. The switch was undone: previous report ownership was restored.`);
     }
 
     for (const { partition, plan } of plans) {

@@ -500,13 +500,15 @@ test("after a switch, V1 writes the hours V2 owns to its side collection and ear
   const models = makeModels();
   models.hourlyShadow = createFakeModel("amsv2v1shadowhourlies", { unique: [HOURLY_KEYS] });
   models.ownership = ownedByV2From("2026-11-30T11:00:00Z");
-  await persistBatch([
+  const receipts = await persistBatch([
     trafficItem("before", { time_window_start: "2026-11-30T10:00:00Z" }),
     trafficItem("after", { time_window_start: "2026-11-30T11:00:00Z", keyword_id: 701 }),
   ], QUEUE, models);
+  assert.equal(receipts.length, 2, "both messages are acknowledged after persisting");
   assert.deepEqual(models.hourly.docs.map((d) => d.startTime), ["10:00"], "reports only get V1's hour before the switch");
   assert.deepEqual(models.hourlyShadow.docs.map((d) => d.startTime), ["11:00"]);
   assert.equal(models.hourlyShadow.docs[0].clicks, 10);
+  assert.equal(models.sp.docs[0].streaming.clicks, 10, "shadow clicks never enter live campaign totals");
 });
 
 test("if V2 owns an hour but no side collection is set, the message is retried instead of written to reports", async () => {

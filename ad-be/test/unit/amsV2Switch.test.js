@@ -222,6 +222,7 @@ test("live mode: an unreadable switch record keeps the report update pending ins
     models.Generation = createFakeModel("amsv2generations");
     models.AccountMapping = createFakeModel("amsv2accountmappings");
     models.Hourly.docs.push(v1Row("11:00", 6));
+    publish(models, [["11:00", 6]]);
     await run(world, { boundary: new Date("2026-11-30T11:00:00Z"), source: "V2" });
     publish(models, [["11:00", 7], ["12:00", 9]], 2);
     models.Publication.docs[0].reportsPending = true;
@@ -339,6 +340,34 @@ test("a generation published during the switch wait is checked before anything m
     assert.equal(await world.ownership.ownerOf({ configId: CONFIG, profileId: 7, adProduct: "SP", at: new Date("2026-11-30T12:00:00Z") }), "V1");
     assert.deepEqual(models.Hourly.docs.map((d) => `${d.startTime}:${d.keywordId}:${d.clicks}:${d.source || "V1"}`).sort(),
         ["11:00:1:6:V1", "12:00:1:8:V1", "12:00:2:1:V1"], "V1 rows untouched, and the late V1 row came back from the side collection");
+    assert.equal(models.Shadow.docs.length, 0);
+});
+
+test("an empty generation published during the wait cannot replace covered V1 hours", async () => {
+    const world = makeWorld();
+    const { models } = world;
+    const boundary = new Date("2026-11-30T11:00:00Z");
+    const now = new Date("2026-11-30T23:00:00Z");
+    models.Hourly.docs.push(v1Row("11:00", 6));
+    publish(models, [["11:00", 7]]);
+    assert.deepEqual(await missingCoverage(models, PARTITION, [DATE], {
+        adProducts: ["SP"], boundary, timezone: "UTC", now,
+    }), { missing: [], recent: [] });
+
+    await assert.rejects(switchSource({
+        ...world,
+        sleep: async () => {
+            if (models.Publication.docs[0].generation !== 1) return;
+            models.Shadow.docs.push(v1Row("12:00", 2, { keywordId: 2 }));
+            publish(models, [], 2);
+        },
+    }, { configId: CONFIG, profileId: 7, adProducts: ["SP"], boundary, source: "V2", now }),
+    /V2 coverage is missing for 2 hour\(s\)[\s\S]*switch was undone/);
+    assert.deepEqual(models.SourceOwnership.docs[0].intervals, []);
+    assert.deepEqual(models.Hourly.docs.map((row) => [row.startTime, row.clicks, row.source]), [
+        ["11:00", 6, null],
+        ["12:00", 2, null],
+    ]);
     assert.equal(models.Shadow.docs.length, 0);
 });
 
