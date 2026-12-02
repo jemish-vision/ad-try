@@ -23,6 +23,9 @@ const amsV2AccountMappingSchema = new mongoose.Schema(
     discoveredAt: { type: Date, default: Date.now },
     lastVerifiedAt: { type: Date, default: null },
     lastError: { type: String, default: null },
+    // Budget / campaign-state polling (V2 has no budget or entity-change stream).
+    lastManagementPollAt: { type: Date, default: null },
+    lastManagementPollError: { type: String, default: null },
   },
   { timestamps: true },
 );
