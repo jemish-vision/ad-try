@@ -116,6 +116,11 @@ function applyUpdate(doc, update = {}, isInsert = false) {
     }
     setPath(doc, k, next);
   }
+  for (const [k, v] of Object.entries(update.$addToSet || {})) {
+    const items = v && typeof v === 'object' && Array.isArray(v.$each) ? v.$each : [v];
+    const current = Array.isArray(get(doc, k)) ? get(doc, k) : [];
+    setPath(doc, k, [...current, ...items.filter((item) => !current.some((x) => eq(x, item))).map(clone)]);
+  }
   for (const [k, v] of Object.entries(update.$min || {})) if (doc[k] == null || scalar(v) < scalar(doc[k])) doc[k] = clone(v);
   for (const [k, v] of Object.entries(update.$max || {})) if (doc[k] == null || scalar(v) > scalar(doc[k])) doc[k] = clone(v);
   if (isInsert) for (const [k, v] of Object.entries(update.$setOnInsert || {})) setPath(doc, k, clone(v));
