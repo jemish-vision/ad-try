@@ -32,7 +32,10 @@
     "test-queues": "node --test test/queues/*.test.js",
     "shadow-verify": "node scripts/run-shadow-dryrun-verification.js",
     "monitor-queues": "node scripts/monitor-queues.js",
-    "test-ams": "node --test test/unit/amsV1Durability.test.js"
+    "test-ams": "node --test test/unit/amsV1Durability.test.js",
+    "test-ams-v2": "node --test test/unit/amsV2Config.test.js test/unit/amsV2Storage.test.js",
+    "ams-v2-preflight": "node scripts/ams-v2-preflight.js",
+    "ams-v2-migrate": "node scripts/ams-v2-migrate.js"
   },
   "repository": {
     "type": "git",
