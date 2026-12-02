@@ -74,7 +74,7 @@ function createProjection(mapping) {
  * Rebuild the profile-days marked as changed. A dataset without a confirmed mapping is skipped
  * (its days stay marked until the mapping is confirmed).
  */
-async function projectOnce(models, { owner, datasetId = "ads-performance-v1", limit = 20, mappingFor = loadMapping, clock, log = () => {} }) {
+async function projectOnce(models, { owner, datasetId = "ads-performance-v1", limit = 20, mappingFor = loadMapping, clock, log = () => {}, afterPublish = null }) {
     const mapping = mappingFor(datasetId);
     if (!mapping || mapping.confirmed !== true) {
         return { skipped: `no confirmed mapping for ${datasetId}`, rebuilt: 0 };
@@ -88,7 +88,10 @@ async function projectOnce(models, { owner, datasetId = "ads-performance-v1", li
             if (result.status === "PUBLISHED") counts.rebuilt += 1;
             else if (result.status === "BUSY") counts.busy += 1;
             else counts.superseded += 1;
-            if (result.status === "PUBLISHED") log("info", `published ${partition.reportDate} profile ${partition.profileId}: generation ${result.generation}, ${result.rows} rows`);
+            if (result.status === "PUBLISHED") {
+                log("info", `published ${partition.reportDate} profile ${partition.profileId}: generation ${result.generation}, ${result.rows} rows`);
+                if (afterPublish) await afterPublish(partition, mapping);
+            }
         } catch (error) {
             counts.failed += 1;
             log("error", `rebuild ${partition.reportDate} profile ${partition.profileId} failed: ${error.message}`);

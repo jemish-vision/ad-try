@@ -39,6 +39,11 @@ const keywordsHourlyPerformanceSchema = new mongoose.Schema(
 
     // Retention & Consolidation Flag
     isHourlyAggregated: { type: Boolean, default: false },
+
+    // AMS V2: "AMS_V2" on rows written by the V2 worker for hours a profile has moved to V2
+    // (null for V1 rows), and the V2 report generation they came from.
+    source: { type: String, default: null },
+    v2GenerationId: { type: mongoose.Schema.Types.ObjectId, default: null },
   },
   { timestamps: true }
 );

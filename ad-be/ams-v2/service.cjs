@@ -15,6 +15,8 @@ const { abandonStaleBuilds } = require("./generations.cjs");
 const { pollAllowedProfiles } = require("./management.cjs");
 const { createRouter } = require("./routing.cjs");
 const { s3File } = require("./parquetSource.cjs");
+const { createOwnershipCache } = require("./ownershipCache.cjs");
+const { materializePartition } = require("./materialize.cjs");
 
 const FILE_LEASE_MS = 5 * 60_000;
 const PROJECT_EVERY_MS = 30_000;
@@ -66,10 +68,23 @@ function createService(deps) {
         return handled;
     }
 
+    // Live mode: after a day is published, hours the profile has moved to V2 are written where the
+    // reports read (V1's rows for those hours sit in V1's side collection). Never in shadow mode.
+    const ownership = deps.ownership || (models.SourceOwnership ? createOwnershipCache(models.SourceOwnership) : null);
+    async function afterPublish(partition, mapping) {
+        if (config.mode !== "live" || !ownership || !models.Hourly) return;
+        if (!(await ownership.profileHasV2(partition.configId, partition.profileId))) return;
+        const profile = await models.Profile.findOne({ configId: partition.configId, profileId: partition.profileId }).lean();
+        if (!profile) return;
+        const result = await materializePartition({ models, ownership, profile, mapping }, partition);
+        log("info", `reports updated for ${partition.reportDate} profile ${partition.profileId}: ${result.written} V2 rows, ${result.removed} removed`
+            + (result.skipped ? `, ${result.skipped} skipped (ids too large for V1 fields)` : ""));
+    }
+
     async function projectAll(signal) {
         let total = 0;
         for (let round = 0; round < 50 && !signal?.aborted; round += 1) {
-            const result = await projectOnce(models, { owner, clock, log, ...(mappingFor ? { mappingFor } : {}) });
+            const result = await projectOnce(models, { owner, clock, log, afterPublish, ...(mappingFor ? { mappingFor } : {}) });
             if (result.skipped) {
                 log("warn", `projector waiting: ${result.skipped}`);
                 break;

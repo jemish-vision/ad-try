@@ -50,7 +50,14 @@ async function main() {
         ReportRow: allModels.amsV2ReportRow,
         AccountMapping: allModels.amsV2AccountMapping,
         Observation: allModels.amsV2ManagementObservation,
+        SourceOwnership: allModels.amsV2SourceOwnership,
         Profile: require("../api-server/models/profiles.model"),
+        // Report collections, written only in live mode for hours a profile has moved to V2.
+        Hourly: require("../api-server/models/keywordsHourlyPerformanceSchema.model"),
+        Shadow: allModels.amsV2V1ShadowHourly,
+        SP: require("../api-server/models/campaign.model"),
+        SB: require("../api-server/models/sbCampaign.model"),
+        SD: require("../api-server/models/sdCampaign.model"),
     };
     const clients = new Map();
     const clientFor = (kind, realm) => {

@@ -54,7 +54,14 @@ function createOwnershipCache(SourceOwnership, { ttlMs = DEFAULT_TTL_MS, clock =
         return Boolean(docs && [...docs.values()].some((doc) => (doc.intervals || []).some((i) => i.source === "V2")));
     }
 
-    return { ownerOf, anyV2, refresh };
+    /** True when this profile owns any hour through V2 (any ad product). */
+    async function profileHasV2(configId, profileId) {
+        if (!docs || clock() - loadedAt > ttlMs) await refresh().catch(() => {});
+        const prefix = `${String(configId)}|${Number(profileId)}|`;
+        return Boolean(docs && [...docs.entries()].some(([key, doc]) => key.startsWith(prefix) && (doc.intervals || []).some((i) => i.source === "V2")));
+    }
+
+    return { ownerOf, anyV2, profileHasV2, refresh };
 }
 
 module.exports = { createOwnershipCache };

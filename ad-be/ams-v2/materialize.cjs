@@ -1,0 +1,210 @@
+"use strict";
+
+/**
+ * AMS V2 materialization: for hours a profile has moved to V2, put V2's published hourly rows
+ * where every report already reads (keywordshourlyperformances, V1's format), and keep V1's own
+ * rows for those hours in V1's side collection. So dashboards, analytics, chatbot, consolidation,
+ * recommendations and blackout detection need no change, and an hour is never counted twice.
+ *
+ * - Rows are written with $set by the same identity V1 uses (campaign, ad group, keyword/target,
+ *   placement, local start time, ad product), so re-running is harmless.
+ * - V2 rows no longer in the current generation (deleted records) are removed, but only for hours
+ *   V2 owns.
+ * - Campaign-day streaming totals are recalculated from the hourly rows afterwards.
+ * - moveV1RowsAside / restoreV1Rows move V1 rows between the two collections on switch / rollback.
+ */
+
+const moment = require("moment-timezone");
+const { recomputeCampaignTotals } = require("../ams-worker/realtimeBatch.cjs");
+
+const SOURCE = "AMS_V2";
+const IDENTITY = ["configId", "profileId", "reportDate", "campaignId", "adGroupId", "keywordId", "placement", "startTime", "type"];
+
+const DEFAULT_PLACEMENTS = {
+    TOPOFSEARCH: "Top of Search", TOPOFSEARCHONAMAZON: "Top of Search",
+    RESTOFSEARCH: "Rest of Search", OTHERONAMAZON: "Rest of Search", OTHERPLACEMENTS: "Rest of Search", OTHER: "Rest of Search",
+    DETAILPAGE: "Product Pages", DETAILPAGEONAMAZON: "Product Pages", PRODUCTPAGES: "Product Pages", PRODUCTPAGE: "Product Pages",
+};
+
+const normalize = (value) => String(value).toUpperCase().replace(/[^A-Z0-9]/g, "");
+const identityKey = (row) => JSON.stringify(IDENTITY.map((field) => (row[field] === undefined || row[field] === null ? null : String(row[field]))));
+const toNumber = (value) => (value === null || value === undefined ? 0 : Number(value.toString()));
+
+function placementName(value, mapping) {
+    if (value === null || value === undefined || value === "") return "";
+    const table = { ...DEFAULT_PLACEMENTS, ...(mapping?.report?.placementValues || {}) };
+    return table[normalize(value)] || String(value);
+}
+
+function numericId(value, field) {
+    if (value === null || value === undefined || value === "") return null;
+    const number = Number(value);
+    if (!Number.isSafeInteger(number)) throw new Error(`${field} ${value} cannot be stored as a V1 number`);
+    return number;
+}
+
+/** UTC instant of a local "YYYY-MM-DD" + "HH:mm" in the profile's timezone. */
+function hourInstant(reportDate, startTime, timezone) {
+    return moment.tz(`${reportDate} ${startTime}`, "YYYY-MM-DD HH:mm", timezone || "UTC").toDate();
+}
+
+/** A published V2 HOURLY row in V1's hourly shape: { filter (identity), set (values) }. */
+function toV1Row(row, { partition, profile, mapping, generationId }) {
+    const [h, m] = String(row.startTime).split(":").map(Number);
+    const end = `${String((h + 1) % 24).padStart(2, "0")}:${String(m || 0).padStart(2, "0")}`;
+    const filter = {
+        configId: partition.configId,
+        profileId: partition.profileId,
+        reportDate: partition.reportDate,
+        campaignId: numericId(row.dimensions.campaignId, "campaignId"),
+        adGroupId: numericId(row.dimensions.adGroupId, "adGroupId"),
+        keywordId: numericId(row.dimensions.targetId, "targetId"),
+        placement: placementName(row.dimensions.placement, mapping),
+        startTime: row.startTime,
+        type: row.adProduct,
+    };
+    const metrics = row.metrics || {};
+    const set = {
+        marketplaceId: profile.marketplaceStringId || "",
+        endTime: end,
+        impressions: toNumber(metrics.impressions),
+        clicks: toNumber(metrics.clicks),
+        spends: toNumber(metrics.cost),
+        sales: toNumber(metrics.sales),
+        orders: toNumber(metrics.purchases),
+        units: toNumber(metrics.units),
+        currency: row.currency || undefined,
+        source: SOURCE,
+        v2GenerationId: generationId,
+    };
+    if (set.currency === undefined) delete set.currency;
+    return { filter, set };
+}
+
+async function bulk(model, ops) {
+    if (!ops.length) return;
+    try {
+        await model.bulkWrite(ops, { ordered: false });
+    } catch (error) {
+        const real = (error.writeErrors || []).filter((e) => e.code !== 11000);
+        if (!error.writeErrors || real.length) throw error;
+    }
+}
+
+/**
+ * Put the published V2 rows of one profile-day into the report collection for the hours V2 owns.
+ * @param ctx { models: { Publication, ReportRow, Hourly, SP, SB, SD }, ownership, profile, mapping }
+ * @returns {{ written, removed, skipped, generation }}
+ */
+async function materializePartition(ctx, partition) {
+    const { models, ownership, profile, mapping } = ctx;
+    const pointer = await models.Publication.findOne(partition).lean();
+    if (!pointer?.generationId) return { written: 0, removed: 0, skipped: 0, generation: null };
+    const rows = await models.ReportRow.find({ generationId: pointer.generationId, grain: "HOURLY" }).lean();
+
+    const owned = new Map(); // `${adProduct}|${startTime}` -> boolean
+    const isOwned = async (adProduct, startTime) => {
+        const key = `${adProduct}|${startTime}`;
+        if (!owned.has(key)) {
+            const at = hourInstant(partition.reportDate, startTime, profile.timezone);
+            owned.set(key, (await ownership.ownerOf({ configId: partition.configId, profileId: partition.profileId, adProduct, at })) === "V2");
+        }
+        return owned.get(key);
+    };
+
+    const ops = [];
+    const keep = new Set();
+    const touched = new Map();
+    let skipped = 0;
+    for (const row of rows) {
+        if (!(await isOwned(row.adProduct, row.startTime))) continue;
+        let v1;
+        try {
+            v1 = toV1Row(row, { partition, profile, mapping, generationId: pointer.generationId });
+        } catch {
+            skipped += 1;
+            continue;
+        }
+        keep.add(identityKey(v1.filter));
+        ops.push({ updateOne: { filter: v1.filter, update: { $set: v1.set }, upsert: true } });
+        touched.set(`${row.adProduct}|${v1.filter.campaignId}`, { configId: partition.configId, profileId: partition.profileId, campaignId: v1.filter.campaignId, reportDate: partition.reportDate, type: row.adProduct });
+    }
+    await bulk(models.Hourly, ops);
+
+    // V2 rows of owned hours that the current generation no longer has (deleted records).
+    const existing = await models.Hourly.find({ ...partition, source: SOURCE }).lean();
+    const stale = [];
+    for (const doc of existing) {
+        if (keep.has(identityKey(doc))) continue;
+        if (!(await isOwned(doc.type, doc.startTime))) continue;
+        stale.push(doc._id);
+        touched.set(`${doc.type}|${doc.campaignId}`, { configId: partition.configId, profileId: partition.profileId, campaignId: doc.campaignId, reportDate: partition.reportDate, type: doc.type });
+    }
+    if (stale.length) await models.Hourly.deleteMany({ _id: { $in: stale } });
+
+    if (touched.size) {
+        const { failed } = await recomputeCampaignTotals(models.Hourly, { SP: models.SP, SB: models.SB, SD: models.SD }, [...touched.values()]);
+        if (failed.size) throw new Error(`campaign totals could not be recalculated: ${[...failed.values()][0].message}`);
+    }
+    return { written: ops.length, removed: stale.length, skipped, generation: pointer.generation };
+}
+
+/**
+ * Move V1's rows for the hours V2 now owns out of the report collection (into the side collection).
+ * Safe to repeat: copies by identity, then deletes the moved originals.
+ */
+async function moveV1RowsAside(ctx, partition) {
+    const { models, ownership, profile } = ctx;
+    // +streamMessageIds: V1's applied-message ids travel with the row, so a redelivered message
+    // is still recognised after a rollback.
+    const rows = await models.Hourly.find({ ...partition, source: { $ne: SOURCE } }).select("+streamMessageIds").lean();
+    const moving = [];
+    for (const row of rows) {
+        const at = hourInstant(partition.reportDate, row.startTime, profile.timezone);
+        if ((await ownership.ownerOf({ configId: partition.configId, profileId: partition.profileId, adProduct: row.type, at })) === "V2") moving.push(row);
+    }
+    await bulk(models.Shadow, moving.map((row) => {
+        const { _id, ...fields } = row;
+        return { updateOne: { filter: Object.fromEntries(IDENTITY.map((f) => [f, row[f]])), update: { $set: fields }, upsert: true } };
+    }));
+    if (moving.length) await models.Hourly.deleteMany({ _id: { $in: moving.map((row) => row._id) } });
+    return moving.length;
+}
+
+/**
+ * Roll back: for hours V1 owns again, remove V2's rows from the report collection and put V1's
+ * rows back from the side collection, then recalculate campaign totals.
+ */
+async function restoreV1Rows(ctx, partition) {
+    const { models, ownership, profile } = ctx;
+    const ownedByV1 = async (type, startTime) => (await ownership.ownerOf({
+        configId: partition.configId, profileId: partition.profileId, adProduct: type, at: hourInstant(partition.reportDate, startTime, profile.timezone),
+    })) === "V1";
+    const touched = new Map();
+    const v2Rows = await models.Hourly.find({ ...partition, source: SOURCE }).lean();
+    const removing = [];
+    for (const row of v2Rows) {
+        if (!(await ownedByV1(row.type, row.startTime))) continue;
+        removing.push(row._id);
+        touched.set(`${row.type}|${row.campaignId}`, { ...partition, campaignId: row.campaignId, type: row.type });
+    }
+    if (removing.length) await models.Hourly.deleteMany({ _id: { $in: removing } });
+
+    const asideRows = await models.Shadow.find(partition).select("+streamMessageIds").lean();
+    const returning = [];
+    for (const row of asideRows) if (await ownedByV1(row.type, row.startTime)) returning.push(row);
+    await bulk(models.Hourly, returning.map((row) => {
+        const { _id, ...fields } = row;
+        touched.set(`${row.type}|${row.campaignId}`, { ...partition, campaignId: row.campaignId, type: row.type });
+        return { updateOne: { filter: Object.fromEntries(IDENTITY.map((f) => [f, row[f]])), update: { $set: { ...fields, source: null, v2GenerationId: null } }, upsert: true } };
+    }));
+    if (returning.length) await models.Shadow.deleteMany({ _id: { $in: returning.map((row) => row._id) } });
+
+    if (touched.size) {
+        const { failed } = await recomputeCampaignTotals(models.Hourly, { SP: models.SP, SB: models.SB, SD: models.SD }, [...touched.values()]);
+        if (failed.size) throw new Error(`campaign totals could not be recalculated: ${[...failed.values()][0].message}`);
+    }
+    return { removedV2: removing.length, restoredV1: returning.length };
+}
+
+module.exports = { SOURCE, materializePartition, moveV1RowsAside, restoreV1Rows, toV1Row, placementName, hourInstant };
