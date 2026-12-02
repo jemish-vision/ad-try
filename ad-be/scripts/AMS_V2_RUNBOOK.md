@@ -464,6 +464,7 @@ mongoimport --uri "mongodb://127.0.0.1:27017/advertiseiq_amsv2_local" --collecti
 | Subscription `UNKNOWN` | `node scripts/ams-v2-subscriptions.js reconcile --realm EU`, never create again blindly |
 | Management poll errors | Redis running? Configuration's Amazon authorization valid? (`node scripts/ams-v2-status.js` shows the error) |
 | Switch: `Refusing to switch: those hours would show no data` | V2 has not published those hours for that ad product; see K4. Do not use `--force` on live without checking why |
+| Worker log: `… row(s) NOT written: they cannot be stored in V1's report format` | A newer V2 file for a switched profile has a non-numeric id; those hours miss data. Roll that profile back (L5) and report the rows |
 | Worker log: `report update … failed (retried later)` / status: `waiting more than 30 min for the report collection update` | Live mode only: publishing worked but writing the report collection failed. The worker retries every pass; fix the cause (database, disk, index) and it catches up by itself |
 
 ---
@@ -658,7 +659,10 @@ Expected: `Dry run: profile … SP/SB/SD performance to V2 from …; days affect
 The dry run checks every hour from `<FROM>` where V1 has rows of the ad products being switched: V2 must have published rows for that ad product and hour, otherwise those hours would show no data after the switch.
 
 - `Hours with V1 data but no published V2 data (N): 2026-12-01 SB 10:00, …` followed by `Refusing to switch …`: V2 has not published those hours (a day without a generation, or an empty or partial one). Wait for the worker (or run G2), check `node scripts/ams-v2-status.js`, then try again. Use `--force` only if you accept those hours showing no data.
-- `Latest hours V2 has not published yet (normal; written when they arrive): …`: only hours of the last 3 hours; this does not block, the worker writes them when the V2 files arrive. To switch one ad product only, add `--ad-product SP` (or `SB`, `SD`).
+- `Latest hours V2 has not published yet (normal; written when they arrive): …`: only hours of the last 3 hours; this does not block, the worker writes them when the V2 files arrive.
+- `V2 rows that cannot be written in V1's report format (N): …` followed by `Refusing to switch …`: a published V2 row has an id that is not a number (or no campaign), so it cannot become a report row. Nothing is switched. Report those rows; do not use `--force` on live.
+
+Hour times are the profile's local time and keep their minutes (an India profile shows `10:30`, not `10:00`). Ids above 2^53 are stored exactly as V1 stores them, so V2 rows land on the same report rows. To switch one ad product only, add `--ad-product SP` (or `SB`, `SD`).
 
 ### K5. Switch reports to V2: apply
 

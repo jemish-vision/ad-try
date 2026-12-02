@@ -21,7 +21,7 @@ const { loadAmsV2Config } = require("../ams-v2/config.cjs");
 const { loadMapping } = require("../ams-v2/mapping.cjs");
 const { createOwnershipCache } = require("../ams-v2/ownershipCache.cjs");
 const { loadOwnership, segments } = require("../ams-v2/sourceOwnership.cjs");
-const { switchSource, missingCoverage, datesFrom, AD_PRODUCTS, WRITER_REFRESH_WAIT_MS } = require("../ams-v2/switch.cjs");
+const { switchSource, missingCoverage, unconvertibleRows, datesFrom, AD_PRODUCTS, WRITER_REFRESH_WAIT_MS } = require("../ams-v2/switch.cjs");
 const { invalidateProfileCaches } = require("../ams-v2/caches.cjs");
 const { arg, flag, command, run } = require("../ams-v2/cli.cjs");
 
@@ -97,6 +97,11 @@ run(async () => {
                     console.log(`Hours with V1 data but no published V2 data (${missing.length}): ${show(missing)}`);
                     if (!flag("force")) throw new Error("Refusing to switch: those hours would show no data. Wait for V2 to publish them (check the worker and node scripts/ams-v2-status.js), or add --force");
                 }
+                const bad = await unconvertibleRows(models, { configId, profileId }, dates, { adProducts, boundary, profile, mapping });
+                if (bad.length) {
+                    console.log(`V2 rows that cannot be written in V1's report format (${bad.length}): ${show(bad)}`);
+                    if (!flag("force")) throw new Error("Refusing to switch: those hours would show no data. Report the rows above before switching, or add --force");
+                }
             }
         }
 
@@ -115,7 +120,7 @@ run(async () => {
             invalidate: (p) => invalidateProfileCaches(p),
             log,
         }, {
-            configId, profileId, adProducts, boundary, source, contract,
+            configId, profileId, adProducts, boundary, source, contract, force: flag("force"),
             note: `${cmd} via scripts/ams-v2-switch.js`,
             waitMs: Number(arg("wait-seconds", String(WRITER_REFRESH_WAIT_MS / 1000))) * 1000,
         });

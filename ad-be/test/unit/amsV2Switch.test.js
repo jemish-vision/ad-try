@@ -138,7 +138,7 @@ test("ownership follows the profile's local time, including half-hour timezones"
     assert.deepEqual(byHour, { "14:30": "V1", "15:30": "AMS_V2" });
 });
 
-test("V2 rows convert to V1's format; ids too large for V1 numbers are refused", () => {
+test("V2 rows convert to V1's format; ids are stored as V1 stores them and non-numeric ids are refused", () => {
     assert.equal(placementName("REST_OF_SEARCH"), "Rest of Search");
     assert.equal(placementName("DETAIL_PAGE"), "Product Pages");
     assert.equal(placementName(null), "");
@@ -147,7 +147,10 @@ test("V2 rows convert to V1's format; ids too large for V1 numbers are refused",
     const row = { startTime: "23:00", adProduct: "SB", dimensions: { campaignId: "9", adGroupId: null, targetId: "5", placement: null }, metrics: {} };
     const { filter, set } = toV1Row(row, { partition: PARTITION, profile: { marketplaceStringId: "M" }, mapping: {}, generationId: null });
     assert.deepEqual([filter.campaignId, filter.adGroupId, filter.keywordId, filter.type, set.endTime, set.clicks], [9, null, 5, "SB", "00:00", 0]);
-    assert.throws(() => toV1Row({ ...row, dimensions: { ...row.dimensions, campaignId: "99999999999999999999" } }, { partition: PARTITION, profile: {}, mapping: {} }), /cannot be stored/);
+    const big = toV1Row({ ...row, dimensions: { ...row.dimensions, campaignId: "99999999999999999999" } }, { partition: PARTITION, profile: {}, mapping: {} });
+    assert.equal(big.filter.campaignId, Number("99999999999999999999"), "same number V1's writer stores");
+    assert.throws(() => toV1Row({ ...row, dimensions: { ...row.dimensions, campaignId: "abc" } }, { partition: PARTITION, profile: {}, mapping: {} }), /cannot be stored/);
+    assert.throws(() => toV1Row({ ...row, dimensions: { ...row.dimensions, targetId: "1.5" } }, { partition: PARTITION, profile: {}, mapping: {} }), /cannot be stored/);
 });
 
 test("days without a published V2 generation are reported before switching", async () => {
@@ -210,4 +213,97 @@ test("an empty or partial published day does not count as covered for the hours 
 
     models.Hourly.docs.splice(0, models.Hourly.docs.length);
     assert.deepEqual(await check(["SP", "SB"]), { missing: [], recent: [] }, "nothing to lose when V1 has no rows");
+});
+
+test("live mode: an unreadable switch record keeps the report update pending instead of dropping it", async () => {
+    const { createService } = require("../../ams-v2/service.cjs");
+    const world = makeWorld();
+    const { models } = world;
+    models.Generation = createFakeModel("amsv2generations");
+    models.AccountMapping = createFakeModel("amsv2accountmappings");
+    models.Hourly.docs.push(v1Row("11:00", 6));
+    await run(world, { boundary: new Date("2026-11-30T11:00:00Z"), source: "V2" });
+    publish(models, [["11:00", 7], ["12:00", 9]], 2);
+    models.Publication.docs[0].reportsPending = true;
+
+    let ownershipDown = true;
+    const realFind = models.SourceOwnership.find.bind(models.SourceOwnership);
+    models.SourceOwnership.find = (...args) => {
+        if (ownershipDown) return { lean: async () => { throw new Error("ownership store unavailable"); } };
+        return realFind(...args);
+    };
+    const service = createService({
+        config: { enabled: true, mode: "live", realms: [], concurrency: 1 },
+        models,
+        owner: "w",
+        mappingFor: () => ({ datasetId: "ads-performance-v1", confirmed: true, report: { campaignId: "campaignId" } }),
+    });
+
+    const failed = await service.runOnce({ capture: false, files: false, project: true });
+    assert.equal(failed.reportsRetried, 0);
+    assert.equal(models.Publication.docs[0].reportsPending, true, "not cleared while ownership is unknown");
+    assert.equal(models.Hourly.docs.some((d) => d.startTime === "12:00"), false);
+
+    ownershipDown = false;
+    const retried = await service.runOnce({ capture: false, files: false, project: true });
+    assert.equal(retried.reportsRetried, 1);
+    assert.equal(models.Publication.docs[0].reportsPending, false);
+    assert.equal(models.Hourly.docs.find((d) => d.startTime === "12:00")?.source, "AMS_V2", "the owed V2 rows are written");
+});
+
+test("coverage keeps half-hour local start times: the first switched hour in India is checked", async () => {
+    const world = makeWorld({ timezone: "Asia/Kolkata" });
+    const { models } = world;
+    const now = new Date("2026-11-30T15:00:00Z");
+    // 05:00 UTC is 10:30 in India; 04:00 UTC (10:00 would be wrong) is 09:30.
+    models.Hourly.docs.push(v1Row("09:30", 2), v1Row("10:30", 4));
+    publish(models, [["09:30", 2]]);
+    const result = await missingCoverage(models, PARTITION, [DATE], { adProducts: ["SP"], boundary: new Date("2026-11-30T05:00:00Z"), timezone: "Asia/Kolkata", now });
+    assert.deepEqual(result, { missing: [`${DATE} SP 10:30`], recent: [] });
+
+    publish(models, [["09:30", 2], ["10:30", 4]]);
+    assert.deepEqual((await missingCoverage(models, PARTITION, [DATE], { adProducts: ["SP"], boundary: new Date("2026-11-30T05:00:00Z"), timezone: "Asia/Kolkata", now })).missing, []);
+});
+
+test("an id above 2^53 lands on the same report row V1 stored, so the switch leaves no gap", async () => {
+    const world = makeWorld();
+    const { models } = world;
+    const bigTarget = "12345678901234567891"; // V1 stored Number(bigTarget), with lost precision
+    models.Hourly.docs.push(v1Row("11:00", 6, { keywordId: Number(bigTarget) }));
+    publish(models, [["11:00", 7, bigTarget]]);
+    const result = await run(world, { boundary: new Date("2026-11-30T11:00:00Z"), source: "V2" });
+    assert.deepEqual(result.days, [{ reportDate: DATE, movedAside: 1, written: 1, removed: 0, skipped: 0 }]);
+    assert.equal(models.Hourly.docs.length, 1);
+    assert.deepEqual([models.Hourly.docs[0].keywordId, models.Hourly.docs[0].clicks, models.Hourly.docs[0].source], [Number(bigTarget), 7, "AMS_V2"]);
+});
+
+test("V2 rows that land on one V1 report row are added together, not overwritten", async () => {
+    const world = makeWorld();
+    const { models } = world;
+    // Two different 20-digit target ids that are the same number once stored like V1 stores them.
+    const a = "12345678901234567891";
+    const b = "12345678901234567892";
+    assert.equal(Number(a), Number(b));
+    publish(models, [["11:00", 7, a], ["11:00", 3, b]]);
+    await run(world, { boundary: new Date("2026-11-30T11:00:00Z"), source: "V2" });
+    assert.equal(models.Hourly.docs.length, 1);
+    assert.equal(models.Hourly.docs[0].clicks, 10);
+    assert.equal(models.Hourly.docs[0].impressions, 100);
+});
+
+test("a published V2 row that cannot be written in V1's format stops the switch before anything moves", async () => {
+    const world = makeWorld();
+    const { models } = world;
+    models.Hourly.docs.push(v1Row("11:00", 6));
+    publish(models, [["11:00", 7, "not-a-number"]]);
+    await assert.rejects(
+        () => run(world, { boundary: new Date("2026-11-30T11:00:00Z"), source: "V2" }),
+        /cannot be written in V1's report format[\s\S]*Nothing was switched/,
+    );
+    assert.equal(models.SourceOwnership.docs.length, 0, "no ownership recorded");
+    assert.equal(models.Hourly.docs[0].source, null, "V1's row is still in reports");
+    assert.equal(models.Shadow.docs.length, 0);
+
+    const forced = await run(world, { boundary: new Date("2026-11-30T11:00:00Z"), source: "V2", force: true });
+    assert.equal(forced.days[0].skipped, 1, "with --force the operator accepts the gap, and the result shows it");
 });

@@ -77,8 +77,8 @@ function createService(deps) {
         const profile = await models.Profile.findOne({ configId: partition.configId, profileId: partition.profileId }).lean();
         if (!profile) return;
         const result = await materializePartition({ models, ownership, profile, mapping }, partition);
-        log("info", `reports updated for ${partition.reportDate} profile ${partition.profileId}: ${result.written} V2 rows, ${result.removed} removed`
-            + (result.skipped ? `, ${result.skipped} skipped (ids too large for V1 fields)` : ""));
+        log(result.skipped ? "error" : "info", `reports updated for ${partition.reportDate} profile ${partition.profileId}: ${result.written} V2 rows, ${result.removed} removed`
+            + (result.skipped ? `, ${result.skipped} row(s) NOT written: they cannot be stored in V1's report format (those hours are missing data)` : ""));
     }
 
     // Only live mode updates the report collection (and keeps reportsPending marks).

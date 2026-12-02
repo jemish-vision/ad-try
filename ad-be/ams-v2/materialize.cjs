@@ -36,12 +36,16 @@ function placementName(value, mapping) {
     return table[normalize(value)] || String(value);
 }
 
+// Same conversion as V1's writer (ams-worker/realtimeBatch.cjs finiteNumber): ids above 2^53 lose
+// precision exactly the way V1 stored them, so V2 rows land on the identities V1 used.
 function numericId(value, field) {
     if (value === null || value === undefined || value === "") return null;
     const number = Number(value);
-    if (!Number.isSafeInteger(number)) throw new Error(`${field} ${value} cannot be stored as a V1 number`);
+    if (!Number.isFinite(number) || !Number.isInteger(number)) throw new Error(`${field} ${value} cannot be stored as a V1 number`);
     return number;
 }
+
+const SUMMED = ["impressions", "clicks", "spends", "sales", "orders", "units"];
 
 /** UTC instant of a local "YYYY-MM-DD" + "HH:mm" in the profile's timezone. */
 function hourInstant(reportDate, startTime, timezone) {
@@ -112,8 +116,9 @@ async function materializePartition(ctx, partition) {
         return owned.get(key);
     };
 
-    const ops = [];
-    const keep = new Set();
+    // V2 rows that land on one V1 identity (ids V1 stored with lost precision, or V2 placements
+    // V1 names the same way) are added together, as V1's own writer would have done.
+    const merged = new Map(); // identity -> { filter, set }
     const touched = new Map();
     let skipped = 0;
     for (const row of rows) {
@@ -125,10 +130,14 @@ async function materializePartition(ctx, partition) {
             skipped += 1;
             continue;
         }
-        keep.add(identityKey(v1.filter));
-        ops.push({ updateOne: { filter: v1.filter, update: { $set: v1.set }, upsert: true } });
+        const key = identityKey(v1.filter);
+        const prior = merged.get(key);
+        if (prior) for (const metric of SUMMED) prior.set[metric] = (prior.set[metric] || 0) + (v1.set[metric] || 0);
+        else merged.set(key, v1);
         touched.set(`${row.adProduct}|${v1.filter.campaignId}`, { configId: partition.configId, profileId: partition.profileId, campaignId: v1.filter.campaignId, reportDate: partition.reportDate, type: row.adProduct });
     }
+    const keep = new Set(merged.keys());
+    const ops = [...merged.values()].map((v1) => ({ updateOne: { filter: v1.filter, update: { $set: v1.set }, upsert: true } }));
     await bulk(models.Hourly, ops);
 
     // V2 rows of owned hours that the current generation no longer has (deleted records).

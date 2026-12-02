@@ -19,7 +19,7 @@
 
 const moment = require("moment-timezone");
 const { loadOwnership, setSourceFrom } = require("./sourceOwnership.cjs");
-const { materializePartition, moveV1RowsAside, restoreV1Rows, hourInstant, SOURCE } = require("./materialize.cjs");
+const { materializePartition, moveV1RowsAside, restoreV1Rows, hourInstant, toV1Row, SOURCE } = require("./materialize.cjs");
 
 const AD_PRODUCTS = ["SP", "SB", "SD"];
 const WRITER_REFRESH_WAIT_MS = 75_000; // ownership caches refresh every 60 s
@@ -64,7 +64,12 @@ async function missingCoverage(models, { configId, profileId }, dates, options =
     const recentFrom = new Date(now.getTime() - graceHours * 3_600_000);
     const missing = [];
     const recent = [];
-    const hourOf = (startTime) => `${String(startTime || "00").slice(0, 2).padStart(2, "0")}:00`;
+    // Hours start at the profile's local time of a UTC hour: "10:30" in India, "10:45" in Nepal.
+    // Keep the minutes; rounding them would move an hour to the wrong side of the boundary.
+    const hourOf = (startTime) => {
+        const [h = "0", m = "0"] = String(startTime || "00:00").split(":");
+        return `${h.padStart(2, "0")}:${m.padStart(2, "0")}`;
+    };
     for (const reportDate of dates) {
         const v1 = await models.Hourly.find({
             configId, profileId, reportDate, type: { $in: adProducts }, source: { $ne: SOURCE },
@@ -94,6 +99,30 @@ async function missingCoverage(models, { configId, profileId }, dates, options =
 }
 
 /**
+ * Published V2 hourly rows from the boundary that cannot be written in V1's report format (an id
+ * that is not a number at all, a missing campaign). A switch would move V1's rows for those
+ * hours aside and leave them without data, so switchSource refuses unless forced.
+ * @returns string[] "YYYY-MM-DD SP 10:00: reason"
+ */
+async function unconvertibleRows(models, { configId, profileId }, dates, { adProducts = AD_PRODUCTS, boundary, profile, mapping }) {
+    const found = [];
+    for (const reportDate of dates) {
+        const pointer = await models.Publication.findOne({ configId, profileId, reportDate }).lean();
+        if (!pointer?.generationId) continue;
+        const rows = await models.ReportRow.find({ generationId: pointer.generationId, grain: "HOURLY", adProduct: { $in: adProducts } }).lean();
+        for (const row of rows) {
+            if (boundary && hourInstant(reportDate, row.startTime, profile.timezone) < boundary) continue;
+            try {
+                toV1Row(row, { partition: { configId, profileId, reportDate }, profile, mapping, generationId: pointer.generationId });
+            } catch (error) {
+                found.push(`${reportDate} ${row.adProduct} ${row.startTime}: ${error.message}`);
+            }
+        }
+    }
+    return found;
+}
+
+/**
  * @param ctx { models: { SourceOwnership, Publication, ReportRow, Hourly, Shadow, SP, SB, SD, Profile },
  *              ownership (cache to refresh), mapping, invalidate(profile)?, sleep?, log? }
  * @param request { configId, profileId, adProducts, boundary, source: "V1"|"V2", updatedBy?, note?, waitMs?, now? }
@@ -105,6 +134,14 @@ async function switchSource(ctx, request) {
     const adProducts = request.adProducts || AD_PRODUCTS;
     const profile = await models.Profile.findOne({ configId, profileId }).lean();
     if (!profile) throw new Error(`No profile ${profileId} under configuration ${configId}`);
+
+    if (source === "V2" && contract === "performance") {
+        const bad = await unconvertibleRows(models, { configId, profileId }, datesFrom(boundary, profile.timezone, now), { adProducts, boundary, profile, mapping });
+        if (bad.length && !request.force) {
+            throw new Error(`${bad.length} published V2 row(s) cannot be written in V1's report format, so their hours would show no data `
+                + `(${bad.slice(0, 5).join("; ")}${bad.length > 5 ? "; …" : ""}). Nothing was switched.`);
+        }
+    }
 
     const recorded = [];
     for (const adProduct of adProducts) {
@@ -142,4 +179,4 @@ async function switchSource(ctx, request) {
     return { recorded, days };
 }
 
-module.exports = { switchSource, missingCoverage, datesFrom, AD_PRODUCTS, WRITER_REFRESH_WAIT_MS, RECENT_GRACE_HOURS };
+module.exports = { switchSource, missingCoverage, unconvertibleRows, datesFrom, AD_PRODUCTS, WRITER_REFRESH_WAIT_MS, RECENT_GRACE_HOURS };
