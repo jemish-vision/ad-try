@@ -39,7 +39,11 @@ function canonicalDimensions(dimensions) {
     return Object.keys(dimensions).sort().map((name) => [name, canonicalValue(dimensions[name], name)]);
 }
 
-/** Stable identity of one fact. Same inputs always give the same 64-character hex key. */
+/**
+ * Stable identity of one Amazon record. Same inputs always give the same 64-character hex key.
+ * It does not include the AdvertiseIQ configuration: facts are stored and written per
+ * (configId, profileId, factKey), so two customers connected to one advertiser stay separate.
+ */
 function factKey({ datasetId, advertiserAccountId, dimensions }) {
     if (!datasetId) throw new Error("factKey needs datasetId");
     if (!advertiserAccountId) throw new Error("factKey needs advertiserAccountId");

@@ -1,8 +1,11 @@
 const mongoose = require("mongoose");
 
 /**
- * AMS V2 latest facts: the newest version of every Amazon record.
- * factKey = hash of dataset + Global Account + ALL dimension columns (see ams-v2/keys.cjs).
+ * AMS V2 latest facts: the newest version of every Amazon record, per AdvertiseIQ profile.
+ * factKey = hash of dataset + Global Account + ALL dimension columns (see ams-v2/keys.cjs):
+ * the identity of the Amazon record. The stored identity is (configId, profileId, factKey),
+ * so two configurations connected to the same advertiser each keep their own copy and
+ * never collide or read each other's data. Every write must filter on all three.
  * versionKey is the 20-digit zero-padded streamBatch version, so "newer wins" is a plain
  * string comparison inside one conditional update. Metrics are Decimal128 (exact money).
  * A deleted record stays as a tombstone (tombstone=true, metrics null) so an older replay
@@ -32,7 +35,10 @@ const amsV2FactSchema = new mongoose.Schema(
   { timestamps: true, minimize: false },
 );
 
-amsV2FactSchema.index({ factKey: 1 }, { unique: true, name: "amsv2_fact_identity" });
+amsV2FactSchema.index(
+  { configId: 1, profileId: 1, factKey: 1 },
+  { unique: true, name: "amsv2_fact_identity" },
+);
 amsV2FactSchema.index(
   { configId: 1, profileId: 1, datasetId: 1, reportDate: 1, reportHour: 1 },
   { name: "amsv2_fact_partition" },

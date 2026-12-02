@@ -4,7 +4,10 @@ const mongoose = require("mongoose");
 
 const keys = require("../../ams-v2/keys.cjs");
 const models = require("../../ams-v2/models.cjs");
+const fs = require("node:fs");
+const path = require("node:path");
 const { declaredIndexes, compareIndexes } = require("../../ams-v2/indexPlan.cjs");
+const { createFakeModel } = require("../helpers/fakeMongoModel");
 
 // ---------------------------------------------------------------- fact identity
 
@@ -94,12 +97,13 @@ test("every V2 collection is separate from V1 and every index has a name", () =>
 
 test("the identities that keep V2 safe to repeat are unique indexes", () => {
     const uniqueKeys = (model) => declaredIndexes(model).filter((i) => i.options.unique).map((i) => Object.keys(i.key).join(","));
-    assert.deepEqual(uniqueKeys(models.amsV2Fact), ["factKey"]);
+    assert.deepEqual(uniqueKeys(models.amsV2Fact), ["configId,profileId,factKey"]);
+    assert.deepEqual(uniqueKeys(models.amsV2FactConflict), ["configId,profileId,factKey,version,incomingContentHash"]);
     assert.deepEqual(uniqueKeys(models.amsV2FileTask), ["taskKey"]);
     assert.deepEqual(uniqueKeys(models.amsV2Notification), ["queueArn,sqsMessageId"]);
     assert.deepEqual(uniqueKeys(models.amsV2Publication), ["configId,profileId,reportDate"]);
     assert.deepEqual(uniqueKeys(models.amsV2SourceOwnership), ["configId,profileId,adProduct,metricContract"]);
-    assert.deepEqual(uniqueKeys(models.amsV2ManagementObservation), ["observationKey"]);
+    assert.deepEqual(uniqueKeys(models.amsV2ManagementObservation), ["configId,profileId,observationKey"]);
     assert.deepEqual(uniqueKeys(models.amsV2Generation), ["configId,profileId,reportDate,generation"]);
     // One current subscription per account + dataset + destination; archived ones are kept.
     const current = declaredIndexes(models.amsV2Subscription).find((i) => i.name === "amsv2_subscription_current");
@@ -134,4 +138,41 @@ test("the migration reports missing and differently-defined indexes without gues
     // A unique index that exists without `unique` is not accepted as OK.
     const notUnique = compareIndexes(declared, [{ name: "amsv2_task_identity", key: { taskKey: 1 } }]);
     assert.equal(notUnique.find((row) => row.name === "amsv2_task_identity").status, "DIFFERENT");
+});
+
+test("two configurations connected to the same advertiser each keep their own copy of a record", async () => {
+    // A stand-in collection enforcing exactly the unique indexes the fact model declares.
+    const unique = declaredIndexes(models.amsV2Fact).filter((i) => i.options.unique).map((i) => Object.keys(i.key));
+    const facts = createFakeModel("amsv2facts", { unique });
+    const factKey = keys.factKey({
+        datasetId: "ads-performance-v1",
+        advertiserAccountId: "amzn1.ads-account.g.shared",
+        dimensions: { campaignId: "1", targetId: "7" },
+    });
+    const configA = new mongoose.Types.ObjectId();
+    const configB = new mongoose.Types.ObjectId();
+
+    await facts.create({ configId: configA, profileId: 10, factKey, versionKey: keys.versionKey("5") });
+    await facts.create({ configId: configB, profileId: 20, factKey, versionKey: keys.versionKey("5") });
+    assert.equal(facts.docs.length, 2);
+
+    // The same configuration and profile still cannot hold the record twice.
+    await assert.rejects(
+        facts.create({ configId: configA, profileId: 10, factKey, versionKey: keys.versionKey("6") }),
+        (error) => error.code === 11000,
+    );
+});
+
+test("the migration dry run switches off automatic collection creation before loading models", () => {
+    // Mongoose creates every model's collection when the connection opens unless autoCreate
+    // is false; a dry run must not change the database.
+    const source = fs.readFileSync(path.resolve(__dirname, "../../scripts/ams-v2-migrate.js"), "utf8");
+    const off = source.indexOf('mongoose.set("autoCreate", false)');
+    const load = source.indexOf('require("../ams-v2/models.cjs")');
+    assert.ok(off > 0 && load > off, "autoCreate must be switched off before the models are required");
+    assert.match(source, /mongoose\.connect\(uri, \{[^}]*autoCreate: false/);
+    // Collections are only created on the --apply path, through createIndex.
+    const applyCheck = source.indexOf("if (!apply)");
+    const create = source.indexOf("createIndex(");
+    assert.ok(applyCheck > 0 && create > applyCheck);
 });

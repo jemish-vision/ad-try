@@ -2,6 +2,8 @@
  * AMS V2 database migration: creates the V2 collections' indexes.
  *
  * The app runs with autoIndex:false, so declaring an index in a model does not create it.
+ * The dry run writes nothing: automatic collection and index creation are both switched off
+ * before any model connects, and collections are only created by --apply (createIndex).
  * This script is additive: it only creates missing V2 indexes and never drops or changes
  * anything, V1 included. An index that exists with a different definition is reported and
  * left alone for a person to decide.
@@ -13,6 +15,12 @@
 
 require("dotenv").config();
 const mongoose = require("mongoose");
+
+// Must run before the models are loaded: otherwise Mongoose creates every collection
+// when the connection opens, and a dry run would change the database.
+mongoose.set("autoCreate", false);
+mongoose.set("autoIndex", false);
+
 const models = require("../ams-v2/models.cjs");
 const { declaredIndexes, compareIndexes, existingIndexes } = require("../ams-v2/indexPlan.cjs");
 
@@ -36,7 +44,7 @@ async function report() {
 async function main() {
     const uri = process.env.MONGO_URI || process.env.DB_URL;
     if (!uri) throw new Error("MONGO_URI (or DB_URL) is not set");
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 30000, autoIndex: false });
+    await mongoose.connect(uri, { serverSelectionTimeoutMS: 30000, autoIndex: false, autoCreate: false });
     try {
         console.log(`Database: ${mongoose.connection.name}\n`);
         const before = await report();

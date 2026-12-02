@@ -5,7 +5,8 @@ const mongoose = require("mongoose");
  * the Amazon Ads API (V2 has no budget or entity-change stream).
  * An observation says "at observedAt the state was X"; it does not prove nothing changed in
  * between. sourceUpdatedAt is Amazon's own change time when the API provides one.
- * observationKey makes re-saving the same observation harmless.
+ * observationKey makes re-saving the same observation harmless; it is unique per
+ * (configId, profileId), so two configurations watching one advertiser stay separate.
  */
 const amsV2ManagementObservationSchema = new mongoose.Schema(
   {
@@ -25,7 +26,10 @@ const amsV2ManagementObservationSchema = new mongoose.Schema(
   { timestamps: true, minimize: false },
 );
 
-amsV2ManagementObservationSchema.index({ observationKey: 1 }, { unique: true, name: "amsv2_observation_identity" });
+amsV2ManagementObservationSchema.index(
+  { configId: 1, profileId: 1, observationKey: 1 },
+  { unique: true, name: "amsv2_observation_identity" },
+);
 amsV2ManagementObservationSchema.index(
   { configId: 1, profileId: 1, entityType: 1, entityId: 1, observedAt: -1 },
   { name: "amsv2_observation_latest" },
