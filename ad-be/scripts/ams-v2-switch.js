@@ -63,6 +63,9 @@ run(async () => {
                     console.log(`${metricContract.padEnd(11)} ${adProduct}: revision ${doc?.revision || 0}; last 30 days: ${pieces.join(" | ")}`);
                 }
             }
+            const onV2 = await createOwnershipCache(models.SourceOwnership, { ttlMs: 0 }).profileHasV2(configId, profileId);
+            const paused = (name) => (onV2 && String(process.env[name] || "").trim().toLowerCase() !== "true" ? `paused (${name} is not true)` : "running");
+            console.log(`\nProfile on V2: ${onV2 ? "yes" : "no"}. Automatic rules: ${paused("AMS_V2_AUTOMATION_ENABLED")}. Customer alerts: ${paused("AMS_V2_CUSTOMER_ALERTS_ENABLED")}.`);
             return;
         }
         if (!["to-v2", "to-v1"].includes(cmd)) {

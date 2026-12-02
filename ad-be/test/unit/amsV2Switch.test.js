@@ -178,3 +178,15 @@ test("a management switch records ownership only and moves no report rows", asyn
     assert.equal(await world.ownership.ownerOf({ configId: CONFIG, profileId: 7, adProduct: "SP", at: new Date("2026-11-30T12:00:00Z") }), "V1", "performance is still V1");
     assert.equal(await world.ownership.ownerOf({ configId: CONFIG, profileId: 7, adProduct: "SP", at: new Date("2026-11-30T12:00:00Z"), contract: "management" }), "V2");
 });
+
+test("after a switch the shadow comparison still uses V1's own rows, not the V2 rows in reports", async () => {
+    const { loadV1Baseline } = require("../../ams-v2/compare.cjs");
+    const world = makeWorld();
+    const { models } = world;
+    models.Hourly.docs.push(v1Row("10:00", 4), v1Row("11:00", 6), v1Row("12:00", 8));
+    publish(models, [["10:00", 40], ["11:00", 7], ["12:00", 9]]);
+    await run(world, { boundary: new Date("2026-11-30T11:00:00Z"), source: "V2" });
+
+    const baseline = await loadV1Baseline(models, PARTITION);
+    assert.deepEqual(baseline.map((r) => `${r.startTime}:${r.clicks}`).sort(), ["10:00:4", "11:00:6", "12:00:8"]);
+});

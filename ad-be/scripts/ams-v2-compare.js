@@ -8,7 +8,7 @@
 
 require("dotenv").config();
 const db = require("../ams-v2/db.cjs");
-const { compareDay } = require("../ams-v2/compare.cjs");
+const { compareDay, loadV1Baseline } = require("../ams-v2/compare.cjs");
 const { readPublishedRows } = require("../ams-v2/generations.cjs");
 const { arg, flag, run } = require("../ams-v2/cli.cjs");
 
@@ -22,8 +22,7 @@ run(async () => {
         const models = require("../ams-v2/models.cjs");
         const V1Hourly = require("../api-server/models/keywordsHourlyPerformanceSchema.model");
         const partition = { configId: new db.mongoose.Types.ObjectId(configId), profileId, reportDate };
-        const v1Rows = await V1Hourly.find({ configId: partition.configId, profileId, reportDate })
-            .select("type campaignId startTime impressions clicks spends sales orders units").lean();
+        const v1Rows = await loadV1Baseline({ Hourly: V1Hourly, Shadow: models.amsV2V1ShadowHourly }, partition);
         const published = await readPublishedRows({ Publication: models.amsV2Publication, ReportRow: models.amsV2ReportRow }, partition, { grain: "HOURLY" });
         if (published.generation === null) {
             console.log(`No published V2 data for profile ${profileId} on ${reportDate} yet (V1 has ${v1Rows.length} hourly rows).`);

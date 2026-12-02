@@ -35,6 +35,7 @@ async function main() {
     }
     log("info", describeAmsV2Config(config));
     if (config.mode === "shadow") log("info", "Shadow mode: V2 data is collected and compared only; V1 stays the source of every report and action.");
+    else log("info", "Live mode: hours switched to V2 (scripts/ams-v2-switch.js) are written into the report collections; profiles not switched still read V1.");
 
     await db.connect({ poolSize: Math.max(10, config.concurrency * 4) });
     const allModels = require("./models.cjs");

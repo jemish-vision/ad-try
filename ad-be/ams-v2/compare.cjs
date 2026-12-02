@@ -67,4 +67,20 @@ function compareDay(v1Rows, v2Rows, tolerance = { impressions: 0, clicks: 0, cos
     return { summary, totals: { v1: allV1, v2: allV2 }, lines };
 }
 
-module.exports = { compareDay, TRAFFIC, CONVERSIONS };
+const V1_FIELDS = "type campaignId startTime impressions clicks spends sales orders units";
+
+/**
+ * V1 baseline for one profile-day: V1 rows still in the report collection, plus V1 rows kept in
+ * V1's side collection for hours switched to V2 (the report collection then holds V2 rows,
+ * marked source "AMS_V2", which must not be compared with themselves).
+ */
+async function loadV1Baseline({ Hourly, Shadow }, { configId, profileId, reportDate }) {
+    const scope = { configId, profileId, reportDate };
+    const [inReports, aside] = await Promise.all([
+        Hourly.find({ ...scope, source: { $ne: "AMS_V2" } }).select(V1_FIELDS).lean(),
+        Shadow.find(scope).select(V1_FIELDS).lean(),
+    ]);
+    return inReports.concat(aside);
+}
+
+module.exports = { compareDay, loadV1Baseline, TRAFFIC, CONVERSIONS };
