@@ -233,7 +233,10 @@ async function checkProfileStreamHealth({ configId, profileId, slot, now }) {
     dataset: { $in: ["sp-traffic", "sb-traffic", "sd-traffic"] },
     status: "ACTIVE",
   });
-  if (!activeSub) return { healthy: false, reason: "NO_ACTIVE_AMS_SUBSCRIPTION" };
+  // An active AMS V2 subscription for the profile's Global Account also counts as a stream.
+  if (!activeSub && !(await require("./amsV2Guard.service").hasActiveV2Subscription(configId, profileId))) {
+    return { healthy: false, reason: "NO_ACTIVE_AMS_SUBSCRIPTION" };
+  }
 
   const recentThreshold = new Date(now.getTime() - STREAM_HEALTH_WINDOW_MINUTES * 60 * 1000);
   const [recentStreamCamp, recentHourlyRow] = await Promise.all([
@@ -456,6 +459,9 @@ async function evaluateProfileBlackouts({ configId, profileId, scheduledFor = ne
 
   const profile = deps.getProfile ? await deps.getProfile(objConfigId, numProfileId) : await getProfile(objConfigId, numProfileId);
   if (!profile) return { skipped: true, reason: "PROFILE_NOT_FOUND" };
+  // AMS V2: profiles switched to V2 get blackout alerts only when AMS_V2_CUSTOMER_ALERTS_ENABLED=true.
+  const alertsBlocked = deps.alertsBlockedByV2 || require("./amsV2Guard.service").alertsBlockedByV2;
+  if (await alertsBlocked(profile)) return { skipped: true, reason: "AMS_V2_ALERTS_DISABLED" };
 
   const tz = profile.timezone || "UTC";
   let slot = getTargetHourSlot(now, tz, 1);

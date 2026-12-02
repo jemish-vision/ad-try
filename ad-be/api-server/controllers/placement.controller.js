@@ -1839,6 +1839,10 @@ const createBidHistory = async (campaignId, placement, newValue, configId, profi
 }
 
 exports.executePlacementRulesForProfile = async (profile, scheduledFor = new Date()) => {
+  // AMS V2: profiles switched to V2 run automation only when AMS_V2_AUTOMATION_ENABLED=true.
+  if (await require("../services/amsV2Guard.service").automationBlockedByV2(profile)) {
+    return { skipped: true, reason: "AMS_V2_AUTOMATION_DISABLED" };
+  }
   const isQueue = process.env.AUTOMATION_EXECUTION_MODE === "queue";
   const now = moment(scheduledFor).tz(profile.timezone);
   const currentDate = now.format("YYYY-MM-DD");

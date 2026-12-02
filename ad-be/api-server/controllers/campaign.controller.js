@@ -8937,6 +8937,8 @@ exports.budgetMonitor = async (req, res) => {
     const getProfileId = await getActivePlanProfiles();
     const listPromises = getProfileId.map((profile) =>
       limit(async () => {
+        // AMS V2: profiles switched to V2 get these notifications only when AMS_V2_CUSTOMER_ALERTS_ENABLED=true.
+        if (await require("../services/amsV2Guard.service").alertsBlockedByV2(profile)) return;
         let { fromDate, toDate } = getRuleDate(profile.timezone, "LAST_7_DAYS");
         const query = {
           reportDate: { $gte: fromDate, $lte: toDate },
@@ -9367,6 +9369,10 @@ async function updateCampaignBudgetUsage(data, profile) {
   const usage = Number(data.budget_usage_percentage), budget = Number(data.budget);
   if (!Number.isFinite(usage) || usage < 0 || !Number.isFinite(budget) || budget <= 0) throw new Error("Invalid campaign budget-usage event");
   const adType = normalizeCampaignAdType(data.advertising_product_type);
+  // AMS V2: once budget tracking for this profile is switched to V2 polling, V1's budget-usage
+  // messages step aside so the two sources never overwrite each other.
+  const { managementOwnedByV2 } = require("../services/amsV2Guard.service");
+  if (await managementOwnedByV2({ configId: profile.configId, profileId: profile.profileId, adProduct: adType, at: timestamp })) return true;
   const isOutOfBudget = usage >= 100;
   await observeCampaignStatus({
     configId: profile.configId, profileId: profile.profileId,

@@ -97,7 +97,10 @@ function createService(deps) {
 
     async function pollManagement() {
         if (!deps.fetchers) return null;
-        return pollAllowedProfiles(models, deps.fetchers(), { now: clock(), log });
+        const sinks = ownership && models.SP
+            ? require("./management.cjs").createAppSinks({ ownership, campaignModels: { SP: models.SP, SB: models.SB, SD: models.SD } })
+            : null;
+        return pollAllowedProfiles(models, deps.fetchers(), { now: clock(), log, sinks });
     }
 
     /** One pass of everything, then return (local checks: node ams-v2/worker.js --once). */
