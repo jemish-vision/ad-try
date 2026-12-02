@@ -40,7 +40,13 @@ Then go to the backend root folder.
 npm install
 ```
 
-This release adds the `hyparquet` dependency (Parquet reader). The backend has no `package-lock.json`, so versions can differ between machines; add a lockfile before the live release.
+This release adds `hyparquet` (Parquet reader) to `dependencies` and `hyparquet-writer` (used only by the tests) to `devDependencies`. `npm install` updates `package-lock.json` for them: **commit the updated `package-lock.json` together with `package.json`** in the same commit, so the live server installs exactly the same versions. Check both changed together:
+
+```bash
+git status --short package.json package-lock.json
+```
+
+Expected: both listed as modified (or both already committed).
 
 ### A3. Local MongoDB (standalone)
 
@@ -431,6 +437,7 @@ mongoimport --uri "mongodb://127.0.0.1:27017/advertiseiq_amsv2_local" --collecti
 | Status: notifications `REJECTED` | Format not understood; raw message kept in `amsv2notifications`. Use the bucket scan (G2) and send the raw message to the developer |
 | Status: file tasks `QUARANTINED` with `not confirmed` | Do F2–F3, then G6 |
 | Status: `columns the mapping does not know` | Amazon changed the file; repeat F2–F3 (review the new columns), then G6 |
+| Status: `row(s) … are invalid … nothing from this file was written` | A mapped field has unusable values (e.g. empty version or account); fix `fields` in the mapping (F3), then G6 |
 | Status: dead-letter queue has messages | Notifications failed 5 times (usually REJECTED); use the bucket scan; do not purge the queue without investigating |
 | Compare: `No published V2 data` | No files processed for that day yet, or mapping not confirmed (projector waits) |
 | Subscription `UNKNOWN` | `node scripts/ams-v2-subscriptions.js reconcile --realm EU`, never create again blindly |
@@ -462,10 +469,16 @@ Only one V2 reader may consume the queues. Stop the local worker (Ctrl+C) and se
 
 ### J3. Release the code
 
-Deploy the backend release the usual way (with the committed, confirmed mapping file `ams-v2/datasets/ads-performance-v1.mapping.json`), then on the server in the backend root folder:
+Deploy the backend release the usual way (with the committed, confirmed mapping file `ams-v2/datasets/ads-performance-v1.mapping.json` and the committed `package-lock.json` from A2), then on the server in the backend root folder install exactly the locked versions:
 
 ```bash
-npm install
+npm ci --omit=dev
+```
+
+Check the Parquet reader is installed:
+
+```bash
+node -e "import('hyparquet').then(() => console.log('hyparquet ok'))"
 ```
 
 ### J4. Live `.env`

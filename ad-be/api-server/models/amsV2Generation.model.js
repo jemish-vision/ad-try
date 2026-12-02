@@ -22,6 +22,8 @@ const amsV2GenerationSchema = new mongoose.Schema(
     leaseUntil: { type: Date, default: null },
     // Facts applied up to this time were included; later facts need a new generation.
     factsAppliedUpTo: { type: Date, default: null },
+    // The publication's changeRevision read before the facts; see amsV2Publication.
+    builtFromRevision: { type: Number, default: 0 },
     rowCounts: {
       hourly: { type: Number, default: 0 },
       daily: { type: Number, default: 0 },

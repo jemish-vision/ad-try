@@ -74,7 +74,9 @@ run(async () => {
                 return;
             }
             const result = await subs.archiveSubscription(store, api(), { realm, id });
-            console.log(`Result: ${result.status}\nAmazon answered HTTP ${result.response.status}:\n${show(result.response.data)}`);
+            console.log(`Result: ${result.status}`);
+            if (result.response) console.log(`Amazon answered HTTP ${result.response.status}:\n${show(result.response.data)}`);
+            if (result.status !== "ARCHIVED") console.log("The record stays ACTIVE. Check the answer above, then run reconcile.");
         } else {
             console.log("Commands: list | create | adopt | query | reconcile | archive  (see the top of this file)");
         }

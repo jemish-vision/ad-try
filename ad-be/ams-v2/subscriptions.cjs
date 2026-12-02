@@ -38,6 +38,12 @@ function findDeep(node, test, depth = 0) {
     return null;
 }
 
+/** True when a (207) answer contains any non-empty error item. */
+function hasErrorItems(data) {
+    return Boolean(findDeep(data, (key, value) => /^(error|errors)$/i.test(key)
+        && ((Array.isArray(value) && value.length) || (value && typeof value === "object" && !Array.isArray(value)))));
+}
+
 /**
  * Read Amazon's answer to a create call.
  * @returns {{ outcome: "CREATED"|"FAILED"|"UNKNOWN", remoteSubscriptionId?, remoteStatus?, error? }}
@@ -45,10 +51,11 @@ function findDeep(node, test, depth = 0) {
 function readCreateResponse({ status, data }) {
     if (status >= 500 || status === 429) return { outcome: "UNKNOWN", error: `HTTP ${status}: ${JSON.stringify(data)}` };
     const id = findDeep(data, (key, value) => /^(streamSubscriptionId|subscriptionId)$/.test(key) && typeof value === "string" && value);
-    const errors = findDeep(data, (key, value) => /^(error|errors)$/i.test(key) && ((Array.isArray(value) && value.length) || (value && typeof value === "object" && !Array.isArray(value))));
+    const errors = hasErrorItems(data);
     if (id && status < 300) {
+        // An id means the subscription exists at Amazon: keep it, and record any error items too.
         const remoteStatus = typeof id.parent.status === "string" ? id.parent.status : null;
-        return { outcome: "CREATED", remoteSubscriptionId: id.value, remoteStatus };
+        return { outcome: "CREATED", remoteSubscriptionId: id.value, remoteStatus, ...(errors ? { error: `HTTP ${status} with errors: ${JSON.stringify(data)}` } : {}) };
     }
     if (status >= 400 || errors) return { outcome: "FAILED", error: `HTTP ${status}: ${JSON.stringify(data)}` };
     return { outcome: "UNKNOWN", error: `HTTP ${status} without a subscription id: ${JSON.stringify(data)}` };
@@ -106,7 +113,7 @@ async function createSubscription({ Subscription, AccountMapping }, api, { realm
     }
     const result = readCreateResponse(response);
     const set = { lastReconciledAt: now };
-    if (result.outcome === "CREATED") Object.assign(set, { localState: "ACTIVE", remoteSubscriptionId: result.remoteSubscriptionId, remoteStatus: result.remoteStatus, lastError: null });
+    if (result.outcome === "CREATED") Object.assign(set, { localState: "ACTIVE", remoteSubscriptionId: result.remoteSubscriptionId, remoteStatus: result.remoteStatus, lastError: result.error ? result.error.slice(0, 4000) : null });
     else if (result.outcome === "FAILED") Object.assign(set, { localState: "FAILED", isCurrent: false, lastError: result.error.slice(0, 4000) });
     else Object.assign(set, { localState: "CREATE_UNKNOWN", lastError: result.error.slice(0, 4000) });
     await Subscription.updateOne({ _id: record._id }, { $set: set });
@@ -206,19 +213,42 @@ async function adoptSubscription({ Subscription, AccountMapping }, { realm, adve
     return { status: "ADOPTED", subscription };
 }
 
+/**
+ * Read Amazon's answer to a delete call for one subscription. Archived only when the answer has
+ * no error item and, for a 207, names this subscription among the results.
+ * @returns {{ outcome: "ARCHIVED"|"FAILED"|"UNKNOWN", error? }}
+ */
+function readDeleteResponse({ status, data }, remoteSubscriptionId) {
+    if (status >= 300) return { outcome: "FAILED", error: `HTTP ${status}: ${JSON.stringify(data)}` };
+    if (hasErrorItems(data)) return { outcome: "FAILED", error: `HTTP ${status} with errors: ${JSON.stringify(data)}` };
+    if (status === 207) {
+        const named = findDeep(data, (key, value) => /^(streamSubscriptionId|subscriptionId)$/.test(key) && value === remoteSubscriptionId);
+        if (!named) return { outcome: "UNKNOWN", error: `HTTP 207 does not mention ${remoteSubscriptionId}: ${JSON.stringify(data)}` };
+    }
+    return { outcome: "ARCHIVED" };
+}
+
 /** Ask Amazon to delete (archive) one V2 subscription by its local record id. */
 async function archiveSubscription({ Subscription }, api, { realm, id, now = new Date() }) {
     const record = await Subscription.findOne({ _id: id }).lean();
     if (!record) throw new Error(`No V2 subscription record ${id}`);
     if (!record.remoteSubscriptionId) throw new Error("This record has no Amazon subscription id yet; reconcile first");
     await Subscription.updateOne({ _id: record._id }, { $set: { localState: "ARCHIVE_PENDING" } });
-    const response = await api.deleteSubscriptions(realm, record.grantConfigId, { streamSubscriptionIds: [record.remoteSubscriptionId] });
-    if (response.status < 300) {
-        await Subscription.updateOne({ _id: record._id }, { $set: { localState: "ARCHIVED", isCurrent: false, lastReconciledAt: now } });
+    let response;
+    try {
+        response = await api.deleteSubscriptions(realm, record.grantConfigId, { streamSubscriptionIds: [record.remoteSubscriptionId] });
+    } catch (error) {
+        await Subscription.updateOne({ _id: record._id }, { $set: { localState: "ACTIVE", lastError: `Archive outcome unknown (${error.message}); run reconcile` } });
+        return { status: "UNKNOWN", response: null };
+    }
+    const result = readDeleteResponse(response, record.remoteSubscriptionId);
+    if (result.outcome === "ARCHIVED") {
+        await Subscription.updateOne({ _id: record._id }, { $set: { localState: "ARCHIVED", isCurrent: false, lastReconciledAt: now, lastError: null } });
         return { status: "ARCHIVED", response };
     }
-    await Subscription.updateOne({ _id: record._id }, { $set: { localState: "ACTIVE", lastError: `Archive failed: HTTP ${response.status}` } });
-    return { status: "FAILED", response };
+    const note = result.outcome === "FAILED" ? `Archive failed: ${result.error}` : `Archive outcome unclear, run reconcile: ${result.error}`;
+    await Subscription.updateOne({ _id: record._id }, { $set: { localState: "ACTIVE", lastError: note.slice(0, 4000) } });
+    return { status: result.outcome, response };
 }
 
-module.exports = { DEFAULT_DATASET, createRequestBody, readCreateResponse, createSubscription, adoptSubscription, reconcile, archiveSubscription, remoteItems };
+module.exports = { DEFAULT_DATASET, createRequestBody, readCreateResponse, readDeleteResponse, createSubscription, adoptSubscription, reconcile, archiveSubscription, remoteItems };

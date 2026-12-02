@@ -5,9 +5,11 @@
  *
  *   1. Find the dataset's mapping and check the file's columns against it (mismatch = permanent:
  *      the task is quarantined with the reason; nothing is written).
- *   2. Read one row group at a time, decode rows, route them to profiles, write facts.
- *   3. After each batch is stored, mark its profile-days as changed (they will be rebuilt).
- *   4. Renew the task lease between batches; stop if the lease was lost.
+ *   2. Check every row first (no writes). If any row is invalid the whole file is quarantined
+ *      with a count and an example: a file is applied completely or not at all.
+ *   3. Read one row group at a time, decode rows, route them to profiles, write facts.
+ *   4. After each batch is stored, mark its profile-days as changed (they will be rebuilt).
+ *   5. Renew the task lease between batches; stop if the lease was lost.
  *
  * Every write is safe to repeat, so a crash anywhere means the file is simply processed again.
  */
@@ -58,6 +60,21 @@ async function processFile(task, deps) {
         const problems = checkSchema(mapping, opened.columns);
         if (problems.length) throw new SchemaError(`File ${task.key} does not match the ${datasetId} mapping: ${problems.join("; ")}`);
 
+        // Pass 1: validate every row (all accounts) before writing anything.
+        const everyRow = async () => [{ configId: "validation", profileId: 0, timezone: "UTC" }];
+        let invalidRows = 0;
+        let example = null;
+        for (let group = 0; group < opened.rowGroups.length; group += 1) {
+            const { stats } = await decodeRows(await readRowGroup(file, opened, group), { mapping, datasetId, route: everyRow });
+            invalidRows += stats.invalid;
+            example ||= stats.invalidSamples[0] || null;
+            if (!(await inbox.renewTask(models, task, owner, clock(), leaseMs))) throw new LeaseLostError();
+        }
+        if (invalidRows) {
+            throw new SchemaError(`${invalidRows} of ${opened.numRows} row(s) in ${task.key} are invalid (e.g. ${example}); `
+                + "nothing from this file was written. Check the mapping fields, then reprocess.");
+        }
+
         const summary = { rowsRead: 0, records: 0, applied: 0, duplicates: 0, stale: 0, conflicts: 0, unrouted: 0, invalid: 0, otherProducts: 0, partitions: 0 };
         for (let group = 0; group < opened.rowGroups.length; group += 1) {
             const rows = await readRowGroup(file, opened, group);
@@ -81,9 +98,6 @@ async function processFile(task, deps) {
                 }
                 if (!(await inbox.renewTask(models, task, owner, clock(), leaseMs))) throw new LeaseLostError();
             }
-        }
-        if (summary.invalid && summary.invalid === summary.rowsRead) {
-            throw new SchemaError(`Every row of ${task.key} was invalid; check the mapping fields`);
         }
         return summary;
     } finally {

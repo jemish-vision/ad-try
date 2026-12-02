@@ -178,3 +178,36 @@ test("an existing Amazon subscription can be recorded in another database withou
     assert.equal((await subs.createSubscription(store, api, { realm: REALM, advertiserAccountId: ACCOUNT })).status, "EXISTS");
     assert.equal(api.calls.length, 0);
 });
+
+test("archiving is recorded only when Amazon's item result confirms it", async () => {
+    const id = new mongoose.Types.ObjectId();
+    const setup = () => {
+        const store = makeStore();
+        store.Subscription.docs.push({ _id: id, realm: "EU", advertiserAccountId: ACCOUNT, datasetId: "ads-performance-v1", destination: { bucketArn: REALM.bucketArn }, remoteSubscriptionId: "sub-1", localState: "ACTIVE", isCurrent: true, grantConfigId: CONFIG });
+        return store;
+    };
+    const forbidden = setup();
+    const r1 = await subs.archiveSubscription(forbidden, fakeApi([{ status: 207, data: { success: [], error: [{ index: 0, errors: [{ code: "FORBIDDEN" }] }] } }]), { realm: REALM, id });
+    assert.equal(r1.status, "FAILED");
+    assert.deepEqual([forbidden.Subscription.docs[0].localState, forbidden.Subscription.docs[0].isCurrent], ["ACTIVE", true]);
+    assert.match(forbidden.Subscription.docs[0].lastError, /FORBIDDEN/);
+
+    const silent = setup();
+    assert.equal((await subs.archiveSubscription(silent, fakeApi([{ status: 207, data: { success: [] } }]), { realm: REALM, id })).status, "UNKNOWN");
+    assert.equal(silent.Subscription.docs[0].localState, "ACTIVE");
+
+    const timeout = setup();
+    assert.equal((await subs.archiveSubscription(timeout, fakeApi([new Error("socket hang up")]), { realm: REALM, id })).status, "UNKNOWN");
+    assert.equal(timeout.Subscription.docs[0].localState, "ACTIVE");
+
+    const ok = setup();
+    assert.equal((await subs.archiveSubscription(ok, fakeApi([{ status: 200, data: {} }]), { realm: REALM, id })).status, "ARCHIVED");
+    assert.equal(ok.Subscription.docs[0].isCurrent, false);
+});
+
+test("a created id that comes back with error items is kept, with the errors recorded", () => {
+    const result = subs.readCreateResponse({ status: 207, data: { success: [{ streamSubscriptionId: "sub-3" }], error: [{ index: 1, errors: [{ code: "THROTTLED" }] }] } });
+    assert.equal(result.outcome, "CREATED");
+    assert.equal(result.remoteSubscriptionId, "sub-3");
+    assert.match(result.error, /THROTTLED/);
+});

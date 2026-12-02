@@ -44,9 +44,9 @@ Amazon Ads API -> management.cjs: campaign state and budget observations (V2 has
 Every step is either a write that is safe to repeat or a single-document switch, so a crash anywhere leaves the old state or a state the next attempt finishes:
 
 1. **Capture.** Notification saved (unique on queue + message id), then one task per file (unique on bucket/key), then the SQS message is deleted. A crash before the delete means SQS delivers again and the saves are no-ops. Unusable messages are kept and not deleted, so they reach the dead-letter queue.
-2. **Process a file.** The task is leased and the lease renewed; facts are written with one conditional upsert each, filtered on (configId, profileId, factKey) and "stored version older"; the days are marked changed after the facts are stored; the task is marked done last. A dead worker's file is simply processed again.
+2. **Process a file.** The task is leased and the lease renewed; every row is validated first and a file with any invalid row is quarantined with nothing written; facts are written with one conditional upsert each, filtered on (configId, profileId, factKey) and "stored version older"; the days are marked changed after the facts are stored; the task is marked done last. A dead worker's file is simply processed again.
 3. **Build a generation.** A leased BUILDING generation is written in full and marked COMPLETE; readers never see it before step 4.
-4. **Publish.** One fenced update of the publication pointer; an older or slower generation can never replace a newer one.
+4. **Publish.** One fenced update of the publication pointer; an older or slower generation can never replace a newer one. The day stays marked for rebuild unless its change revision is still the one read before the facts. Rows of the published generation never get an expiry, even if the clean-up after publishing is interrupted.
 5. **Choose the source.** Each hour is owned by exactly one source (V1 by default), so V1 and V2 copies are never added together.
 
 ## Tests

@@ -8,9 +8,9 @@ const mongoose = require("mongoose");
  * On standalone MongoDB this single-document update is the atomic publish step.
  *
  * The same document tracks whether the (profile, date) needs a rebuild: whoever writes facts
- * sets dirty=true and raises factsChangedAt AFTER the facts are stored. A builder clears
- * dirty only if no facts changed after it started reading (factsChangedAt <= its start), so
- * a late write always leads to another rebuild.
+ * sets dirty=true and increments changeRevision AFTER the facts are stored. A builder reads
+ * changeRevision before reading facts and clears dirty only if it is unchanged, so a late
+ * write always leads to another rebuild (a counter, because timestamps can tie).
  */
 const amsV2PublicationSchema = new mongoose.Schema(
   {
@@ -23,6 +23,7 @@ const amsV2PublicationSchema = new mongoose.Schema(
     fence: { type: Number, default: 0 },
     publishedAt: { type: Date, default: null },
     dirty: { type: Boolean, default: false },
+    changeRevision: { type: Number, default: 0 },
     factsChangedAt: { type: Date, default: null },
     // startedAt of the generation currently published (when its builder began reading facts).
     builtFromFactsAt: { type: Date, default: null },

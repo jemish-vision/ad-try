@@ -308,3 +308,12 @@ test("a worker that loses its lease stops without finishing the task", async () 
     store.FileTask.docs[0].leaseOwner = "someone-else"; // another worker took over after expiry
     await assert.rejects(processFile(task, deps), /lease lost/);
 });
+
+test("a file with any invalid row is quarantined and nothing from it is written", async () => {
+    const { store, deps } = await setup([row({ targetId: 1n }), row({ targetId: 2n, version: null })]);
+    const result = await processNextTask(deps);
+    assert.equal(result.outcome, "QUARANTINED");
+    assert.match(store.FileTask.docs[0].lastError, /1 of 2 row\(s\) .* are invalid .*nothing from this file was written/);
+    assert.equal(store.Fact.docs.length, 0);
+    assert.equal(store.Publication.docs.length, 0, "no day is marked for rebuild");
+});

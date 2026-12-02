@@ -236,3 +236,44 @@ test("deleted records drop out of the next generation", async () => {
     await gen.rebuildPartition(m, PARTITION, { owner: "b", project, clock });
     assert.equal((await dailyClicks(m)).clicks, 4);
 });
+
+test("if finishing a publication fails, the rows readers now use never get an expiry", async () => {
+    const m = makeModels();
+    const clock = makeClock();
+    await storeFacts(m, [fact("1", 9, 4)], clock);
+    m.Generation.injectFault({
+        method: "updateOne",
+        when: (filter, update) => update.$set?.state === "PUBLISHED",
+        error: new Error("process killed"),
+    });
+    await assert.rejects(gen.rebuildPartition(m, PARTITION, { owner: "b", project, clock }), /process killed/);
+
+    const current = pointer(m).generationId;
+    assert.ok(current, "the pointer was switched before the failure");
+    assert.equal(m.Generation.docs[0].state, "COMPLETE", "not abandoned: it is what readers use");
+    assert.ok(m.ReportRow.docs.every((r) => r.expireAt === null), "current rows keep no expiry");
+    assert.deepEqual(await dailyClicks(m), { generation: 1, clicks: 4 });
+
+    // Publishing again finishes the job, and repairs rows that an older run had marked to expire.
+    m.ReportRow.docs.forEach((r) => { r.expireAt = new Date(); });
+    assert.equal((await gen.publishGeneration(m, current, { now: clock() })).alreadyPublished, true);
+    assert.equal(m.Generation.docs[0].state, "PUBLISHED");
+    assert.ok(m.ReportRow.docs.every((r) => r.expireAt === null));
+});
+
+test("a change recorded in the same millisecond as the build start still triggers a rebuild", async () => {
+    const m = makeModels();
+    const frozen = () => new Date("2026-12-01T00:00:00Z"); // every step sees the same time
+    await storeFacts(m, [fact("1", 9, 4)], frozen);
+    const racingProject = async (facts) => {
+        await storeFacts(m, [fact("2", 9, 5)], frozen); // lands after the facts were read
+        return project(facts);
+    };
+    await gen.rebuildPartition(m, PARTITION, { owner: "b", project: racingProject, clock: frozen });
+    assert.equal(pointer(m).dirty, true, "the published generation misses the late change");
+    assert.equal(pointer(m).changeRevision, 2);
+
+    await gen.rebuildPartition(m, PARTITION, { owner: "b", project, clock: frozen, leaseMs: 60_000 });
+    assert.equal(pointer(m).dirty, false);
+    assert.equal((await dailyClicks(m)).clicks, 5);
+});

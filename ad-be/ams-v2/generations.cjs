@@ -4,7 +4,8 @@
  * AMS V2 report generations: rebuild one profile-day of report rows from facts, then switch
  * readers to it in one step. Works on standalone MongoDB without transactions:
  *
- *   1. markPartitionsChanged()  after facts are stored: the profile-day is "dirty".
+ *   1. markPartitionsChanged()  after facts are stored: the profile-day is "dirty" and its
+ *                               change revision goes up by one.
  *   2. rebuildPartition()       lease a new BUILDING generation, read the facts, write all its
  *                               rows, mark it COMPLETE. Readers never see these rows yet.
  *   3. publishGeneration()      ONE fenced update of the publication pointer. A slower or older
@@ -50,17 +51,15 @@ async function markPartitionsChanged(Publication, partitions, now = new Date()) 
     const unique = new Map();
     for (const partition of partitions) unique.set(partitionId(partition), partitionOf(partition));
     for (const partition of unique.values()) {
-        const update = {
-            $set: { dirty: true },
-            $max: { factsChangedAt: now },
-            $setOnInsert: { fence: 0, generation: 0, generationId: null },
-        };
+        // changeRevision only ever goes up; a builder may clear "dirty" only if the revision is
+        // still the one it read before reading the facts (timestamps can tie within a millisecond).
+        const change = { $set: { dirty: true }, $max: { factsChangedAt: now }, $inc: { changeRevision: 1 } };
         try {
-            await Publication.updateOne(partition, update, { upsert: true });
+            await Publication.updateOne(partition, { ...change, $setOnInsert: { fence: 0, generation: 0, generationId: null } }, { upsert: true });
         } catch (error) {
             if (!isDuplicateKey(error)) throw error;
             // Another writer created the document at the same moment: update it instead.
-            await Publication.updateOne(partition, { $set: update.$set, $max: update.$max });
+            await Publication.updateOne(partition, change);
         }
     }
     return unique.size;
@@ -72,9 +71,11 @@ async function findDirtyPartitions(Publication, limit = 50) {
     return rows.map((row) => partitionOf(row));
 }
 
-async function startGeneration({ Generation }, partition, { owner, now, leaseMs = DEFAULT_LEASE_MS }) {
+async function startGeneration({ Generation, Publication }, partition, { owner, now, leaseMs = DEFAULT_LEASE_MS }) {
     const active = await Generation.findOne({ ...partition, state: "BUILDING", leaseUntil: { $gt: now } }).lean();
     if (active) return { status: "BUSY" };
+    // Read the change revision BEFORE the facts: any change stored after this raises it.
+    const pointer = await Publication.findOne(partition).select("changeRevision").lean();
     const last = await Generation.findOne(partition).sort({ generation: -1 }).lean();
     try {
         const generation = await Generation.create({
@@ -84,6 +85,7 @@ async function startGeneration({ Generation }, partition, { owner, now, leaseMs 
             buildOwner: owner,
             leaseUntil: new Date(now.getTime() + leaseMs),
             startedAt: now,
+            builtFromRevision: pointer?.changeRevision || 0,
         });
         return { status: "STARTED", generation };
     } catch (error) {
@@ -100,11 +102,20 @@ async function renewLease({ Generation }, generation, owner, now, leaseMs = DEFA
     return result.matchedCount === 1;
 }
 
-async function retireGeneration({ Generation, ReportRow }, generationId, state, now, onlyFrom) {
+/**
+ * Retire a generation and let its rows expire. Rows are only given an expiry when the generation
+ * really is retired (now or by an earlier call), and never while readers are pointed at it.
+ */
+async function retireGeneration({ Generation, ReportRow, Publication }, generationId, state, now, onlyFrom) {
+    const generation = await Generation.findOne({ _id: generationId }).lean();
+    if (!generation) return false;
+    const pointer = await Publication.findOne(partitionOf(generation)).select("generationId").lean();
+    if (pointer?.generationId && String(pointer.generationId) === String(generationId)) return false;
+
     const expireAt = new Date(now.getTime() + RETIRED_GRACE_MS);
-    const filter = { _id: generationId, state: { $in: onlyFrom } };
-    const result = await Generation.updateOne(filter, { $set: { state, expireAt } });
-    // Rows expire with their generation; safe to repeat.
+    const result = await Generation.updateOne({ _id: generationId, state: { $in: onlyFrom } }, { $set: { state, expireAt } });
+    const retired = result.matchedCount === 1 || generation.state === state;
+    if (!retired) return false;
     await ReportRow.updateMany({ generationId, expireAt: null }, { $set: { expireAt } });
     return result.matchedCount === 1;
 }
@@ -162,17 +173,21 @@ async function publishGeneration(models, generationId, { now = new Date() } = {}
 }
 
 async function finalizePublication(models, generation, pointer, now) {
-    const { Generation, Publication } = models;
-    // Clear "dirty" only if no facts changed after this generation started reading them.
+    const { Generation, Publication, ReportRow } = models;
+    // Clear "dirty" only if no change was recorded after this generation read its revision.
+    const revision = generation.builtFromRevision || 0;
     await Publication.updateOne(
         {
             ...partitionOf(generation),
             generationId: generation._id,
-            $or: [{ factsChangedAt: null }, { factsChangedAt: { $lte: generation.startedAt } }],
+            ...(revision ? { changeRevision: revision } : { $or: [{ changeRevision: 0 }, { changeRevision: { $exists: false } }] }),
         },
         { $set: { dirty: false } },
     );
     await Generation.updateOne({ _id: generation._id, state: "COMPLETE" }, { $set: { state: "PUBLISHED", publishedAt: now } });
+    // The published generation's rows never expire (repairs any earlier interrupted cleanup).
+    await Generation.updateOne({ _id: generation._id, expireAt: { $ne: null } }, { $set: { expireAt: null } });
+    await ReportRow.updateMany({ generationId: generation._id, expireAt: { $ne: null } }, { $set: { expireAt: null } });
     if (pointer.previousGenerationId && String(pointer.previousGenerationId) !== String(generation._id)) {
         await retireGeneration(models, pointer.previousGenerationId, "SUPERSEDED", now, ["COMPLETE", "PUBLISHED"]);
     }
