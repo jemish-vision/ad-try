@@ -29,4 +29,4 @@ Rows are claimed one at a time with a lease that is renewed while the batch runs
 
 The worker creates the `processedSQSMessage`, `sqsMessages` and hourly identity indexes at startup. Exactly-once hourly writes do not depend on the hourly index being unique, but historical duplicates should still be cleaned up.
 
-Run the tests with `npm run test-ams`. Check syntax with `node --check ams-worker/index.js` and `node --check ams-worker/realtimeBatch.cjs`.
+Run the tests with `node --test test/unit/amsV1Durability.test.js` (from `ad-be`). Check syntax with `node --check ams-worker/index.js` and `node --check ams-worker/realtimeBatch.cjs`.

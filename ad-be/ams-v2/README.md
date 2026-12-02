@@ -24,13 +24,15 @@ The Ads API host per realm comes from the existing `ROOT_LINK`, `EU_ROOT_LINK` a
 
 ## Scripts
 
+Run from `ad-be`:
+
 ```bash
-npm run ams-v2-preflight                       # read-only AWS checks for every realm
-npm run ams-v2-preflight -- --read-sample      # also read one delivered file (S3 + KMS decrypt)
-npm run ams-v2-preflight -- --check-v1-denied  # confirm the V2 keys cannot reach V1 queues
-npm run ams-v2-migrate                         # dry run: which V2 indexes exist or are missing
-npm run ams-v2-migrate -- --apply              # create missing V2 indexes, then verify
-npm run test-ams-v2                            # V2 unit tests
+node scripts/ams-v2-preflight.js                    # read-only AWS checks for every realm
+node scripts/ams-v2-preflight.js --read-sample      # also read one delivered file (S3 + KMS decrypt)
+node scripts/ams-v2-preflight.js --check-v1-denied  # confirm the V2 keys cannot reach V1 queues
+node scripts/ams-v2-migrate.js                      # dry run: which V2 indexes exist or are missing
+node scripts/ams-v2-migrate.js --apply              # create missing V2 indexes, then verify
+node --test test/unit/amsV2Config.test.js test/unit/amsV2Storage.test.js   # V2 unit tests
 ```
 
 The preflight never receives, deletes or writes messages or files. The migration only creates missing V2 indexes; it never drops anything and stops if an index exists with a different definition.
