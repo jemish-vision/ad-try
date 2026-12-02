@@ -11942,6 +11942,29 @@ exports.cronMonitorSQSMessageCount = async () => {
       log_type: "error",
     });
   }
+
+  // AMS V2 queues and dead-letter queues (only when V2 is switched on); separate from V1 above so a
+  // V2 problem never stops V1 monitoring.
+  if (process.env.AMS_V2_ENABLED === "true") {
+    try {
+      const { loadAmsV2Config, awsClientOptions } = require("../../ams-v2/config.cjs");
+      const { checkV2Queues } = require("../../ams-v2/sqsMonitor.cjs");
+      const v2Config = loadAmsV2Config();
+      const clients = [];
+      try {
+        await checkV2Queues({
+          config: v2Config,
+          sqsFor: (realm) => { const client = new SQSClient(awsClientOptions(v2Config, realm)); clients.push(client); return client; },
+          alert: (details) => sendEmailHelper(process.env.RECEIVER_EMAIL, "Alert: AMS V2 SQS Queue", buildSqsQueueAlertEmail(details)),
+          log: (message) => cron_logs({ message, log_type: "error" }),
+        });
+      } finally {
+        clients.forEach((client) => client.destroy());
+      }
+    } catch (error) {
+      cron_logs({ message: `cronMonitorSQSMessageCount AMS V2 error: ${error.message}`, log_type: "error" });
+    }
+  }
 };
 
 exports.processReportFileStream = processReportFileStream;

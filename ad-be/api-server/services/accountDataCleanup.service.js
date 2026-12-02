@@ -232,6 +232,19 @@ exports.cronDeleteExpiredAccountsData = async () => {
             { model: amsSubscriptionSchema, name: "amssubscriptions" },
             { model: filterSchema, name: "filters" },
             { model: keywordsHourlyPerformanceSchema, name: "keywordsHourlyPerformance" },
+            // AMS V2 per-customer data. Every store has configId/profileId, so the same filter
+            // applies; removing the account mappings also stops old inbox files from routing rows
+            // to these profiles again. Notifications and file tasks (shared Amazon deliveries) and
+            // V2 subscriptions (shared per Global Account) are not removed here.
+            { model: require("../models/amsV2Fact.model"), name: "amsv2facts" },
+            { model: require("../models/amsV2FactConflict.model"), name: "amsv2factconflicts" },
+            { model: require("../models/amsV2Generation.model"), name: "amsv2generations" },
+            { model: require("../models/amsV2ReportRow.model"), name: "amsv2reportrows" },
+            { model: require("../models/amsV2Publication.model"), name: "amsv2publications" },
+            { model: require("../models/amsV2SourceOwnership.model"), name: "amsv2sourceownerships" },
+            { model: require("../models/amsV2ManagementObservation.model"), name: "amsv2managementobservations" },
+            { model: require("../models/amsV2V1ShadowHourly.model"), name: "amsv2v1shadowhourlies" },
+            { model: require("../models/amsV2AccountMapping.model"), name: "amsv2accountmappings" },
           ];
 
           // Delete Ads data
@@ -251,6 +264,24 @@ exports.cronDeleteExpiredAccountsData = async () => {
                 message: `  ✗ ${name}: ${err.message}`,
                 log_type: "error",
               });
+            }
+          }
+
+          // AMS V2 subscriptions are shared per Global Account and are not deleted here; report those
+          // that used this configuration's Amazon authorization so they can be archived or moved.
+          if (!hasProtected) {
+            try {
+              const orphaned = await require("../models/amsV2Subscription.model")
+                .find({ grantConfigId: configId, isCurrent: true }).select("advertiserAccountId realm").lean();
+              if (orphaned.length) {
+                cron_logs({
+                  message: `  ! AMS V2: ${orphaned.length} subscription(s) used this configuration's authorization `
+                    + `(${orphaned.map((s) => `${s.realm} ${s.advertiserAccountId}`).join(", ")}); archive or re-own them (scripts/ams-v2-subscriptions.js)`,
+                  log_type: "error",
+                });
+              }
+            } catch (err) {
+              cron_logs({ message: `  ✗ AMS V2 subscription check: ${err.message}`, log_type: "error" });
             }
           }
 

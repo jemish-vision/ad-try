@@ -18,6 +18,7 @@ const { checkQueueHealth } = require("./checks/queueWatcher");
 const { checkWorkerHealth } = require("./checks/workerHealth");
 const { checkRuleAudit } = require("./checks/ruleAudit");
 const { checkDataContinuity } = require("./checks/dataContinuity");
+const { checkAmsV2Health } = require("./checks/amsV2Health");
 
 function buildDailyDigestHtml({ verdict, results, timestamp, environment }) {
   const isOk = verdict === "GO";
@@ -102,6 +103,8 @@ async function runDailyMonitor({
   ]);
 
   const results = [reportRes, queueRes, workerRes, ruleRes, dataRes];
+  // AMS V2 pipeline, only when it is switched on (AMS_V2_ENABLED=true).
+  if (process.env.AMS_V2_ENABLED === "true") results.push(await checkAmsV2Health({ db, now: checkTime }));
 
   const criticalIssues = results.filter((r) => r.status === "CRITICAL");
   const warnIssues = results.filter((r) => r.status === "WARN");
@@ -121,7 +124,7 @@ async function runDailyMonitor({
   if (sendEmail) {
     const receiverEmail = process.env.RECEIVER_EMAIL || "admin@advertiseiq.com";
     const environment = process.env.NODE_ENV || "production";
-    const subject = `[AdvertiseIQ Daily Digest] Status: ${verdict} (${results.filter(r => r.status === 'OK').length}/5 Healthy)`;
+    const subject = `[AdvertiseIQ Daily Digest] Status: ${verdict} (${results.filter(r => r.status === 'OK').length}/${results.length} Healthy)`;
     const html = buildDailyDigestHtml({
       verdict,
       results,

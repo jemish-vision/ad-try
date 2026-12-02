@@ -84,6 +84,12 @@ run(async () => {
         const subs = await m.amsV2Subscription.find({ isCurrent: true }).lean();
         ok(`${subs.length} current V2 subscription(s): ${JSON.stringify(subs.reduce((a, s) => ({ ...a, [s.localState]: (a[s.localState] || 0) + 1 }), {}))}`);
         for (const s of subs.filter((x) => x.localState === "CREATE_UNKNOWN")) warn(`subscription ${s._id} is CREATE_UNKNOWN: run node scripts/ams-v2-subscriptions.js reconcile --realm ${s.realm}`);
+        const Config = require("../api-server/models/config.model");
+        for (const s of subs) {
+            if (!(await Config.exists({ _id: s.grantConfigId }))) {
+                warn(`subscription ${s._id} (${s.realm} ${s.advertiserAccountId}) uses the authorization of configuration ${s.grantConfigId}, which no longer exists: archive it or re-create it under another configuration`);
+            }
+        }
 
         console.log("\nSource switch");
         const switched = await m.amsV2SourceOwnership.countDocuments({ "intervals.source": "V2" });

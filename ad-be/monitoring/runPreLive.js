@@ -18,6 +18,7 @@ const { checkReportHealth } = require("./checks/reportChecker");
 const { checkQueueHealth } = require("./checks/queueWatcher");
 const { checkWorkerHealth } = require("./checks/workerHealth");
 const { checkRuleAudit } = require("./checks/ruleAudit");
+const { checkAmsV2Health } = require("./checks/amsV2Health");
 const { sendHealthAlert } = require("./alerts/emailAlert");
 
 /**
@@ -57,6 +58,8 @@ async function runPreLiveGate({
   ]);
 
   results.push(reportRes, queueRes, workerRes, ruleRes);
+  // AMS V2 pipeline, only when it is switched on (AMS_V2_ENABLED=true).
+  if (process.env.AMS_V2_ENABLED === "true") results.push(await checkAmsV2Health({ db, now: checkTime }));
 
   const criticalIssues = results.filter((r) => r.status === "CRITICAL");
   const warnIssues = results.filter((r) => r.status === "WARN");
