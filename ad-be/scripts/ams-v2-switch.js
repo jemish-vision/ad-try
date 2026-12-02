@@ -113,6 +113,7 @@ run(async () => {
             console.log(`Report rows on those days: ${v1Rows} V1 row(s) in reports, ${asideRows} in V1's side collection. Add --apply to switch.`);
             return;
         }
+        if (contract === "performance") await require("../ams-v2/materialize.cjs").assertV1TransferIndexes(models);
         const result = await switchSource({
             models,
             ownership: createOwnershipCache(models.SourceOwnership, { ttlMs: 0 }),

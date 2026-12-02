@@ -144,6 +144,18 @@ async function switchSource(ctx, request) {
     const dates = datesFrom(boundary, profile.timezone, now);
     const toV2Reports = source === "V2" && contract === "performance";
 
+    if (contract === "performance") {
+        // Finish an interrupted transfer before reversing direction. Its source still exists
+        // until the destination confirms the merge and must never move back into itself.
+        const priorSource = toV2Reports ? models.Shadow : models.Hourly;
+        const pending = await priorSource.find({
+            configId, profileId, reportDate: { $in: dates }, type: { $in: adProducts }, v1TransferPending: true,
+        }).select("reportDate startTime").lean();
+        if (pending.some((row) => hourInstant(row.reportDate, row.startTime, profile.timezone) >= new Date(boundary))) {
+            throw new Error("An earlier V1 row transfer is incomplete. Resume the previous switch before reversing it.");
+        }
+    }
+
     if (toV2Reports) {
         const bad = await unconvertibleRows(models, { configId, profileId }, dates, { adProducts, boundary, profile, mapping });
         if (bad.length && !request.force) {

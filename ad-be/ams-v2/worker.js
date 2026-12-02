@@ -60,6 +60,7 @@ async function main() {
         SB: require("../api-server/models/sbCampaign.model"),
         SD: require("../api-server/models/sdCampaign.model"),
     };
+    if (config.mode === "live") await require("./materialize.cjs").assertV1TransferIndexes(models);
     const clients = new Map();
     const clientFor = (kind, realm) => {
         const key = `${kind}:${realm.realm}`;

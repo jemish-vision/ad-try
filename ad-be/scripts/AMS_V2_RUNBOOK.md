@@ -673,6 +673,8 @@ node scripts/ams-v2-switch.js to-v2 --config <CONFIG_ID> --profile <PROFILE_ID> 
 
 `--wait-seconds 5` is only for local use, where no V1 writer runs. **On live always use the default (75 seconds)** so every V1 writer sees the switch first.
 
+The live worker and performance switch require unique hourly identity indexes on both report collections. Start the repaired V1 worker to establish the existing `unique_stream_hourly_identity` index on the report collection and run the V2 index migration for the rollback collection. If the V1 worker reports historical duplicates, reconcile them before switching. If a row transfer is interrupted, resume the same switch before reversing it. An overlapping traffic message ID in two copies requires reconciliation because the stored totals do not reveal how much of each copy overlaps. The transfer leaves both copies in place and reports the row.
+
 Expected: `ownership recorded (V2 from …)`, one line per day like `2026-12-01: {"reportDate":"2026-12-01","movedAside":…,"written":…,"removed":0,"skipped":0}`, then `Done. Ownership revisions: …`. If it stops halfway, run the same command again.
 
 After the wait the switch checks the generation published at that moment again, before any row moves, and writes exactly that generation. `"newerGenerationPending":true` on a day means V2 published a newer generation while the switch ran; the worker writes it within a minute (status shows it while pending). If the re-check finds rows that cannot be written, the switch undoes itself: `… The switch was undone: reports read V1 as before.`

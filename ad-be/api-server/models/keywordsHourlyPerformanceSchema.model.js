@@ -36,6 +36,9 @@ const keywordsHourlyPerformanceSchema = new mongoose.Schema(
     // Applied AMS traffic message ids retained for this row's lifetime. Do not
     // truncate: unfinished messages can be retried after arbitrary later traffic.
     streamMessageIds: { type: [String], default: undefined, select: false },
+    v1WriteRevision: { type: Number },
+    v1TransferPending: { type: Boolean },
+    v1TransferIds: { type: [String], default: undefined, select: false },
 
     // Retention & Consolidation Flag
     isHourlyAggregated: { type: Boolean, default: false },

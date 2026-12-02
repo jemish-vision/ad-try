@@ -5,7 +5,8 @@ const mongoose = require("mongoose");
 const v2Models = require("../../ams-v2/models.cjs");
 const { declaredIndexes } = require("../../ams-v2/indexPlan.cjs");
 const { switchSource, missingCoverage, datesFrom } = require("../../ams-v2/switch.cjs");
-const { materializePartition, toV1Row, placementName } = require("../../ams-v2/materialize.cjs");
+const { materializePartition, moveV1RowsAside, restoreV1Rows, toV1Row, placementName } = require("../../ams-v2/materialize.cjs");
+const { applyHourlyTraffic } = require("../../ams-worker/realtimeBatch.cjs");
 const { createOwnershipCache } = require("../../ams-v2/ownershipCache.cjs");
 const { createFakeModel } = require("../helpers/fakeMongoModel");
 
@@ -62,6 +63,71 @@ const run = (world, request) => switchSource(
 );
 const reportClicks = (models) => models.Hourly.docs.reduce((sum, d) => sum + d.clicks, 0);
 const campaignClicks = (models) => models.SP.docs.find((d) => d.campaignId === 111)?.streaming?.clicks;
+
+test("V1 row transfer preserves late traffic and conversions across a crash and rollback", async () => {
+    const { models } = makeWorld();
+    const original = v1Row("11:00", 6, { streamMessageIds: ["original"], sales: 9, conversionUpdatedAt: new Date("2026-11-30T13:00Z") });
+    models.Hourly.docs.push(original);
+    models.Shadow.docs.push(v1Row("11:00", 2, { streamMessageIds: ["late"], sales: 4, conversionUpdatedAt: new Date("2026-11-30T12:00Z") }));
+    let owner = "V2";
+    const ctx = { models, ownership: { ownerOf: async () => owner }, profile: { timezone: "UTC" } };
+    const realDelete = models.Hourly.deleteOne.bind(models.Hourly);
+    models.Hourly.deleteOne = async () => { throw new Error("crash after merge"); };
+    await assert.rejects(moveV1RowsAside(ctx, PARTITION), /crash after merge/);
+    assert.equal(models.Shadow.docs[0].clicks, 8);
+    assert.equal(models.Hourly.docs[0].v1TransferPending, true);
+
+    const filter = Object.fromEntries(IDENTITY.map((key) => [key, original[key]]));
+    const write = (key) => ({ key, filter, set: { marketplaceId: original.marketplaceId }, inc: { clicks: 2 } });
+    assert.equal((await applyHourlyTraffic(models.Hourly, [write("while-frozen")])).failedErrors.size, 1);
+    assert.equal((await applyHourlyTraffic(models.Shadow, [write("late")])).failedErrors.size, 0);
+
+    models.Hourly.deleteOne = realDelete;
+    await moveV1RowsAside(ctx, PARTITION);
+    assert.equal(models.Hourly.docs.length, 0);
+    assert.equal(models.Shadow.docs[0].clicks, 8);
+    assert.equal(models.Shadow.docs[0].sales, 9);
+
+    owner = "V1";
+    models.Hourly.docs.push(v1Row("11:00", 3, { streamMessageIds: ["rollback-late"], sales: 12, conversionUpdatedAt: new Date("2026-11-30T14:00Z") }));
+    await restoreV1Rows(ctx, PARTITION);
+    const restored = models.Hourly.docs[0];
+    assert.equal(restored.clicks, 11);
+    assert.equal(restored.sales, 12);
+    assert.deepEqual(restored.streamMessageIds.sort(), ["late", "original", "rollback-late"]);
+    assert.equal(campaignClicks(models), 11);
+    assert.equal(models.Shadow.docs.length, 0);
+});
+
+test("moving a V1 row retries if a late write changes the destination during the merge", async () => {
+    const { models } = makeWorld();
+    models.Hourly.docs.push(v1Row("11:00", 6, { streamMessageIds: ["before"] }));
+    models.Shadow.docs.push(v1Row("11:00", 2, { streamMessageIds: ["late"] }));
+    const update = models.Shadow.updateOne.bind(models.Shadow);
+    let wrote = false;
+    models.Shadow.updateOne = async (filter, changes) => {
+        if (!wrote) {
+            wrote = true;
+            await update({ _id: filter._id }, { $inc: { clicks: 1, v1WriteRevision: 1 }, $addToSet: { streamMessageIds: "racing" } });
+        }
+        return update(filter, changes);
+    };
+    await moveV1RowsAside({ models, profile: { timezone: "UTC" }, ownership: { ownerOf: async () => "V2" } }, PARTITION);
+    assert.equal(models.Hourly.docs.length, 0);
+    assert.equal(models.Shadow.docs[0].clicks, 9);
+    assert.deepEqual(models.Shadow.docs[0].streamMessageIds.sort(), ["before", "late", "racing"]);
+});
+
+test("overlapping transfer ledgers preserve both rows for reconciliation", async () => {
+    const { models } = makeWorld();
+    models.Hourly.docs.push(v1Row("11:00", 6, { streamMessageIds: ["shared", "before"] }));
+    models.Shadow.docs.push(v1Row("11:00", 2, { streamMessageIds: ["shared", "late"] }));
+    await assert.rejects(moveV1RowsAside({
+        models, profile: { timezone: "UTC" }, ownership: { ownerOf: async () => "V2" },
+    }, PARTITION), /overlapping traffic message IDs/);
+    assert.equal(models.Hourly.docs[0].clicks, 6);
+    assert.equal(models.Shadow.docs[0].clicks, 2);
+});
 
 test("switching to V2 from an hour: reports read V1 before it and V2 from it, never both", async () => {
     const world = makeWorld();

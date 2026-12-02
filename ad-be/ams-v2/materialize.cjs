@@ -46,6 +46,8 @@ function numericId(value, field) {
 }
 
 const SUMMED = ["impressions", "clicks", "spends", "sales", "orders", "units"];
+const V1_TRAFFIC = ["impressions", "clicks", "spends"];
+const V1_CONVERSIONS = ["sales", "orders", "units", "conversionUpdatedAt"];
 
 /** UTC instant of a local "YYYY-MM-DD" + "HH:mm" in the profile's timezone. */
 function hourInstant(reportDate, startTime, timezone) {
@@ -87,12 +89,89 @@ function toV1Row(row, { partition, profile, mapping, generationId }) {
 
 async function bulk(model, ops) {
     if (!ops.length) return;
-    try {
-        await model.bulkWrite(ops, { ordered: false });
-    } catch (error) {
-        const real = (error.writeErrors || []).filter((e) => e.code !== 11000);
-        if (!error.writeErrors || real.length) throw error;
+    await model.bulkWrite(ops, { ordered: false });
+}
+
+async function assertV1TransferIndexes({ Hourly, Shadow }) {
+    const expected = JSON.stringify(IDENTITY.map((field) => [field, 1]));
+    for (const model of [Hourly, Shadow]) {
+        const indexes = await model.collection.listIndexes().toArray();
+        if (!indexes.some((index) => index.unique && !index.sparse && !index.partialFilterExpression
+            && JSON.stringify(Object.entries(index.key)) === expected)) {
+            throw new Error(`Missing unique V1 hourly identity index on ${model.collection.collectionName}; resolve duplicate rows and apply the migration before switching`);
+        }
     }
+}
+
+/**
+ * Freeze the source before merging into the destination. The destination records the source row
+ * ID in the same update as the metrics, so retrying after a crash before deletion cannot add them
+ * twice. A revision check preserves writes that land on the destination during the merge.
+ */
+async function transferV1Row(from, to, row) {
+    const source = await from.findOneAndUpdate(
+        { _id: row._id, source: { $ne: SOURCE } },
+        { $set: { v1TransferPending: true } },
+        { new: true },
+    ).select("+streamMessageIds").lean();
+    if (!source) return;
+    const transferId = String(source._id);
+    const identity = Object.fromEntries(IDENTITY.map((field) => [field, source[field] ?? null]));
+    const sourceIds = source.streamMessageIds || [];
+    const copy = { ...source, source: null, v2GenerationId: null, v1TransferIds: [transferId], v1WriteRevision: 1 };
+    delete copy._id;
+    delete copy.v1TransferPending;
+    delete copy.updatedAt;
+
+    let saved = false;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+        const dest = await to.findOne(identity).select("+streamMessageIds +v1TransferIds").lean();
+        if (!dest) {
+            try {
+                await to.create(copy);
+                saved = true;
+                break;
+            } catch (error) {
+                if (error?.code !== 11000) throw error;
+                continue;
+            }
+        }
+        if (dest.source === SOURCE || dest.v1TransferPending) throw new Error(`Destination is unavailable for V1 row transfer ${transferId}; retry`);
+        if (dest.v1TransferIds?.includes(transferId)) {
+            saved = true;
+            break;
+        }
+        const destIds = new Set(dest.streamMessageIds || []);
+        if (sourceIds.some((id) => destIds.has(id))) {
+            throw new Error(`V1 row transfer ${transferId} has overlapping traffic message IDs; both copies retained for reconciliation`);
+        }
+
+        const set = {};
+        for (const key of ["marketplaceId", "endTime", "keywordText", "matchType", "currency"]) {
+            if (dest[key] == null && source[key] != null) set[key] = source[key];
+        }
+        // Conversion metrics are snapshots. Prefer the newer version, never add them.
+        const newerConversion = source.conversionUpdatedAt != null
+            ? dest.conversionUpdatedAt == null || source.conversionUpdatedAt > dest.conversionUpdatedAt
+            : dest.conversionUpdatedAt == null && V1_CONVERSIONS.some((key) => !dest[key] && source[key]);
+        if (newerConversion) {
+            for (const key of V1_CONVERSIONS) if (source[key] != null) set[key] = source[key];
+        }
+        const result = await to.updateOne(
+            { _id: dest._id, v1WriteRevision: dest.v1WriteRevision ?? null, v1TransferPending: { $ne: true }, source: { $ne: SOURCE } },
+            {
+                $set: set,
+                $inc: { ...Object.fromEntries(V1_TRAFFIC.map((key) => [key, source[key] || 0])), v1WriteRevision: 1 },
+                $addToSet: { streamMessageIds: { $each: sourceIds }, v1TransferIds: transferId },
+            },
+        );
+        if (result.matchedCount === 1) {
+            saved = true;
+            break;
+        }
+    }
+    if (!saved) throw new Error(`V1 row transfer ${transferId} could not be saved; retry`);
+    await from.deleteOne({ _id: source._id, v1TransferPending: true });
 }
 
 /**
@@ -142,9 +221,11 @@ async function planPartition(ctx, partition) {
  */
 async function applyPlan(ctx, partition, plan) {
     const { models } = ctx;
+    if (!plan.generationId) return { movedAside: 0, written: 0, removed: 0, skipped: 0, generation: null };
     const movedAside = await moveV1RowsAside(ctx, partition);
-    if (!plan.generationId) return { movedAside, written: 0, removed: 0, skipped: 0, generation: null };
-    const ops = [...plan.merged.values()].map((v1) => ({ updateOne: { filter: v1.filter, update: { $set: v1.set }, upsert: true } }));
+    const ops = [...plan.merged.values()].map((v1) => ({
+        updateOne: { filter: { ...v1.filter, source: SOURCE }, update: { $set: v1.set }, upsert: true },
+    }));
     await bulk(models.Hourly, ops);
 
     // V2 rows of owned hours that this generation no longer has (deleted records).
@@ -157,7 +238,7 @@ async function applyPlan(ctx, partition, plan) {
         stale.push(doc._id);
         touched.set(`${doc.type}|${doc.campaignId}`, { configId: partition.configId, profileId: partition.profileId, campaignId: doc.campaignId, reportDate: partition.reportDate, type: doc.type });
     }
-    if (stale.length) await models.Hourly.deleteMany({ _id: { $in: stale } });
+    if (stale.length) await models.Hourly.deleteMany({ _id: { $in: stale }, source: SOURCE });
 
     if (touched.size) {
         const { failed } = await recomputeCampaignTotals(models.Hourly, { SP: models.SP, SB: models.SB, SD: models.SD }, [...touched.values()]);
@@ -200,11 +281,7 @@ async function moveV1RowsAside(ctx, partition) {
         const at = hourInstant(partition.reportDate, row.startTime, profile.timezone);
         if ((await ownership.ownerOf({ configId: partition.configId, profileId: partition.profileId, adProduct: row.type, at })) === "V2") moving.push(row);
     }
-    await bulk(models.Shadow, moving.map((row) => {
-        const { _id, ...fields } = row;
-        return { updateOne: { filter: Object.fromEntries(IDENTITY.map((f) => [f, row[f]])), update: { $set: fields }, upsert: true } };
-    }));
-    if (moving.length) await models.Hourly.deleteMany({ _id: { $in: moving.map((row) => row._id) } });
+    for (const row of moving) await transferV1Row(models.Hourly, models.Shadow, row);
     return moving.length;
 }
 
@@ -225,17 +302,15 @@ async function restoreV1Rows(ctx, partition) {
         removing.push(row._id);
         touched.set(`${row.type}|${row.campaignId}`, { ...partition, campaignId: row.campaignId, type: row.type });
     }
-    if (removing.length) await models.Hourly.deleteMany({ _id: { $in: removing } });
+    if (removing.length) await models.Hourly.deleteMany({ _id: { $in: removing }, source: SOURCE });
 
     const asideRows = await models.Shadow.find(partition).select("+streamMessageIds").lean();
     const returning = [];
     for (const row of asideRows) if (await ownedByV1(row.type, row.startTime)) returning.push(row);
-    await bulk(models.Hourly, returning.map((row) => {
-        const { _id, ...fields } = row;
+    for (const row of returning) {
+        await transferV1Row(models.Shadow, models.Hourly, row);
         touched.set(`${row.type}|${row.campaignId}`, { ...partition, campaignId: row.campaignId, type: row.type });
-        return { updateOne: { filter: Object.fromEntries(IDENTITY.map((f) => [f, row[f]])), update: { $set: { ...fields, source: null, v2GenerationId: null } }, upsert: true } };
-    }));
-    if (returning.length) await models.Shadow.deleteMany({ _id: { $in: returning.map((row) => row._id) } });
+    }
 
     if (touched.size) {
         const { failed } = await recomputeCampaignTotals(models.Hourly, { SP: models.SP, SB: models.SB, SD: models.SD }, [...touched.values()]);
@@ -244,4 +319,4 @@ async function restoreV1Rows(ctx, partition) {
     return { removedV2: removing.length, restoredV1: returning.length };
 }
 
-module.exports = { SOURCE, materializePartition, planPartition, applyPlan, UnconvertibleRowsError, moveV1RowsAside, restoreV1Rows, toV1Row, placementName, hourInstant };
+module.exports = { SOURCE, assertV1TransferIndexes, materializePartition, planPartition, applyPlan, UnconvertibleRowsError, moveV1RowsAside, restoreV1Rows, toV1Row, placementName, hourInstant };
