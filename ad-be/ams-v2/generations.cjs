@@ -244,6 +244,7 @@ async function rebuildPartition(models, partitionInput, options) {
                 reportDate: partition.reportDate,
                 grain: row.grain,
                 reportHour: row.grain === "HOURLY" ? row.reportHour : null,
+                startTime: row.grain === "HOURLY" ? (row.startTime ?? null) : null,
                 adProduct: row.adProduct,
                 dimensions: row.dimensions,
                 metrics: row.metrics || {},
