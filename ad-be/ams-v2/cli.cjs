@@ -14,11 +14,19 @@ function arg(name, fallback = undefined) {
 const flag = (name) => argv.includes(`--${name}`);
 const command = () => (argv[0] && !argv[0].startsWith("--") ? argv[0] : null);
 
-function run(main) {
-    main().catch((error) => {
-        console.error(`ERROR  ${error?.message || error}`);
-        process.exitCode = 1;
-    });
+/**
+ * Run a script's main(). With { exit: true } the process exits when main finishes, for scripts
+ * that load app helpers holding open connections (Redis).
+ */
+function run(main, { exit = false } = {}) {
+    main()
+        .catch((error) => {
+            console.error(`ERROR  ${error?.message || error}`);
+            process.exitCode = 1;
+        })
+        .finally(() => {
+            if (exit) setTimeout(() => process.exit(process.exitCode || 0), 100);
+        });
 }
 
 module.exports = { arg, flag, command, run };

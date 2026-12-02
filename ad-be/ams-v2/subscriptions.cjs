@@ -1,0 +1,196 @@
+"use strict";
+
+/**
+ * AMS V2 subscription management: create, reconcile and archive V2 stream subscriptions.
+ *
+ * Rules (from the migration plan):
+ * - Only for an ACTIVE account mapping that is allowed into V2; the call uses the mapping's
+ *   owning authorization (grantConfigId).
+ * - One current subscription per account + dataset + destination (unique index). A second create
+ *   for the same one returns the existing record instead of calling Amazon again.
+ * - The record is saved as CREATE_PENDING before calling Amazon. A timeout or network failure
+ *   leaves CREATE_UNKNOWN: reconcile with Amazon before trying again, never create blindly.
+ * - A 207 response is read item by item; success and errors are told apart by their content.
+ * - V1 subscriptions are not touched.
+ */
+
+const crypto = require("node:crypto");
+
+const DEFAULT_DATASET = "ads-performance-v1";
+
+function createRequestBody({ advertiserAccountId, realm, datasetId = DEFAULT_DATASET }) {
+    return {
+        accessRequestedAccounts: [{ advertiserAccountId }],
+        streamSubscriptions: [{
+            destination: { s3Destination: { bucketArn: realm.bucketArn, notification: { queueArn: realm.queueArn } } },
+            configuration: { dataset: { datasetId } },
+        }],
+    };
+}
+
+function findDeep(node, test, depth = 0) {
+    if (!node || typeof node !== "object" || depth > 8) return null;
+    for (const [key, value] of Object.entries(node)) {
+        if (test(key, value)) return { key, value, parent: node };
+        const nested = findDeep(value, test, depth + 1);
+        if (nested) return nested;
+    }
+    return null;
+}
+
+/**
+ * Read Amazon's answer to a create call.
+ * @returns {{ outcome: "CREATED"|"FAILED"|"UNKNOWN", remoteSubscriptionId?, remoteStatus?, error? }}
+ */
+function readCreateResponse({ status, data }) {
+    if (status >= 500 || status === 429) return { outcome: "UNKNOWN", error: `HTTP ${status}: ${JSON.stringify(data)}` };
+    const id = findDeep(data, (key, value) => /^(streamSubscriptionId|subscriptionId)$/.test(key) && typeof value === "string" && value);
+    const errors = findDeep(data, (key, value) => /^(error|errors)$/i.test(key) && ((Array.isArray(value) && value.length) || (value && typeof value === "object" && !Array.isArray(value))));
+    if (id && status < 300) {
+        const remoteStatus = typeof id.parent.status === "string" ? id.parent.status : null;
+        return { outcome: "CREATED", remoteSubscriptionId: id.value, remoteStatus };
+    }
+    if (status >= 400 || errors) return { outcome: "FAILED", error: `HTTP ${status}: ${JSON.stringify(data)}` };
+    return { outcome: "UNKNOWN", error: `HTTP ${status} without a subscription id: ${JSON.stringify(data)}` };
+}
+
+async function allowedMapping(AccountMapping, advertiserAccountId, realm) {
+    const mapping = await AccountMapping.findOne({ advertiserAccountId, realm: realm.realm, status: "ACTIVE", v2Allowed: true }).lean();
+    if (!mapping) {
+        throw new Error(`Account ${advertiserAccountId} has no ACTIVE, V2-allowed mapping in ${realm.realm}; run scripts/ams-v2-accounts.js map ... --allow first`);
+    }
+    return mapping;
+}
+
+/**
+ * Create the subscription (or return the existing current one).
+ * @returns {{ status: "EXISTS"|"CREATED"|"FAILED"|"UNKNOWN", subscription, request? , response? }}
+ */
+async function createSubscription({ Subscription, AccountMapping }, api, { realm, advertiserAccountId, datasetId = DEFAULT_DATASET, requestedBy = null, now = new Date() }) {
+    const mapping = await allowedMapping(AccountMapping, advertiserAccountId, realm);
+    const identity = { realm: realm.realm, advertiserAccountId, datasetId, "destination.bucketArn": realm.bucketArn, isCurrent: true };
+    const existing = await Subscription.findOne(identity).lean();
+    if (existing) {
+        if (existing.localState === "CREATE_UNKNOWN") {
+            throw new Error("A previous create timed out (CREATE_UNKNOWN). Run: node scripts/ams-v2-subscriptions.js reconcile first");
+        }
+        return { status: "EXISTS", subscription: existing };
+    }
+
+    const createAttemptId = crypto.randomUUID();
+    let record;
+    try {
+        record = await Subscription.create({
+            realm: realm.realm,
+            advertiserAccountId,
+            datasetId,
+            destination: { bucketArn: realm.bucketArn, queueArn: realm.queueArn },
+            localState: "CREATE_PENDING",
+            isCurrent: true,
+            grantConfigId: mapping.grantConfigId,
+            requestedBy,
+            createAttemptId,
+        });
+    } catch (error) {
+        if (error?.code === 11000) return { status: "EXISTS", subscription: await Subscription.findOne(identity).lean() };
+        throw error;
+    }
+
+    const request = createRequestBody({ advertiserAccountId, realm, datasetId });
+    let response;
+    try {
+        response = await api.createSubscriptions(realm, mapping.grantConfigId, request);
+    } catch (error) {
+        await Subscription.updateOne({ _id: record._id }, { $set: { localState: "CREATE_UNKNOWN", lastError: `No response: ${error.message}` } });
+        return { status: "UNKNOWN", subscription: await Subscription.findOne({ _id: record._id }).lean(), request };
+    }
+    const result = readCreateResponse(response);
+    const set = { lastReconciledAt: now };
+    if (result.outcome === "CREATED") Object.assign(set, { localState: "ACTIVE", remoteSubscriptionId: result.remoteSubscriptionId, remoteStatus: result.remoteStatus, lastError: null });
+    else if (result.outcome === "FAILED") Object.assign(set, { localState: "FAILED", isCurrent: false, lastError: result.error.slice(0, 4000) });
+    else Object.assign(set, { localState: "CREATE_UNKNOWN", lastError: result.error.slice(0, 4000) });
+    await Subscription.updateOne({ _id: record._id }, { $set: set });
+    return { status: result.outcome, subscription: await Subscription.findOne({ _id: record._id }).lean(), request, response };
+}
+
+/** Subscriptions listed by Amazon for one authorization, as flat items (best effort over the raw response). */
+function remoteItems(data) {
+    const items = [];
+    const walk = (node) => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) return node.forEach(walk);
+        const id = node.streamSubscriptionId || node.subscriptionId;
+        if (typeof id === "string") {
+            items.push({
+                remoteSubscriptionId: id,
+                status: typeof node.status === "string" ? node.status : null,
+                datasetId: findDeep(node, (k, v) => k === "datasetId" && typeof v === "string")?.value || null,
+                bucketArn: findDeep(node, (k, v) => k === "bucketArn" && typeof v === "string")?.value || null,
+                advertiserAccountId: findDeep(node, (k, v) => k === "advertiserAccountId" && typeof v === "string")?.value || null,
+            });
+            return;
+        }
+        Object.values(node).forEach(walk);
+    };
+    walk(data);
+    return items;
+}
+
+/**
+ * Match local records with what Amazon lists for their authorization; update status and resolve
+ * CREATE_UNKNOWN. Records Amazon does not list are reported, not changed: a query with another
+ * authorization can legitimately return nothing.
+ */
+async function reconcile({ Subscription }, api, { realm, now = new Date() }) {
+    const local = await Subscription.find({ realm: realm.realm, isCurrent: true }).lean();
+    const byGrant = new Map();
+    for (const record of local) byGrant.set(String(record.grantConfigId), [...(byGrant.get(String(record.grantConfigId)) || []), record]);
+    const report = [];
+    for (const [grant, records] of byGrant) {
+        const response = await api.querySubscriptions(realm, grant, {});
+        if (response.status >= 300) {
+            report.push({ grant, error: `HTTP ${response.status}: ${JSON.stringify(response.data)}` });
+            continue;
+        }
+        const remote = remoteItems(response.data);
+        for (const record of records) {
+            const match = remote.find((item) => (record.remoteSubscriptionId && item.remoteSubscriptionId === record.remoteSubscriptionId)
+                || (!record.remoteSubscriptionId && item.advertiserAccountId === record.advertiserAccountId
+                    && (!item.datasetId || item.datasetId === record.datasetId)
+                    && (!item.bucketArn || item.bucketArn === record.destination.bucketArn)));
+            if (!match) {
+                report.push({ id: String(record._id), advertiserAccountId: record.advertiserAccountId, localState: record.localState, found: false });
+                continue;
+            }
+            const archived = /ARCHIVED|DELETED/i.test(match.status || "");
+            await Subscription.updateOne({ _id: record._id }, {
+                $set: {
+                    remoteSubscriptionId: match.remoteSubscriptionId,
+                    remoteStatus: match.status,
+                    localState: archived ? "ARCHIVED" : "ACTIVE",
+                    isCurrent: !archived,
+                    lastReconciledAt: now,
+                },
+            });
+            report.push({ id: String(record._id), advertiserAccountId: record.advertiserAccountId, found: true, remoteStatus: match.status });
+        }
+    }
+    return report;
+}
+
+/** Ask Amazon to delete (archive) one V2 subscription by its local record id. */
+async function archiveSubscription({ Subscription }, api, { realm, id, now = new Date() }) {
+    const record = await Subscription.findOne({ _id: id }).lean();
+    if (!record) throw new Error(`No V2 subscription record ${id}`);
+    if (!record.remoteSubscriptionId) throw new Error("This record has no Amazon subscription id yet; reconcile first");
+    await Subscription.updateOne({ _id: record._id }, { $set: { localState: "ARCHIVE_PENDING" } });
+    const response = await api.deleteSubscriptions(realm, record.grantConfigId, { streamSubscriptionIds: [record.remoteSubscriptionId] });
+    if (response.status < 300) {
+        await Subscription.updateOne({ _id: record._id }, { $set: { localState: "ARCHIVED", isCurrent: false, lastReconciledAt: now } });
+        return { status: "ARCHIVED", response };
+    }
+    await Subscription.updateOne({ _id: record._id }, { $set: { localState: "ACTIVE", lastError: `Archive failed: HTTP ${response.status}` } });
+    return { status: "FAILED", response };
+}
+
+module.exports = { DEFAULT_DATASET, createRequestBody, readCreateResponse, createSubscription, reconcile, archiveSubscription, remoteItems };
