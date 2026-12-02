@@ -303,6 +303,14 @@ function createFakeModel(name, { unique = [], defaults = {}, aggregate: realAggr
       }
       return { deletedCount: n };
     },
+    async insertMany(rows) {
+      await tick();
+      const fault = takeFault('insertMany', [rows]);
+      if (fault && !fault.after) throw fault.error;
+      const out = rows.map((row) => clone(insert(row)));
+      if (fault) throw fault.error;
+      return out;
+    },
     async createIndexes() {},
     injectFault(fault) {
       faults.push(fault);

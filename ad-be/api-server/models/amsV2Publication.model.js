@@ -6,6 +6,11 @@ const mongoose = require("mongoose");
  *   updateOne({ _id, fence: expected }, { $set: { generationId, ... }, $inc: { fence: 1 } })
  * A stale or slower publisher matches nothing and cannot overwrite a newer publication.
  * On standalone MongoDB this single-document update is the atomic publish step.
+ *
+ * The same document tracks whether the (profile, date) needs a rebuild: whoever writes facts
+ * sets dirty=true and raises factsChangedAt AFTER the facts are stored. A builder clears
+ * dirty only if no facts changed after it started reading (factsChangedAt <= its start), so
+ * a late write always leads to another rebuild.
  */
 const amsV2PublicationSchema = new mongoose.Schema(
   {
@@ -17,6 +22,10 @@ const amsV2PublicationSchema = new mongoose.Schema(
     previousGenerationId: { type: mongoose.Schema.Types.ObjectId, ref: "amsV2Generation", default: null },
     fence: { type: Number, default: 0 },
     publishedAt: { type: Date, default: null },
+    dirty: { type: Boolean, default: false },
+    factsChangedAt: { type: Date, default: null },
+    // startedAt of the generation currently published (when its builder began reading facts).
+    builtFromFactsAt: { type: Date, default: null },
   },
   { timestamps: true },
 );
@@ -25,5 +34,7 @@ amsV2PublicationSchema.index(
   { configId: 1, profileId: 1, reportDate: 1 },
   { unique: true, name: "amsv2_publication_identity" },
 );
+
+amsV2PublicationSchema.index({ dirty: 1, factsChangedAt: 1 }, { name: "amsv2_publication_dirty" });
 
 module.exports = mongoose.model("amsV2Publication", amsV2PublicationSchema);

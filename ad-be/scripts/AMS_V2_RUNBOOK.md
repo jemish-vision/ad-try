@@ -1,6 +1,6 @@
 # AMS V2 migration — commands, step by step
 
-Every command to set up, check and run the AMS V2 migration, in order. Each phase's section is added when its code is committed. Run every command from the `ad-be` folder: the scripts read `.env` from the current folder.
+Every command to set up, check and run the AMS V2 migration, in order. Each phase's section is added when its code is committed. Run every command from the **backend root folder** (the folder that contains `package.json`, `ams-v2` and `scripts`): the scripts read `.env` from the current folder.
 
 **First target: run V2 locally in shadow mode.** V2 collects and compares data only. Reports, automatic actions and customer alerts all stay on V1.
 
@@ -12,10 +12,12 @@ Status of the phases:
 | 2 | AWS permissions + `AMS_V2_*` settings | AWS console + `.env`; checked by the preflight |
 | 3 | V2 storage (collections, indexes) | Code done |
 | 7 (part) | Fact writer (newest version wins) | Code done |
+| 8 (part) | Report generations, safe publishing, V1/V2 source switch | Code done |
 | 4 | Account discovery, V2 subscriptions | Waiting for Amazon API formats |
 | 5 | SQS notification reader, durable inbox | Waiting for Amazon notification format |
 | 7 (rest) | Parquet file decoder | Waiting for the `ads-performance-v1` column list or a sample file |
-| 8–11 | Report generations, source switch, management polling, readers, monitoring | Not started |
+| 8 (rest) | Mapping `ads-performance-v1` facts to report rows | Waiting for the column list |
+| 9–11 | Management polling, report readers, UI, monitoring | Not started |
 
 ---
 
@@ -24,11 +26,10 @@ Status of the phases:
 ### A1. Get the code
 
 ```bash
-git fetch origin claude/stoic-pascal-u5t9s3
-git checkout claude/stoic-pascal-u5t9s3
-git pull origin claude/stoic-pascal-u5t9s3
-cd ad-be
+git pull
 ```
+
+Then go to the backend root folder.
 
 ### A2. Install dependencies
 
@@ -36,7 +37,7 @@ cd ad-be
 npm install
 ```
 
-`ad-be` has no `package-lock.json`, so versions may differ slightly between machines. A lockfile is required before the live release.
+The backend has no `package-lock.json`, so versions may differ slightly between machines. A lockfile is required before the live release.
 
 ### A3. Local MongoDB (standalone, never the live database)
 
@@ -48,7 +49,7 @@ mongosh "mongodb://127.0.0.1:27017" --eval "db.runCommand({ ping: 1 })"
 
 Expected: `{ ok: 1 }`.
 
-### A4. Local `.env` in `ad-be`
+### A4. Local `.env` in the backend root folder
 
 Use a **local** database name. Never put the live connection string in your local `.env` while testing V2.
 
@@ -96,7 +97,7 @@ Keep `AMS_V2_ENABLED=false` until a later phase tells you to switch it on.
 ### A5. Run the automated tests
 
 ```bash
-node --test test/unit/amsV2Config.test.js test/unit/amsV2Storage.test.js test/unit/amsV2FactStore.test.js
+node --test test/unit/amsV2Config.test.js test/unit/amsV2Storage.test.js test/unit/amsV2FactStore.test.js test/unit/amsV2Generations.test.js test/unit/amsV2SourceOwnership.test.js
 ```
 
 Expected: all pass, `# fail 0`. They need no database or AWS.
@@ -190,7 +191,7 @@ Never drop anything on the live database without a review.
 
 ## Part D — V1 repair on live (independent of V2, before the shadow comparison)
 
-The V2 shadow comparison uses V1 as its baseline, so live V1 must run the repaired code (branch commits `d3a4a87` … `bcdd973`) and its marker expiry must be 15 days.
+The V2 shadow comparison uses V1 as its baseline, so live V1 must run the repaired V1 code (`ams-worker/realtimeBatch.cjs` and the AMS queue handlers in `campaign.controller.js`) and its marker expiry must be 15 days.
 
 ### D1. After deploying the V1 repair, change the marker expiry from 7 to 15 days (live MongoDB, once)
 
@@ -208,6 +209,23 @@ Expected: `expireAfterSeconds: 1296000`.
 
 ---
 
-## Part E — Next phases
+## Part E — Report generations and source switch (Phase 8)
 
-Sections for Phases 4, 5, 6 (first subscription), 7 (decoder), 8 and later are added here as each phase's code is committed, with the exact command to run and the result to expect.
+Nothing to run on its own yet: the V2 projector service that builds generations comes with the file decoder. What exists now, and is covered by the tests in A5:
+
+- **Generations:** each profile-day is rebuilt into a new generation while the previous one stays readable, then switched over in one step. A crashed or slow builder never shows partial or older data.
+- **Source switch:** per profile and ad product, "from this hour on, read V2" (or V1 to roll back). With no setting, everything is V1.
+
+### E1. Check the switch is still V1 everywhere (any time, read-only)
+
+```bash
+mongosh "mongodb://127.0.0.1:27017/advertiseiq_amsv2_local" --eval "db.amsv2sourceownerships.countDocuments()"
+```
+
+Expected during shadow mode: `0` (no profile reads from V2).
+
+---
+
+## Part F — Next phases
+
+Sections for Phases 4, 5, 6 (first subscription), 7 (decoder) and later are added here as each phase's code is committed, with the exact command to run and the result to expect.
