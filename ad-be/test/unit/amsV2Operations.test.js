@@ -53,7 +53,7 @@ test("the V2 health check warns on quarantine, rejections, stalled rebuilds, unk
         db: fakeDb({
             amsv2filetasks: [{ state: "PROCESSING", createdAt: minutesAgo(7 * 60) }, { state: "QUARANTINED", createdAt: minutesAgo(5) }],
             amsv2notifications: [{ state: "REJECTED", receivedAt: minutesAgo(60) }],
-            amsv2publications: [{ dirty: true, factsChangedAt: minutesAgo(180) }, { reportsPending: true, updatedAt: minutesAgo(45) }, { reportsPending: true, updatedAt: minutesAgo(2) }],
+            amsv2publications: [{ dirty: true, factsChangedAt: minutesAgo(180) }, { reportsPending: true, updatedAt: minutesAgo(45) }, { reportsPending: true, updatedAt: minutesAgo(2), reportsError: "1 V2 row(s) cannot be written" }],
             amsv2subscriptions: [{ isCurrent: true, localState: "CREATE_UNKNOWN" }],
             amsv2accountmappings: [{ status: "ACTIVE", v2Allowed: true, lastManagementPollAt: minutesAgo(600), lastManagementPollError: null }],
         }),
@@ -65,6 +65,7 @@ test("the V2 health check warns on quarantine, rejections, stalled rebuilds, unk
         assert.match(result.summary, new RegExp(text));
     }
     assert.equal(result.details.pendingReportUpdates, 1, "only updates owed for more than 30 min count");
+    assert.equal(result.details.failedReportUpdates, 1, "a recorded failure warns at once");
 });
 
 test("the pre-live and daily runners include the V2 check only when V2 is on", () => {

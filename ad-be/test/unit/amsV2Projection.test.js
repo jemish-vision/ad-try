@@ -140,10 +140,14 @@ test("a failed report update after publishing is retried on the next pass, even 
     assert.equal(pointer.reportsPending, true, "the report update is still owed");
     assert.equal((await projectOnce(store, { owner: "p", mappingFor: () => MAPPING, afterPublish })).rebuilt, 0, "no rebuild is needed");
 
-    assert.deepEqual(await retryPendingReports(store, { afterPublish, mappingFor: () => MAPPING }), { updated: 1, failed: 0 });
+    assert.match(pointer.reportsError, /report collection unavailable/, "the failure is recorded");
+    assert.deepEqual(await retryPendingReports(store, { afterPublish, mappingFor: () => MAPPING }), { updated: 0, failed: 0 }, "not retried before its retry time");
+    const later = () => new Date(Date.now() + 11 * 60_000);
+    assert.deepEqual(await retryPendingReports(store, { afterPublish, mappingFor: () => MAPPING, clock: later }), { updated: 1, failed: 0 });
     assert.deepEqual(updated, [PARTITION.reportDate]);
     assert.equal(store.Publication.docs[0].reportsPending, false);
-    assert.deepEqual(await retryPendingReports(store, { afterPublish, mappingFor: () => MAPPING }), { updated: 0, failed: 0 }, "nothing left");
+    assert.equal(store.Publication.docs[0].reportsError, null);
+    assert.deepEqual(await retryPendingReports(store, { afterPublish, mappingFor: () => MAPPING, clock: later }), { updated: 0, failed: 0 }, "nothing left");
 });
 
 test("a pending mark is kept when a newer generation is published during the report update", async () => {

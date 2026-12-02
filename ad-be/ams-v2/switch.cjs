@@ -18,8 +18,8 @@
  */
 
 const moment = require("moment-timezone");
-const { loadOwnership, setSourceFrom } = require("./sourceOwnership.cjs");
-const { materializePartition, moveV1RowsAside, restoreV1Rows, hourInstant, toV1Row, SOURCE } = require("./materialize.cjs");
+const { loadOwnership, setSourceFrom, restoreIntervals } = require("./sourceOwnership.cjs");
+const { planPartition, applyPlan, restoreV1Rows, hourInstant, toV1Row, SOURCE } = require("./materialize.cjs");
 
 const AD_PRODUCTS = ["SP", "SB", "SD"];
 const WRITER_REFRESH_WAIT_MS = 75_000; // ownership caches refresh every 60 s
@@ -134,9 +134,11 @@ async function switchSource(ctx, request) {
     const adProducts = request.adProducts || AD_PRODUCTS;
     const profile = await models.Profile.findOne({ configId, profileId }).lean();
     if (!profile) throw new Error(`No profile ${profileId} under configuration ${configId}`);
+    const dates = datesFrom(boundary, profile.timezone, now);
+    const toV2Reports = source === "V2" && contract === "performance";
 
-    if (source === "V2" && contract === "performance") {
-        const bad = await unconvertibleRows(models, { configId, profileId }, datesFrom(boundary, profile.timezone, now), { adProducts, boundary, profile, mapping });
+    if (toV2Reports) {
+        const bad = await unconvertibleRows(models, { configId, profileId }, dates, { adProducts, boundary, profile, mapping });
         if (bad.length && !request.force) {
             throw new Error(`${bad.length} published V2 row(s) cannot be written in V1's report format, so their hours would show no data `
                 + `(${bad.slice(0, 5).join("; ")}${bad.length > 5 ? "; …" : ""}). Nothing was switched.`);
@@ -144,6 +146,7 @@ async function switchSource(ctx, request) {
     }
 
     const recorded = [];
+    const previous = [];
     for (const adProduct of adProducts) {
         const scope = { configId, profileId, adProduct, metricContract: contract };
         const current = await loadOwnership(models.SourceOwnership, scope);
@@ -151,6 +154,7 @@ async function switchSource(ctx, request) {
             boundary, source, expectedRevision: current?.revision || 0, updatedBy, note,
         });
         recorded.push({ adProduct, revision: result.revision });
+        previous.push({ scope, intervals: current?.intervals || [], revision: result.revision });
     }
     log("info", `ownership recorded (${source} from ${new Date(boundary).toISOString()}); waiting ${Math.round(waitMs / 1000)} s for every V1 writer to see it`);
     await sleep(waitMs);
@@ -163,17 +167,48 @@ async function switchSource(ctx, request) {
 
     const step = { models, ownership, profile, mapping };
     const days = [];
-    for (const reportDate of datesFrom(boundary, profile.timezone, now)) {
-        const partition = { configId, profileId, reportDate };
-        if (source === "V2") {
-            const movedAside = await moveV1RowsAside(step, partition);
-            const written = await materializePartition(step, partition);
-            days.push({ reportDate, movedAside, written: written.written, removed: written.removed, skipped: written.skipped });
-        } else {
-            const restored = await restoreV1Rows(step, partition);
+    if (!toV2Reports) {
+        for (const reportDate of dates) {
+            const restored = await restoreV1Rows(step, { configId, profileId, reportDate });
             days.push({ reportDate, ...restored });
+            log("info", `${reportDate}: ${JSON.stringify(days[days.length - 1])}`);
         }
-        log("info", `${reportDate}: ${JSON.stringify(days[days.length - 1])}`);
+        await invalidate(profile);
+        return { recorded, days };
+    }
+
+    // Plan every day from the generation published now, and check it, before any row moves.
+    // A generation published during the wait may differ from the one checked above.
+    const plans = [];
+    for (const reportDate of dates) {
+        const partition = { configId, profileId, reportDate };
+        plans.push({ partition, plan: await planPartition(step, partition) });
+    }
+    const bad = plans.flatMap(({ plan }) => plan.skippedRows);
+    if (bad.length && !request.force) {
+        // Undo: earlier ownership back, wait for the writers again, and put back any V1 rows the
+        // writers or the V2 worker moved meanwhile.
+        log("warn", `${bad.length} published V2 row(s) cannot be written in V1's report format: switching back`);
+        for (const p of previous) {
+            await restoreIntervals(models.SourceOwnership, p.scope, { intervals: p.intervals, expectedRevision: p.revision, updatedBy, note: "undo: V2 rows could not be written" });
+        }
+        await sleep(waitMs);
+        await ownership.refresh();
+        for (const { partition } of plans) await restoreV1Rows(step, partition);
+        await invalidate(profile);
+        throw new Error(`${bad.length} published V2 row(s) cannot be written in V1's report format, so their hours would show no data `
+            + `(${bad.slice(0, 5).join("; ")}${bad.length > 5 ? "; …" : ""}). The switch was undone: reports read V1 as before.`);
+    }
+
+    for (const { partition, plan } of plans) {
+        // Writes exactly the generation that was checked. If a newer one was published meanwhile,
+        // the day is marked so the V2 worker writes the newest one (with the same check).
+        const result = await applyPlan(step, partition, plan);
+        const pointer = await models.Publication.findOne(partition).select("generationId").lean();
+        const newer = String(pointer?.generationId || "") !== String(plan.generationId || "");
+        if (newer) await models.Publication.updateOne(partition, { $set: { reportsPending: true, reportsRetryAt: null } });
+        days.push({ reportDate: partition.reportDate, movedAside: result.movedAside, written: result.written, removed: result.removed, skipped: result.skipped, ...(newer ? { newerGenerationPending: true } : {}) });
+        log("info", `${partition.reportDate}: ${JSON.stringify(days[days.length - 1])}`);
     }
     await invalidate(profile);
     return { recorded, days };

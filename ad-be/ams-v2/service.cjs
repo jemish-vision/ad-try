@@ -76,15 +76,16 @@ function createService(deps) {
         if (!(await ownership.profileHasV2(partition.configId, partition.profileId))) return;
         const profile = await models.Profile.findOne({ configId: partition.configId, profileId: partition.profileId }).lean();
         if (!profile) return;
-        const result = await materializePartition({ models, ownership, profile, mapping }, partition);
-        log(result.skipped ? "error" : "info", `reports updated for ${partition.reportDate} profile ${partition.profileId}: ${result.written} V2 rows, ${result.removed} removed`
-            + (result.skipped ? `, ${result.skipped} row(s) NOT written: they cannot be stored in V1's report format (those hours are missing data)` : ""));
+        // strict: if any owned row cannot be written in V1's format, nothing is written, the day
+        // stays pending with the error recorded, and reports keep their last complete state.
+        const result = await materializePartition({ models, ownership, profile, mapping }, partition, { strict: true });
+        log("info", `reports updated for ${partition.reportDate} profile ${partition.profileId}: ${result.written} V2 rows, ${result.removed} removed`);
     }
 
     // Only live mode updates the report collection (and keeps reportsPending marks).
     const reportUpdater = config.mode === "live" ? afterPublish : null;
     async function retryReports() {
-        const result = await retryPendingReports(models, { afterPublish: reportUpdater, log, ...(mappingFor ? { mappingFor } : {}) });
+        const result = await retryPendingReports(models, { afterPublish: reportUpdater, log, clock, ...(mappingFor ? { mappingFor } : {}) });
         if (result.updated || result.failed) log(result.failed ? "warn" : "info", `pending report updates: ${result.updated} done, ${result.failed} failed`);
         return result;
     }

@@ -75,13 +75,23 @@ function createProjection(mapping) {
  * then clear its reportsPending mark, but only if the publication did not change meanwhile: a
  * newer generation keeps the mark and is updated on the next pass.
  */
-async function updateReports(models, partition, afterPublish, mapping) {
+const REPORT_RETRY_MS = 10 * 60_000;
+
+async function updateReports(models, partition, afterPublish, mapping, { clock = () => new Date() } = {}) {
     const key = gen.partitionOf(partition);
     const before = await models.Publication.findOne(key).select("generationId").lean();
-    await afterPublish(key, mapping);
+    try {
+        await afterPublish(key, mapping);
+    } catch (error) {
+        // Stays pending; the error is recorded (status and health show it) and retried later.
+        await models.Publication.updateOne(key, {
+            $set: { reportsError: String(error?.message || error).slice(0, 1000), reportsRetryAt: new Date(clock().getTime() + REPORT_RETRY_MS) },
+        }).catch(() => {});
+        throw error;
+    }
     await models.Publication.updateOne(
         { ...key, generationId: before?.generationId ?? null, reportsPending: true },
-        { $set: { reportsPending: false } },
+        { $set: { reportsPending: false, reportsError: null, reportsRetryAt: null } },
     );
 }
 
@@ -89,15 +99,19 @@ async function updateReports(models, partition, afterPublish, mapping) {
  * Retry report updates left pending (a failed or interrupted update after publishing).
  * @returns {{ updated: number, failed: number }}
  */
-async function retryPendingReports(models, { afterPublish, datasetId = "ads-performance-v1", limit = 20, mappingFor = loadMapping, log = () => {} }) {
+async function retryPendingReports(models, { afterPublish, datasetId = "ads-performance-v1", limit = 20, mappingFor = loadMapping, log = () => {}, clock = () => new Date() }) {
     const counts = { updated: 0, failed: 0 };
     if (!afterPublish) return counts;
     const mapping = mappingFor(datasetId);
     if (!mapping || mapping.confirmed !== true) return counts;
-    const pending = await models.Publication.find({ reportsPending: true, generationId: { $ne: null } }, null, { sort: { reportDate: 1 } }).limit(limit).lean();
+    const pending = await models.Publication.find({
+        reportsPending: true,
+        generationId: { $ne: null },
+        $or: [{ reportsRetryAt: null }, { reportsRetryAt: { $exists: false } }, { reportsRetryAt: { $lte: clock() } }],
+    }, null, { sort: { reportDate: 1 } }).limit(limit).lean();
     for (const doc of pending) {
         try {
-            await updateReports(models, doc, afterPublish, mapping);
+            await updateReports(models, doc, afterPublish, mapping, { clock });
             counts.updated += 1;
         } catch (error) {
             counts.failed += 1;
@@ -123,14 +137,14 @@ async function projectOnce(models, { owner, datasetId = "ads-performance-v1", li
         try {
             // Mark before rebuilding: if the report update after publishing fails or the process
             // stops, retryPendingReports() picks the day up again.
-            if (afterPublish) await models.Publication.updateOne(gen.partitionOf(partition), { $set: { reportsPending: true } });
+            if (afterPublish) await models.Publication.updateOne(gen.partitionOf(partition), { $set: { reportsPending: true, reportsRetryAt: null } });
             const result = await gen.rebuildPartition(models, partition, { owner, project, clock });
             if (result.status === "PUBLISHED") counts.rebuilt += 1;
             else if (result.status === "BUSY") counts.busy += 1;
             else counts.superseded += 1;
             if (result.status === "PUBLISHED") {
                 log("info", `published ${partition.reportDate} profile ${partition.profileId}: generation ${result.generation}, ${result.rows} rows`);
-                if (afterPublish) await updateReports(models, partition, afterPublish, mapping);
+                if (afterPublish) await updateReports(models, partition, afterPublish, mapping, { clock: clock || (() => new Date()) });
             }
         } catch (error) {
             counts.failed += 1;
@@ -140,4 +154,4 @@ async function projectOnce(models, { owner, datasetId = "ads-performance-v1", li
     return counts;
 }
 
-module.exports = { createProjection, projectOnce, retryPendingReports, updateReports, METRICS };
+module.exports = { createProjection, projectOnce, retryPendingReports, updateReports, REPORT_RETRY_MS, METRICS };

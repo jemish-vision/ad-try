@@ -96,16 +96,13 @@ async function bulk(model, ops) {
 }
 
 /**
- * Put the published V2 rows of one profile-day into the report collection for the hours V2 owns.
- * @param ctx { models: { Publication, ReportRow, Hourly, SP, SB, SD }, ownership, profile, mapping }
- * @returns {{ written, removed, skipped, generation }}
+ * Read the published V2 generation of one profile-day and convert its rows for the hours V2 owns
+ * into V1's report shape. Writes nothing.
+ * @returns plan { generationId, generation, merged: Map(identity -> { filter, set }), touched, skippedRows: string[], isOwned }
  */
-async function materializePartition(ctx, partition) {
+async function planPartition(ctx, partition) {
     const { models, ownership, profile, mapping } = ctx;
     const pointer = await models.Publication.findOne(partition).lean();
-    if (!pointer?.generationId) return { written: 0, removed: 0, skipped: 0, generation: null };
-    const rows = await models.ReportRow.find({ generationId: pointer.generationId, grain: "HOURLY" }).lean();
-
     const owned = new Map(); // `${adProduct}|${startTime}` -> boolean
     const isOwned = async (adProduct, startTime) => {
         const key = `${adProduct}|${startTime}`;
@@ -115,37 +112,48 @@ async function materializePartition(ctx, partition) {
         }
         return owned.get(key);
     };
+    const plan = { generationId: pointer?.generationId || null, generation: pointer?.generation ?? null, merged: new Map(), touched: new Map(), skippedRows: [], isOwned };
+    if (!plan.generationId) return plan;
+    const rows = await models.ReportRow.find({ generationId: plan.generationId, grain: "HOURLY" }).lean();
 
     // V2 rows that land on one V1 identity (ids V1 stored with lost precision, or V2 placements
     // V1 names the same way) are added together, as V1's own writer would have done.
-    const merged = new Map(); // identity -> { filter, set }
-    const touched = new Map();
-    let skipped = 0;
     for (const row of rows) {
         if (!(await isOwned(row.adProduct, row.startTime))) continue;
         let v1;
         try {
-            v1 = toV1Row(row, { partition, profile, mapping, generationId: pointer.generationId });
-        } catch {
-            skipped += 1;
+            v1 = toV1Row(row, { partition, profile, mapping, generationId: plan.generationId });
+        } catch (error) {
+            plan.skippedRows.push(`${partition.reportDate} ${row.adProduct} ${row.startTime}: ${error.message}`);
             continue;
         }
         const key = identityKey(v1.filter);
-        const prior = merged.get(key);
+        const prior = plan.merged.get(key);
         if (prior) for (const metric of SUMMED) prior.set[metric] = (prior.set[metric] || 0) + (v1.set[metric] || 0);
-        else merged.set(key, v1);
-        touched.set(`${row.adProduct}|${v1.filter.campaignId}`, { configId: partition.configId, profileId: partition.profileId, campaignId: v1.filter.campaignId, reportDate: partition.reportDate, type: row.adProduct });
+        else plan.merged.set(key, v1);
+        plan.touched.set(`${row.adProduct}|${v1.filter.campaignId}`, { configId: partition.configId, profileId: partition.profileId, campaignId: v1.filter.campaignId, reportDate: partition.reportDate, type: row.adProduct });
     }
-    const keep = new Set(merged.keys());
-    const ops = [...merged.values()].map((v1) => ({ updateOne: { filter: v1.filter, update: { $set: v1.set }, upsert: true } }));
+    return plan;
+}
+
+/**
+ * Write a plan: first move V1's rows for owned hours aside (so a V2 row never overwrites one),
+ * then write exactly the planned generation's rows and remove V2 rows it no longer has.
+ */
+async function applyPlan(ctx, partition, plan) {
+    const { models } = ctx;
+    const movedAside = await moveV1RowsAside(ctx, partition);
+    if (!plan.generationId) return { movedAside, written: 0, removed: 0, skipped: 0, generation: null };
+    const ops = [...plan.merged.values()].map((v1) => ({ updateOne: { filter: v1.filter, update: { $set: v1.set }, upsert: true } }));
     await bulk(models.Hourly, ops);
 
-    // V2 rows of owned hours that the current generation no longer has (deleted records).
+    // V2 rows of owned hours that this generation no longer has (deleted records).
+    const touched = new Map(plan.touched);
     const existing = await models.Hourly.find({ ...partition, source: SOURCE }).lean();
     const stale = [];
     for (const doc of existing) {
-        if (keep.has(identityKey(doc))) continue;
-        if (!(await isOwned(doc.type, doc.startTime))) continue;
+        if (plan.merged.has(identityKey(doc))) continue;
+        if (!(await plan.isOwned(doc.type, doc.startTime))) continue;
         stale.push(doc._id);
         touched.set(`${doc.type}|${doc.campaignId}`, { configId: partition.configId, profileId: partition.profileId, campaignId: doc.campaignId, reportDate: partition.reportDate, type: doc.type });
     }
@@ -155,7 +163,27 @@ async function materializePartition(ctx, partition) {
         const { failed } = await recomputeCampaignTotals(models.Hourly, { SP: models.SP, SB: models.SB, SD: models.SD }, [...touched.values()]);
         if (failed.size) throw new Error(`campaign totals could not be recalculated: ${[...failed.values()][0].message}`);
     }
-    return { written: ops.length, removed: stale.length, skipped, generation: pointer.generation };
+    return { movedAside, written: ops.length, removed: stale.length, skipped: plan.skippedRows.length, generation: plan.generation };
+}
+
+class UnconvertibleRowsError extends Error {
+    constructor(rows) {
+        super(`${rows.length} V2 row(s) cannot be written in V1's report format (${rows.slice(0, 5).join("; ")}${rows.length > 5 ? "; …" : ""})`);
+        this.rows = rows;
+    }
+}
+
+/**
+ * Put the published V2 rows of one profile-day into the report collection for the hours V2 owns.
+ * strict: when any owned row cannot be converted, nothing is written and UnconvertibleRowsError
+ * is thrown (the report keeps its last complete state).
+ * @param ctx { models: { Publication, ReportRow, Hourly, Shadow, SP, SB, SD }, ownership, profile, mapping }
+ * @returns {{ movedAside, written, removed, skipped, generation }}
+ */
+async function materializePartition(ctx, partition, { strict = false } = {}) {
+    const plan = await planPartition(ctx, partition);
+    if (strict && plan.skippedRows.length) throw new UnconvertibleRowsError(plan.skippedRows);
+    return applyPlan(ctx, partition, plan);
 }
 
 /**
@@ -216,4 +244,4 @@ async function restoreV1Rows(ctx, partition) {
     return { removedV2: removing.length, restoredV1: returning.length };
 }
 
-module.exports = { SOURCE, materializePartition, moveV1RowsAside, restoreV1Rows, toV1Row, placementName, hourInstant };
+module.exports = { SOURCE, materializePartition, planPartition, applyPlan, UnconvertibleRowsError, moveV1RowsAside, restoreV1Rows, toV1Row, placementName, hourInstant };

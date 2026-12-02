@@ -464,7 +464,8 @@ mongoimport --uri "mongodb://127.0.0.1:27017/advertiseiq_amsv2_local" --collecti
 | Subscription `UNKNOWN` | `node scripts/ams-v2-subscriptions.js reconcile --realm EU`, never create again blindly |
 | Management poll errors | Redis running? Configuration's Amazon authorization valid? (`node scripts/ams-v2-status.js` shows the error) |
 | Switch: `Refusing to switch: those hours would show no data` | V2 has not published those hours for that ad product; see K4. Do not use `--force` on live without checking why |
-| Worker log: `… row(s) NOT written: they cannot be stored in V1's report format` | A newer V2 file for a switched profile has a non-numeric id; those hours miss data. Roll that profile back (L5) and report the rows |
+| Status: `reports not updated for profile … : N V2 row(s) cannot be written in V1's report format …` | A newer V2 file for a switched profile has a non-numeric id. Nothing of that generation was written: reports keep the last complete data and the worker retries every 10 minutes. Report the rows; roll the profile back (L5) if it lasts |
+| Switch: `… The switch was undone: reports read V1 as before.` | A generation published during the 75-second wait had rows that cannot be written. Ownership and any moved V1 rows were put back; nothing changed. Report the rows and try again later |
 | Worker log: `report update … failed (retried later)` / status: `waiting more than 30 min for the report collection update` | Live mode only: publishing worked but writing the report collection failed. The worker retries every pass; fix the cause (database, disk, index) and it catches up by itself |
 
 ---
@@ -673,6 +674,8 @@ node scripts/ams-v2-switch.js to-v2 --config <CONFIG_ID> --profile <PROFILE_ID> 
 `--wait-seconds 5` is only for local use, where no V1 writer runs. **On live always use the default (75 seconds)** so every V1 writer sees the switch first.
 
 Expected: `ownership recorded (V2 from …)`, one line per day like `2026-12-01: {"reportDate":"2026-12-01","movedAside":…,"written":…,"removed":0,"skipped":0}`, then `Done. Ownership revisions: …`. If it stops halfway, run the same command again.
+
+After the wait the switch checks the generation published at that moment again, before any row moves, and writes exactly that generation. `"newerGenerationPending":true` on a day means V2 published a newer generation while the switch ran; the worker writes it within a minute (status shows it while pending). If the re-check finds rows that cannot be written, the switch undoes itself: `… The switch was undone: reports read V1 as before.`
 
 ### K6. Check the switch
 

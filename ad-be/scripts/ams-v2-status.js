@@ -69,6 +69,8 @@ run(async () => {
         if (conflicts) warn(`${conflicts} same-version conflict(s) kept in amsv2factconflicts`);
         const dirty = await m.amsV2Publication.countDocuments({ dirty: true });
         const reportsPending = await m.amsV2Publication.countDocuments({ reportsPending: true, updatedAt: { $lt: new Date(Date.now() - 30 * 60000) } });
+        const reportErrors = await m.amsV2Publication.find({ reportsPending: true, reportsError: { $nin: [null, ""] } }).limit(5).lean();
+        for (const p of reportErrors) warn(`reports not updated for profile ${p.profileId} on ${p.reportDate} (retried ${p.reportsRetryAt ? `at ${new Date(p.reportsRetryAt).toISOString()}` : "next pass"}): ${p.reportsError}`);
         if (reportsPending) warn(`${reportsPending} published profile-day(s) waiting more than 30 min for the report collection update (worker log: "report update … failed")`);
         const published = await m.amsV2Publication.countDocuments({ generationId: { $ne: null } });
         ok(`${published} profile-day(s) published; ${dirty} waiting for a rebuild`);

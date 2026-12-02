@@ -31,6 +31,10 @@ const amsV2PublicationSchema = new mongoose.Schema(
     // Set before a rebuild, cleared only after the report rows of that same generation were
     // written, so a failed or interrupted update is retried on the next worker pass.
     reportsPending: { type: Boolean, default: false },
+    // Last failure of that update (e.g. V2 rows that cannot be written in V1's report format) and
+    // when to try again; cleared when the update succeeds.
+    reportsError: { type: String, default: null },
+    reportsRetryAt: { type: Date, default: null },
   },
   { timestamps: true },
 );

@@ -86,6 +86,8 @@ async function checkAmsV2Health({ db, enabled = process.env.AMS_V2_ENABLED === "
     details.pendingReportUpdates = publications
       ? await publications.countDocuments({ reportsPending: true, updatedAt: { $lt: new Date(nowMs - (options.reportsPendingWarnMs || DEFAULT_REPORTS_PENDING_WARN_MS)) } })
       : 0;
+    details.failedReportUpdates = publications ? await publications.countDocuments({ reportsPending: true, reportsError: { $nin: [null, ""] } }) : 0;
+    if (details.failedReportUpdates) escalate("WARN", `${details.failedReportUpdates} published day(s) whose report update failed (see node scripts/ams-v2-status.js)`);
     if (details.pendingReportUpdates) escalate("WARN", `${details.pendingReportUpdates} published day(s) still waiting for the report collection update`);
 
     details.unknownSubscriptions = subscriptions ? await subscriptions.countDocuments({ isCurrent: true, localState: "CREATE_UNKNOWN" }) : 0;

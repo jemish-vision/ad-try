@@ -232,22 +232,28 @@ test("live mode: an unreadable switch record keeps the report update pending ins
         if (ownershipDown) return { lean: async () => { throw new Error("ownership store unavailable"); } };
         return realFind(...args);
     };
+    let clockNow = new Date("2026-11-30T23:00:00Z");
     const service = createService({
         config: { enabled: true, mode: "live", realms: [], concurrency: 1 },
         models,
         owner: "w",
+        clock: () => clockNow,
         mappingFor: () => ({ datasetId: "ads-performance-v1", confirmed: true, report: { campaignId: "campaignId" } }),
     });
 
     const failed = await service.runOnce({ capture: false, files: false, project: true });
     assert.equal(failed.reportsRetried, 0);
     assert.equal(models.Publication.docs[0].reportsPending, true, "not cleared while ownership is unknown");
+    assert.match(models.Publication.docs[0].reportsError, /Cannot read AMS source ownership/);
     assert.equal(models.Hourly.docs.some((d) => d.startTime === "12:00"), false);
 
     ownershipDown = false;
+    assert.equal((await service.runOnce({ capture: false, files: false, project: true })).reportsRetried, 0, "waits before retrying");
+    clockNow = new Date(clockNow.getTime() + 11 * 60_000);
     const retried = await service.runOnce({ capture: false, files: false, project: true });
     assert.equal(retried.reportsRetried, 1);
     assert.equal(models.Publication.docs[0].reportsPending, false);
+    assert.equal(models.Publication.docs[0].reportsError, null);
     assert.equal(models.Hourly.docs.find((d) => d.startTime === "12:00")?.source, "AMS_V2", "the owed V2 rows are written");
 });
 
@@ -306,4 +312,76 @@ test("a published V2 row that cannot be written in V1's format stops the switch 
 
     const forced = await run(world, { boundary: new Date("2026-11-30T11:00:00Z"), source: "V2", force: true });
     assert.equal(forced.days[0].skipped, 1, "with --force the operator accepts the gap, and the result shows it");
+});
+
+test("a generation published during the switch wait is checked before anything moves; the switch is undone", async () => {
+    const world = makeWorld();
+    const { models } = world;
+    models.Hourly.docs.push(v1Row("11:00", 6), v1Row("12:00", 8));
+    publish(models, [["11:00", 7], ["12:00", 9]]);
+    const before = { intervals: [] };
+    const result = switchSource(
+        {
+            ...world, mapping: { report: {} }, invalidate: async () => {},
+            // During the wait: a V1 writer routes late traffic to the side collection, and a newer
+            // generation with an unusable row is published.
+            sleep: async () => {
+                if (models.Publication.docs[0].generation === 1) {
+                    models.Shadow.docs.push(v1Row("12:00", 1, { keywordId: 2 }));
+                    publish(models, [["11:00", 7], ["12:00", 9, "not-a-number"]], 2);
+                }
+            },
+        },
+        { configId: CONFIG, profileId: 7, adProducts: ["SP"], boundary: new Date("2026-11-30T11:00:00Z"), source: "V2", now: new Date("2026-11-30T23:00:00Z") },
+    );
+    await assert.rejects(result, /cannot be written in V1's report format[\s\S]*switch was undone/);
+    assert.deepEqual(models.SourceOwnership.docs[0].intervals, before.intervals, "earlier ownership is back");
+    assert.equal(await world.ownership.ownerOf({ configId: CONFIG, profileId: 7, adProduct: "SP", at: new Date("2026-11-30T12:00:00Z") }), "V1");
+    assert.deepEqual(models.Hourly.docs.map((d) => `${d.startTime}:${d.keywordId}:${d.clicks}:${d.source || "V1"}`).sort(),
+        ["11:00:1:6:V1", "12:00:1:8:V1", "12:00:2:1:V1"], "V1 rows untouched, and the late V1 row came back from the side collection");
+    assert.equal(models.Shadow.docs.length, 0);
+});
+
+test("the switch writes the generation it checked; a newer one is left to the worker", async () => {
+    const world = makeWorld();
+    const { models } = world;
+    models.Hourly.docs.push(v1Row("11:00", 6));
+    publish(models, [["11:00", 7]]);
+    let published = false;
+    // A newer generation is published after the plan, while the day is being written.
+    const realFind = models.Hourly.find.bind(models.Hourly);
+    models.Hourly.find = (...args) => {
+        if (!published && args[0]?.source === "AMS_V2") { published = true; publish(models, [["11:00", 70]], 2); }
+        return realFind(...args);
+    };
+    const result = await run(world, { boundary: new Date("2026-11-30T11:00:00Z"), source: "V2" });
+    assert.equal(result.days[0].newerGenerationPending, true);
+    assert.equal(models.Hourly.docs[0].clicks, 7, "rows of the checked generation");
+    assert.equal(models.Publication.docs[0].reportsPending, true, "the worker writes generation 2 next");
+});
+
+test("live worker: a generation with an unusable row writes nothing and stays pending with the error", async () => {
+    const { createService } = require("../../ams-v2/service.cjs");
+    const world = makeWorld();
+    const { models } = world;
+    models.Generation = createFakeModel("amsv2generations");
+    models.AccountMapping = createFakeModel("amsv2accountmappings");
+    models.Hourly.docs.push(v1Row("11:00", 6));
+    publish(models, [["11:00", 7]]);
+    await run(world, { boundary: new Date("2026-11-30T11:00:00Z"), source: "V2" });
+    publish(models, [["11:00", 8], ["12:00", 9, "not-a-number"]], 2);
+    models.Publication.docs[0].reportsPending = true;
+
+    const service = createService({
+        config: { enabled: true, mode: "live", realms: [], concurrency: 1 },
+        models, owner: "w", clock: () => new Date("2026-11-30T23:00:00Z"),
+        mappingFor: () => ({ datasetId: "ads-performance-v1", confirmed: true, report: { campaignId: "campaignId" } }),
+    });
+    const pass = await service.runOnce({ capture: false, files: false, project: true });
+    assert.equal(pass.reportsRetried, 0);
+    const pointer = models.Publication.docs[0];
+    assert.equal(pointer.reportsPending, true);
+    assert.match(pointer.reportsError, /cannot be written in V1's report format/);
+    assert.ok(pointer.reportsRetryAt > new Date("2026-11-30T23:00:00Z"));
+    assert.deepEqual(models.Hourly.docs.map((d) => `${d.startTime}:${d.clicks}`), ["11:00:7"], "reports keep their last complete state");
 });

@@ -154,8 +154,23 @@ async function setSourceFrom(SourceOwnership, scope, { boundary, source, expecte
     return { revision: expectedRevision + 1, intervals };
 }
 
+/**
+ * Put back intervals read earlier (undo of a switch that could not finish). Same revision check
+ * as setSourceFrom; the revision still goes up, so every cache sees the change.
+ */
+async function restoreIntervals(SourceOwnership, scope, { intervals, expectedRevision, updatedBy = null, note = null }) {
+    const identity = identityOf(scope);
+    const result = await SourceOwnership.updateOne(
+        { ...identity, revision: expectedRevision },
+        { $set: { intervals: asStored(normalizeIntervals(intervals || [])), updatedBy, note }, $inc: { revision: 1 } },
+    );
+    if (result.matchedCount !== 1) throw new RevisionConflictError(expectedRevision, "a newer one");
+    return { revision: expectedRevision + 1 };
+}
+
 module.exports = {
     DEFAULT_SOURCE,
+    restoreIntervals,
     RevisionConflictError,
     normalizeIntervals,
     sourceAt,
