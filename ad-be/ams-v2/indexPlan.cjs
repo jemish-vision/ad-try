@@ -44,4 +44,22 @@ async function existingIndexes(model) {
     }
 }
 
-module.exports = { declaredIndexes, compareIndexes, existingIndexes };
+/**
+ * Startup guard for V2 services: refuse to run unless every V2 index exists as declared.
+ * The fact writer depends on the unique indexes to turn concurrent or repeated writes into
+ * harmless collisions; without them, duplicates would be written silently.
+ */
+async function assertIndexesReady(models) {
+    const problems = [];
+    for (const model of Object.values(models)) {
+        const rows = compareIndexes(declaredIndexes(model), await existingIndexes(model));
+        for (const row of rows.filter((r) => r.status !== "OK")) {
+            problems.push(`${model.collection.collectionName}.${row.name} is ${row.status}`);
+        }
+    }
+    if (problems.length) {
+        throw new Error(`AMS V2 indexes are not ready (run: node scripts/ams-v2-migrate.js --apply):\n- ${problems.join("\n- ")}`);
+    }
+}
+
+module.exports = { declaredIndexes, compareIndexes, existingIndexes, assertIndexesReady };

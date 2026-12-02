@@ -19,6 +19,7 @@ const tick = () => new Promise((r) => setImmediate(r));
 const clone = (v) => {
   if (v instanceof Date) return new Date(v.getTime());
   if (v instanceof mongoose.Types.ObjectId) return v;
+  if (v instanceof mongoose.Types.Decimal128) return v;
   if (Array.isArray(v)) return v.map(clone);
   if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, clone(x)]));
   return v;
