@@ -6,7 +6,7 @@ const models = require("../../ams-v2/models.cjs");
 const { declaredIndexes } = require("../../ams-v2/indexPlan.cjs");
 const { applyFacts } = require("../../ams-v2/factStore.cjs");
 const gen = require("../../ams-v2/generations.cjs");
-const { createProjection, projectOnce } = require("../../ams-v2/projection.cjs");
+const { createProjection, projectOnce, retryPendingReports } = require("../../ams-v2/projection.cjs");
 const { createFakeModel } = require("../helpers/fakeMongoModel");
 
 const MAPPING = {
@@ -121,4 +121,42 @@ test("without a confirmed mapping the projector waits and the days stay marked",
     const result = await projectOnce(store, { owner: "p", mappingFor: () => ({ ...MAPPING, confirmed: false }) });
     assert.match(result.skipped, /no confirmed mapping/);
     assert.equal(store.Publication.docs[0].dirty, true);
+});
+
+test("a failed report update after publishing is retried on the next pass, even with no new facts", async () => {
+    const store = makeStore();
+    await ingest(store, [fact({ clicks: "4" })]);
+    const updated = [];
+    let failNext = true;
+    const afterPublish = async (partition) => {
+        if (failNext) { failNext = false; throw new Error("report collection unavailable"); }
+        updated.push(partition.reportDate);
+    };
+
+    const first = await projectOnce(store, { owner: "p", mappingFor: () => MAPPING, afterPublish });
+    assert.equal(first.failed, 1, "the report update failure is reported");
+    const pointer = store.Publication.docs[0];
+    assert.equal(pointer.dirty, false, "the day itself was published");
+    assert.equal(pointer.reportsPending, true, "the report update is still owed");
+    assert.equal((await projectOnce(store, { owner: "p", mappingFor: () => MAPPING, afterPublish })).rebuilt, 0, "no rebuild is needed");
+
+    assert.deepEqual(await retryPendingReports(store, { afterPublish, mappingFor: () => MAPPING }), { updated: 1, failed: 0 });
+    assert.deepEqual(updated, [PARTITION.reportDate]);
+    assert.equal(store.Publication.docs[0].reportsPending, false);
+    assert.deepEqual(await retryPendingReports(store, { afterPublish, mappingFor: () => MAPPING }), { updated: 0, failed: 0 }, "nothing left");
+});
+
+test("a pending mark is kept when a newer generation is published during the report update", async () => {
+    const store = makeStore();
+    await ingest(store, [fact({ clicks: "4" })]);
+    await projectOnce(store, { owner: "p", mappingFor: () => MAPPING });
+    store.Publication.docs[0].reportsPending = true;
+    const afterPublish = async () => {
+        // Another worker publishes generation 2 while this update runs.
+        await ingest(store, [fact({ clicks: "5", version: "2" })]);
+        await projectOnce(store, { owner: "q", mappingFor: () => MAPPING });
+    };
+    await retryPendingReports(store, { afterPublish, mappingFor: () => MAPPING });
+    assert.equal(store.Publication.docs[0].generation, 2);
+    assert.equal(store.Publication.docs[0].reportsPending, true, "generation 2 still needs its report update");
 });

@@ -9016,5 +9016,6 @@
   "Budget tracking source": "预算跟踪来源",
   "{{minutes}} min ago": "{{minutes}} 分钟前",
   "{{hours}} h ago": "{{hours}} 小时前",
-  "{{days}} d ago": "{{days}} 天前"
+  "{{days}} d ago": "{{days}} 天前",
+  "Budget tracking from V2 (reports still use V1)": "预算跟踪来自 V2（报告仍使用 V1）"
 }

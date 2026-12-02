@@ -139,6 +139,9 @@ const campaignsSchema = new mongoose.Schema(
       estimatedSpend: { type: Number, default: 0 },
       lastUsagePercentage: { type: Number, default: 0 },
       lastUpdated: { type: Date },
+      // Time of the usage figures above when they come from V1 budget-usage messages while V2
+      // polling owns the in/out-of-budget state (AMS V2 management switch).
+      usageUpdatedAt: { type: Date },
     },
     timezone: {
       type: String,

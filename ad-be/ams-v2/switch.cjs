@@ -19,7 +19,7 @@
 
 const moment = require("moment-timezone");
 const { loadOwnership, setSourceFrom } = require("./sourceOwnership.cjs");
-const { materializePartition, moveV1RowsAside, restoreV1Rows } = require("./materialize.cjs");
+const { materializePartition, moveV1RowsAside, restoreV1Rows, hourInstant, SOURCE } = require("./materialize.cjs");
 
 const AD_PRODUCTS = ["SP", "SB", "SD"];
 const WRITER_REFRESH_WAIT_MS = 75_000; // ownership caches refresh every 60 s
@@ -36,16 +36,61 @@ function datesFrom(boundary, timezone, now = new Date()) {
     return dates;
 }
 
+const RECENT_GRACE_HOURS = 3; // V2 files for the latest hours may still be on their way
+
 /**
- * Days from the boundary without a published V2 generation (a switch would leave them empty).
+ * What a switch to V2 would leave without data.
+ *
+ * Without `options`: the days that have no published V2 generation.
+ * With `options` ({ adProducts, boundary, timezone, now, graceHours }): every hour from the
+ * boundary for which V1 has rows of a requested ad product but the published V2 generation has
+ * no HOURLY row of that ad product and hour (a day without a generation, or an empty or partial
+ * one). Hours newer than `graceHours` before `now` are returned separately in `recent`: V2 rows
+ * for them normally follow within the hour and are written after the switch.
+ *
+ * @returns string[] (days) without options; { missing: string[], recent: string[] } with options
  */
-async function missingCoverage({ Publication }, { configId, profileId }, dates) {
-    const missing = [];
-    for (const reportDate of dates) {
-        const pointer = await Publication.findOne({ configId, profileId, reportDate }).lean();
-        if (!pointer?.generationId) missing.push(reportDate);
+async function missingCoverage(models, { configId, profileId }, dates, options = null) {
+    const { Publication } = models;
+    if (!options) {
+        const missing = [];
+        for (const reportDate of dates) {
+            const pointer = await Publication.findOne({ configId, profileId, reportDate }).lean();
+            if (!pointer?.generationId) missing.push(reportDate);
+        }
+        return missing;
     }
-    return missing;
+    const { adProducts = AD_PRODUCTS, boundary, timezone, now = new Date(), graceHours = RECENT_GRACE_HOURS } = options;
+    const recentFrom = new Date(now.getTime() - graceHours * 3_600_000);
+    const missing = [];
+    const recent = [];
+    const hourOf = (startTime) => `${String(startTime || "00").slice(0, 2).padStart(2, "0")}:00`;
+    for (const reportDate of dates) {
+        const v1 = await models.Hourly.find({
+            configId, profileId, reportDate, type: { $in: adProducts }, source: { $ne: SOURCE },
+        }).select("type startTime").lean();
+        const needed = new Map(); // `${adProduct}|HH:00` -> instant
+        for (const row of v1) {
+            const startTime = hourOf(row.startTime);
+            const at = hourInstant(reportDate, startTime, timezone);
+            if (boundary && at < boundary) continue;
+            needed.set(`${row.type}|${startTime}`, at);
+        }
+        if (!needed.size) continue;
+        const pointer = await Publication.findOne({ configId, profileId, reportDate }).lean();
+        const covered = new Set();
+        if (pointer?.generationId) {
+            const rows = await models.ReportRow.find({ generationId: pointer.generationId, grain: "HOURLY", adProduct: { $in: adProducts } })
+                .select("adProduct startTime").lean();
+            for (const row of rows) covered.add(`${row.adProduct}|${hourOf(row.startTime)}`);
+        }
+        for (const [key, at] of [...needed.entries()].sort()) {
+            if (covered.has(key)) continue;
+            const [adProduct, startTime] = key.split("|");
+            (at >= recentFrom ? recent : missing).push(`${reportDate} ${adProduct} ${startTime}`);
+        }
+    }
+    return { missing, recent };
 }
 
 /**
@@ -97,4 +142,4 @@ async function switchSource(ctx, request) {
     return { recorded, days };
 }
 
-module.exports = { switchSource, missingCoverage, datesFrom, AD_PRODUCTS, WRITER_REFRESH_WAIT_MS };
+module.exports = { switchSource, missingCoverage, datesFrom, AD_PRODUCTS, WRITER_REFRESH_WAIT_MS, RECENT_GRACE_HOURS };

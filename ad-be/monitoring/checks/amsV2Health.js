@@ -4,7 +4,8 @@
  * Evaluates the V2 stream pipeline from its own records (no AWS calls):
  * 1. Stuck work: oldest unfinished file task.
  * 2. Quarantined files and rejected notifications (need a person).
- * 3. Report rebuilds waiting too long (projector stalled).
+ * 3. Report rebuilds waiting too long (projector stalled), and report collection updates still
+ *    owed after publishing (live mode).
  * 4. Subscriptions in an unknown state, and budget/state polling errors or staleness.
  *
  * Status levels:
@@ -17,6 +18,7 @@ const DEFAULT_TASK_WARN_MS = 2 * 60 * 60 * 1000;
 const DEFAULT_TASK_CRIT_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_REBUILD_WARN_MS = 2 * 60 * 60 * 1000;
 const DEFAULT_POLL_WARN_MS = 3 * 60 * 60 * 1000;
+const DEFAULT_REPORTS_PENDING_WARN_MS = 30 * 60 * 1000;
 
 function resolveCollection(db, name) {
   if (!db) return null;
@@ -80,6 +82,11 @@ async function checkAmsV2Health({ db, enabled = process.env.AMS_V2_ENABLED === "
     if (oldestDirty && nowMs - new Date(oldestDirty).getTime() > (options.rebuildWarnMs || DEFAULT_REBUILD_WARN_MS)) {
       escalate("WARN", `report rebuild waiting for ${details.oldestRebuildWaitMin} min`);
     }
+
+    details.pendingReportUpdates = publications
+      ? await publications.countDocuments({ reportsPending: true, updatedAt: { $lt: new Date(nowMs - (options.reportsPendingWarnMs || DEFAULT_REPORTS_PENDING_WARN_MS)) } })
+      : 0;
+    if (details.pendingReportUpdates) escalate("WARN", `${details.pendingReportUpdates} published day(s) still waiting for the report collection update`);
 
     details.unknownSubscriptions = subscriptions ? await subscriptions.countDocuments({ isCurrent: true, localState: "CREATE_UNKNOWN" }) : 0;
     if (details.unknownSubscriptions) escalate("WARN", `${details.unknownSubscriptions} subscription(s) in an unknown state (reconcile)`);

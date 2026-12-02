@@ -26,7 +26,7 @@ Every step and command to run AMS V2, from a fresh start: first **locally in sha
 | Switch profiles to V2 on live, one at a time | Operator | Live server | L |
 | Rules and customer alerts for switched profiles | Operator | Live server | M |
 | Monitoring and account cleanup | Operator | Live server | N |
-| Retire V1 (archive V1 subscriptions, then stop the V1 worker) | Operator | Live server | O |
+| Retire V1 traffic and conversion feeds (other V1 feeds stay) | Operator | Live server | O |
 | Confirm the parts built from incomplete Amazon documentation | Developer | First real run | P |
 
 ---
@@ -236,6 +236,8 @@ Expected: every line `OK`. If a line says `DIFFERENT` on a local database (an ol
 ```bash
 mongosh "mongodb://127.0.0.1:27017/advertiseiq_amsv2_local" --eval "db.amsv2facts.drop()"
 ```
+
+After every `git pull` that changes V2 code, run C1 again: a release can add an index (for example `amsv2_publication_reports_pending`). A line `MISSING` means run C2 again; the V2 worker refuses to start while an index is missing.
 
 ---
 
@@ -461,6 +463,8 @@ mongoimport --uri "mongodb://127.0.0.1:27017/advertiseiq_amsv2_local" --collecti
 | Compare: `No published V2 data` | No files processed for that day yet, or mapping not confirmed (projector waits) |
 | Subscription `UNKNOWN` | `node scripts/ams-v2-subscriptions.js reconcile --realm EU`, never create again blindly |
 | Management poll errors | Redis running? Configuration's Amazon authorization valid? (`node scripts/ams-v2-status.js` shows the error) |
+| Switch: `Refusing to switch: those hours would show no data` | V2 has not published those hours for that ad product; see K4. Do not use `--force` on live without checking why |
+| Worker log: `report update … failed (retried later)` / status: `waiting more than 30 min for the report collection update` | Live mode only: publishing worked but writing the report collection failed. The worker retries every pass; fix the cause (database, disk, index) and it catches up by itself |
 
 ---
 
@@ -651,7 +655,10 @@ node scripts/ams-v2-switch.js to-v2 --config <CONFIG_ID> --profile <PROFILE_ID> 
 
 Expected: `Dry run: profile … SP/SB/SD performance to V2 from …; days affected: …` and `Report rows on those days: N V1 row(s) in reports, 0 in V1's side collection.`
 
-If it says `No published V2 data yet for: <days>`, V2 has not published those days: wait for the worker (or run G2), then try again. Use `--force` only if you accept those days showing no data. To switch one ad product only, add `--ad-product SP` (or `SB`, `SD`).
+The dry run checks every hour from `<FROM>` where V1 has rows of the ad products being switched: V2 must have published rows for that ad product and hour, otherwise those hours would show no data after the switch.
+
+- `Hours with V1 data but no published V2 data (N): 2026-12-01 SB 10:00, …` followed by `Refusing to switch …`: V2 has not published those hours (a day without a generation, or an empty or partial one). Wait for the worker (or run G2), check `node scripts/ams-v2-status.js`, then try again. Use `--force` only if you accept those hours showing no data.
+- `Latest hours V2 has not published yet (normal; written when they arrive): …`: only hours of the last 3 hours; this does not block, the worker writes them when the V2 files arrive. To switch one ad product only, add `--ad-product SP` (or `SB`, `SD`).
 
 ### K5. Switch reports to V2: apply
 
@@ -806,7 +813,7 @@ node scripts/ams-v2-switch.js to-v2 --config <CONFIG_ID> --profile <PROFILE_ID> 
 node scripts/ams-v2-switch.js to-v2 --config <CONFIG_ID> --profile <PROFILE_ID> --from <NOW_HOUR> --contract management --apply
 ```
 
-From then on V1's budget-usage messages for that profile are ignored and V2 polling updates budget tracking and campaign state. Check with the K7 query on the live database after the next polling run (`journalctl` shows `management poll profile <id>: …`).
+From then on V2 polling owns the in/out-of-budget state and the campaign-state history for that profile. V1's budget-usage messages still record the budget usage percentage and estimated spend (V2 polling has no percentage), never over a newer V2 update. Check with the K7 query on the live database after the next polling run (`journalctl` shows `management poll profile <id>: …`).
 
 ### L5. Roll back (any time)
 
@@ -863,17 +870,22 @@ node scripts/ams-v2-subscriptions.js archive --realm <REALM> --id <local record 
 
 ---
 
-## O. Retire V1
+## O. Retire V1 traffic and conversion feeds
+
+Only the V1 **traffic and conversion** feeds (`sp/sb/sd-traffic`, `sp/sb/sd-conversion`) have a V2 replacement in this release. These V1 feeds are **always kept**, and the script never archives them:
+
+- `budget-usage`: V2 polling gives in/out-of-budget, but the budget usage percentage (near-limit alerts, recommendations, chatbot budget insights) still comes from V1.
+- `campaigns`, `adgroups`, `targets` (and the `ads-campaign-management-*` names): V2 polling reads campaign state and budget status only; these V1 feeds also bring ad group and target updates and the campaign/ad group/target change records.
 
 ### O1. One profile at a time
 
-Only after the profile's reports (SP, SB, SD) and its budget/state tracking have been on V2 for at least 14 days without problems:
+Only after the profile's reports (SP, SB, SD) have been on V2 for at least 14 days without problems:
 
 ```bash
 node scripts/ams-v2-retire-v1.js --config <CONFIG_ID> --profile <PROFILE_ID>
 ```
 
-Expected: `can archive <dataset>` for the V1 datasets V2 now replaces and `keep <dataset>: <reason>` for the rest (e.g. `SB performance is still read from V1 (run to-v2 first)`). Then:
+Expected: `can archive <dataset>` for the traffic and conversion feeds of ad products whose reports read V2, and `keep <dataset>: <reason>` for the rest (e.g. `SB performance is still read from V1 (run to-v2 first)`, `the budget usage percentage has no V2 replacement yet: keep this V1 feed`). Then:
 
 ```bash
 node scripts/ams-v2-retire-v1.js --config <CONFIG_ID> --profile <PROFILE_ID> --apply
@@ -881,9 +893,11 @@ node scripts/ams-v2-retire-v1.js --config <CONFIG_ID> --profile <PROFILE_ID> --a
 
 It archives those V1 subscriptions at Amazon (V1 history in the database stays). Undo: subscribe the V1 datasets again in **Manage Subscriptions** and roll the profile back (L5).
 
-### O2. Stop V1
+### O2. V1 keeps running
 
-When every profile has been retired (O1) and the three V1 queues have shown 0 messages for 24 hours (`node scripts/ams-v2-status.js` and the SQS console), stop the V1 SQS worker process (`ams-worker/index.js`) the way it runs on your live server. Keep the V1 queues and their AWS permissions for 30 days before deleting them. Amazon switches V1 off on **June 30, 2027**: every profile must be retired before then.
+Keep the V1 SQS worker (`ams-worker/index.js`), the AMS queue worker and the V1 queues running: they still carry `budget-usage` and the campaign, ad group and target feeds for every profile. Do not stop V1 in this release.
+
+Amazon switches V1 off on **June 30, 2027**. Before then, a later release must replace the V1 budget usage percentage and the campaign/ad group/target feeds with V2 data; only after that can V1 be stopped.
 
 ---
 

@@ -27,6 +27,10 @@ const amsV2PublicationSchema = new mongoose.Schema(
     factsChangedAt: { type: Date, default: null },
     // startedAt of the generation currently published (when its builder began reading facts).
     builtFromFactsAt: { type: Date, default: null },
+    // Live mode: the report collection still has to be updated from the published generation.
+    // Set before a rebuild, cleared only after the report rows of that same generation were
+    // written, so a failed or interrupted update is retried on the next worker pass.
+    reportsPending: { type: Boolean, default: false },
   },
   { timestamps: true },
 );
@@ -37,5 +41,10 @@ amsV2PublicationSchema.index(
 );
 
 amsV2PublicationSchema.index({ dirty: 1, factsChangedAt: 1 }, { name: "amsv2_publication_dirty" });
+
+amsV2PublicationSchema.index(
+  { reportsPending: 1, reportDate: 1 },
+  { name: "amsv2_publication_reports_pending", partialFilterExpression: { reportsPending: true } },
+);
 
 module.exports = mongoose.model("amsV2Publication", amsV2PublicationSchema);

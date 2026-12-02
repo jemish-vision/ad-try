@@ -9369,17 +9369,33 @@ async function updateCampaignBudgetUsage(data, profile) {
   const usage = Number(data.budget_usage_percentage), budget = Number(data.budget);
   if (!Number.isFinite(usage) || usage < 0 || !Number.isFinite(budget) || budget <= 0) throw new Error("Invalid campaign budget-usage event");
   const adType = normalizeCampaignAdType(data.advertising_product_type);
-  // AMS V2: once budget tracking for this profile is switched to V2 polling, V1's budget-usage
-  // messages step aside so the two sources never overwrite each other.
+  const schema = adType === "SB" ? sbCampaignsSchema : adType === "SD" ? sdCampaignsSchema : campaignsSchema;
+  // AMS V2: once budget tracking for this profile is switched to V2 polling, V2 owns the
+  // in/out-of-budget state and its history. V2 polling has no usage percentage, so V1 still
+  // records the usage figures, never over a newer V2 update or a newer V1 message.
   const { managementOwnedByV2 } = require("../services/amsV2Guard.service");
-  if (await managementOwnedByV2({ configId: profile.configId, profileId: profile.profileId, adProduct: adType, at: timestamp })) return true;
+  if (await managementOwnedByV2({ configId: profile.configId, profileId: profile.profileId, adProduct: adType, at: timestamp })) {
+    await schema.updateMany({
+      configId: profile.configId, profileId: Number(profile.profileId),
+      campaignId: Number(data.budget_scope_id), reportDate: moment(timestamp).tz(profile.timezone || "UTC").format("YYYY-MM-DD"),
+      $and: [
+        { $or: [{ "budgetTracking.lastUpdated": { $lte: timestamp } }, { "budgetTracking.lastUpdated": { $exists: false } }] },
+        { $or: [{ "budgetTracking.usageUpdatedAt": { $lte: timestamp } }, { "budgetTracking.usageUpdatedAt": { $exists: false } }] },
+      ],
+    }, {
+      $set: {
+        "budgetTracking.estimatedSpend": Number((usage * budget / 100).toFixed(2)),
+        "budgetTracking.lastUsagePercentage": usage, "budgetTracking.usageUpdatedAt": timestamp,
+      },
+    });
+    return true;
+  }
   const isOutOfBudget = usage >= 100;
   await observeCampaignStatus({
     configId: profile.configId, profileId: profile.profileId,
     campaignId: data.budget_scope_id, adType, dimension: "IN_BUDGET",
     value: isOutOfBudget ? "OUT_OF_BUDGET" : "IN_BUDGET", timestamp
   });
-  const schema = adType === "SB" ? sbCampaignsSchema : adType === "SD" ? sdCampaignsSchema : campaignsSchema;
   // Budget availability is not Enabled/Paused or proof that ads are delivering.
   // Update tracking only; campaign configuration stays owned by campaign sync.
   await schema.updateMany({

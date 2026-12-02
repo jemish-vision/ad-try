@@ -87,10 +87,16 @@ run(async () => {
             if (!allowed) throw new Error("This profile has no ACTIVE, V2-allowed account mapping");
             const mapping = loadMapping("ads-performance-v1");
             if (!mapping?.confirmed) throw new Error("The ads-performance-v1 mapping is not confirmed");
-            const missing = contract === "performance" ? await missingCoverage(models, { configId, profileId }, dates) : [];
-            if (missing.length) {
-                console.log(`No published V2 data yet for: ${missing.join(", ")}`);
-                if (!flag("force")) throw new Error("Refusing to switch: those days would show no data. Wait for V2 to publish them, or add --force");
+            if (contract === "performance") {
+                const { missing, recent } = await missingCoverage(models, { configId, profileId }, dates, {
+                    adProducts, boundary, timezone: profile.timezone, now: new Date(),
+                });
+                const show = (list) => list.slice(0, 30).join(", ") + (list.length > 30 ? ` … and ${list.length - 30} more` : "");
+                if (recent.length) console.log(`Latest hours V2 has not published yet (normal; written when they arrive): ${show(recent)}`);
+                if (missing.length) {
+                    console.log(`Hours with V1 data but no published V2 data (${missing.length}): ${show(missing)}`);
+                    if (!flag("force")) throw new Error("Refusing to switch: those hours would show no data. Wait for V2 to publish them (check the worker and node scripts/ams-v2-status.js), or add --force");
+                }
             }
         }
 

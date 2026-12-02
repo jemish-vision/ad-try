@@ -9016,5 +9016,6 @@
   "Budget tracking source": "बजट ट्रैकिंग का स्रोत",
   "{{minutes}} min ago": "{{minutes}} मिनट पहले",
   "{{hours}} h ago": "{{hours}} घंटे पहले",
-  "{{days}} d ago": "{{days}} दिन पहले"
+  "{{days}} d ago": "{{days}} दिन पहले",
+  "Budget tracking from V2 (reports still use V1)": "बजट ट्रैकिंग V2 से (रिपोर्ट अभी भी V1 का उपयोग करती हैं)"
 }

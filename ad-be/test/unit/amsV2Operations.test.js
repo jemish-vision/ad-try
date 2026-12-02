@@ -53,7 +53,7 @@ test("the V2 health check warns on quarantine, rejections, stalled rebuilds, unk
         db: fakeDb({
             amsv2filetasks: [{ state: "PROCESSING", createdAt: minutesAgo(7 * 60) }, { state: "QUARANTINED", createdAt: minutesAgo(5) }],
             amsv2notifications: [{ state: "REJECTED", receivedAt: minutesAgo(60) }],
-            amsv2publications: [{ dirty: true, factsChangedAt: minutesAgo(180) }],
+            amsv2publications: [{ dirty: true, factsChangedAt: minutesAgo(180) }, { reportsPending: true, updatedAt: minutesAgo(45) }, { reportsPending: true, updatedAt: minutesAgo(2) }],
             amsv2subscriptions: [{ isCurrent: true, localState: "CREATE_UNKNOWN" }],
             amsv2accountmappings: [{ status: "ACTIVE", v2Allowed: true, lastManagementPollAt: minutesAgo(600), lastManagementPollError: null }],
         }),
@@ -64,6 +64,7 @@ test("the V2 health check warns on quarantine, rejections, stalled rebuilds, unk
     for (const text of ["file work waiting", "quarantined", "rejected notification", "report rebuild waiting", "unknown state", "polling"]) {
         assert.match(result.summary, new RegExp(text));
     }
+    assert.equal(result.details.pendingReportUpdates, 1, "only updates owed for more than 30 min count");
 });
 
 test("the pre-live and daily runners include the V2 check only when V2 is on", () => {
@@ -111,17 +112,21 @@ const sub = (dataset) => ({ dataset, status: "ACTIVE", subscriptionId: `sub-${da
 const own = (adProduct, metricContract, source) => ({ adProduct, metricContract, intervals: [{ from: new Date("2026-11-01T00:00:00Z"), to: null, source }] });
 
 test("V1 datasets are archived only once their V2 replacement owns the data", () => {
-    const subs = [sub("sp-traffic"), sub("sp-conversion"), sub("sb-traffic"), sub("budget-usage"), sub("ads-campaign-management-campaigns")];
+    const subs = [sub("sp-traffic"), sub("sp-conversion"), sub("sb-traffic"), sub("budget-usage"), sub("ads-campaign-management-campaigns"),
+        sub("adgroups"), sub("ads-campaign-management-targets")];
     const partial = planRetirement([own("SP", "performance", "V2")], subs, NOW);
     assert.deepEqual(partial.archivable.map((s) => s.dataset), ["sp-traffic", "sp-conversion"]);
-    assert.deepEqual(partial.blocked.map((b) => b.dataset), ["sb-traffic", "budget-usage", "ads-campaign-management-campaigns"]);
-    assert.match(partial.blocked[1].reason, /--contract management/);
+    assert.deepEqual(partial.blocked.map((b) => b.dataset), ["sb-traffic", "budget-usage", "ads-campaign-management-campaigns", "adgroups", "ads-campaign-management-targets"]);
+    assert.match(partial.blocked[1].reason, /usage percentage has no V2 replacement/);
 
     const all = planRetirement([
         own("SP", "performance", "V2"), own("SB", "performance", "V2"),
         own("SP", "management", "V2"), own("SB", "management", "V2"), own("SD", "management", "V2"),
     ], subs, NOW);
-    assert.equal(all.blocked.length, 0);
+    assert.deepEqual(all.archivable.map((s) => s.dataset), ["sp-traffic", "sp-conversion", "sb-traffic"]);
+    assert.deepEqual(all.blocked.map((b) => b.dataset), ["budget-usage", "ads-campaign-management-campaigns", "adgroups", "ads-campaign-management-targets"],
+        "budget usage, campaign, ad group and target feeds are never archived on ownership alone: V2 polling does not replace them");
+    assert.ok(all.blocked.every((b) => /no V2 replacement yet/.test(b.reason)));
 });
 
 test("a rollback to V1 makes the dataset not archivable again", () => {

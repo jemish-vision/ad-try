@@ -23,8 +23,10 @@ export function overallState(status) {
     const allowed = (status.accounts || []).some((a) => a.v2Allowed);
     const active = (status.subscriptions || []).some((s) => s.localState === "ACTIVE");
     if (!allowed || !active) return "not-connected";
-    const onV2 = (status.sources || []).some((s) => s.performance === "V2" || s.management === "V2");
-    return onV2 ? "live" : "shadow";
+    const sources = status.sources || [];
+    if (sources.some((s) => s.performance === "V2")) return "live";
+    if (sources.some((s) => s.management === "V2")) return "budget-v2";
+    return "shadow";
 }
 
 const STATE_TEXT = {
@@ -32,9 +34,10 @@ const STATE_TEXT = {
     "not-connected": "Not connected to V2 yet",
     shadow: "Collecting in shadow mode (reports still use V1)",
     live: "Live: some reports come from V2",
+    "budget-v2": "Budget tracking from V2 (reports still use V1)",
     unknown: "V2 status could not be loaded",
 };
-const STATE_COLOR = { off: "#64748b", "not-connected": "#64748b", shadow: "#2374F2", live: "#10b981", unknown: "#ef4444" };
+const STATE_COLOR = { off: "#64748b", "not-connected": "#64748b", shadow: "#2374F2", "budget-v2": "#0ea5e9", live: "#10b981", unknown: "#ef4444" };
 
 const AmsV2StatusPanel = ({ show, configId, profileId }) => {
     const { t } = useTranslation();

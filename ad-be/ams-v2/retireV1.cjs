@@ -5,9 +5,12 @@
  *
  * A V1 dataset may be archived only when its replacement owns the data from now on:
  *   - sp/sb/sd traffic and conversion -> V2 owns that ad product's performance hours (to-v2 done);
- *   - budget-usage and campaign/ad group/target management -> V2 polling owns budget and state
- *     tracking for SP, SB and SD (to-v2 --contract management done).
- * Anything else is kept and reported.
+ * budget-usage is always kept: V2 polling gives the in/out-of-budget state, but the budget usage
+ * percentage (near-limit alerts, recommendations, chatbot budget insights) still comes from it.
+ * The campaign, ad group and target management feeds are always kept: V2 polling reads campaign
+ * state and budget status only, while these feeds also keep ad group and target updates and the
+ * full campaign/ad group/target change records (bid data). They have no V2 replacement yet.
+ * Anything else is kept and reported too.
  */
 
 const { sourceAt } = require("./sourceOwnership.cjs");
@@ -17,7 +20,7 @@ const PERFORMANCE = {
     "sb-traffic": "SB", "sb-conversion": "SB",
     "sd-traffic": "SD", "sd-conversion": "SD",
 };
-const MANAGEMENT = new Set([
+const NO_REPLACEMENT_YET = new Set([
     "budget-usage", "campaigns", "adgroups", "targets",
     "ads-campaign-management-campaigns", "ads-campaign-management-adgroups", "ads-campaign-management-targets",
 ]);
@@ -37,10 +40,10 @@ function planRetirement(ownershipDocs, subscriptions, now = new Date()) {
             const adProduct = PERFORMANCE[sub.dataset];
             if (owner(adProduct, "performance") === "V2") archivable.push(sub);
             else blocked.push({ dataset: sub.dataset, reason: `${adProduct} performance is still read from V1 (run to-v2 first)` });
-        } else if (MANAGEMENT.has(sub.dataset)) {
-            const stillV1 = ["SP", "SB", "SD"].filter((p) => owner(p, "management") !== "V2");
-            if (!stillV1.length) archivable.push(sub);
-            else blocked.push({ dataset: sub.dataset, reason: `budget/state tracking is still V1 for ${stillV1.join(", ")} (run to-v2 --contract management first)` });
+        } else if (NO_REPLACEMENT_YET.has(sub.dataset)) {
+            blocked.push({ dataset: sub.dataset, reason: sub.dataset === "budget-usage"
+                ? "the budget usage percentage has no V2 replacement yet: keep this V1 feed"
+                : "campaign/ad group/target change records have no V2 replacement yet: keep this V1 feed" });
         } else {
             blocked.push({ dataset: sub.dataset, reason: "no V2 replacement is defined for this dataset" });
         }
@@ -48,4 +51,4 @@ function planRetirement(ownershipDocs, subscriptions, now = new Date()) {
     return { archivable, blocked };
 }
 
-module.exports = { planRetirement, PERFORMANCE, MANAGEMENT };
+module.exports = { planRetirement, PERFORMANCE, NO_REPLACEMENT_YET };

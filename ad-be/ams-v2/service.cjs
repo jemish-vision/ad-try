@@ -10,7 +10,7 @@
 
 const { captureOnce, runCapture } = require("./capture.cjs");
 const { processNextTask } = require("./processor.cjs");
-const { projectOnce } = require("./projection.cjs");
+const { projectOnce, retryPendingReports } = require("./projection.cjs");
 const { abandonStaleBuilds } = require("./generations.cjs");
 const { pollAllowedProfiles } = require("./management.cjs");
 const { createRouter } = require("./routing.cjs");
@@ -81,10 +81,18 @@ function createService(deps) {
             + (result.skipped ? `, ${result.skipped} skipped (ids too large for V1 fields)` : ""));
     }
 
+    // Only live mode updates the report collection (and keeps reportsPending marks).
+    const reportUpdater = config.mode === "live" ? afterPublish : null;
+    async function retryReports() {
+        const result = await retryPendingReports(models, { afterPublish: reportUpdater, log, ...(mappingFor ? { mappingFor } : {}) });
+        if (result.updated || result.failed) log(result.failed ? "warn" : "info", `pending report updates: ${result.updated} done, ${result.failed} failed`);
+        return result;
+    }
+
     async function projectAll(signal) {
         let total = 0;
         for (let round = 0; round < 50 && !signal?.aborted; round += 1) {
-            const result = await projectOnce(models, { owner, clock, log, afterPublish, ...(mappingFor ? { mappingFor } : {}) });
+            const result = await projectOnce(models, { owner, clock, log, afterPublish: reportUpdater, ...(mappingFor ? { mappingFor } : {}) });
             if (result.skipped) {
                 log("warn", `projector waiting: ${result.skipped}`);
                 break;
@@ -115,7 +123,10 @@ function createService(deps) {
         }
         if (files) summary.files = await drainFiles();
         summary.abandoned = await abandonStaleBuilds(models, clock());
-        if (project) summary.published = await projectAll();
+        if (project) {
+            summary.published = await projectAll();
+            summary.reportsRetried = (await retryReports()).updated;
+        }
         if (management) summary.management = await pollManagement();
         return summary;
     }
@@ -150,7 +161,7 @@ function createService(deps) {
                 await sleep(ms, signal);
             }
         })());
-        if (project) every(PROJECT_EVERY_MS, "projector", () => projectAll(signal));
+        if (project) every(PROJECT_EVERY_MS, "projector", async () => { await projectAll(signal); await retryReports(); });
         every(SWEEP_EVERY_MS, "sweeper", async () => {
             const abandoned = await abandonStaleBuilds(models, clock());
             if (abandoned) log("warn", `retired ${abandoned} stalled generation build(s)`);

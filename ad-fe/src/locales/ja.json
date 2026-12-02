@@ -9016,5 +9016,6 @@
   "Budget tracking source": "予算トラッキングのデータ元",
   "{{minutes}} min ago": "{{minutes}} 分前",
   "{{hours}} h ago": "{{hours}} 時間前",
-  "{{days}} d ago": "{{days}} 日前"
+  "{{days}} d ago": "{{days}} 日前",
+  "Budget tracking from V2 (reports still use V1)": "予算トラッキングはV2から（レポートは引き続きV1を使用）"
 }

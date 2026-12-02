@@ -61,6 +61,15 @@ test("shows not connected, switched off, and a load failure", async () => {
   expect(screen.queryByTestId("ams-v2-account")).toBeNull();
 });
 
+test("budget tracking alone on V2 is not shown as reports from V2", async () => {
+    const data = status({ sources: [{ adProduct: "SP", performance: "V1", management: "V2" }, { adProduct: "SB", performance: "V1", management: "V1" }] });
+    expect(overallState(data)).toBe("budget-v2");
+    ApiGetAmsV2Status.mockResolvedValue({ isSuccess: true, data });
+    render(<AmsV2StatusPanel show configId="cfg1" profileId={7} />);
+    await waitFor(() => expect(screen.getByTestId("ams-v2-state")).toHaveTextContent("Budget tracking from V2 (reports still use V1)"));
+    expect(screen.getByTestId("ams-v2-sources")).toHaveTextContent("SP V1 · SB V1");
+});
+
 test("does not call the API while the modal is closed", () => {
   render(<AmsV2StatusPanel show={false} configId="cfg1" profileId={7} />);
   expect(ApiGetAmsV2Status).not.toHaveBeenCalled();

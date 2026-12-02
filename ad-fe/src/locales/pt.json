@@ -9017,5 +9017,6 @@
   "Budget tracking source": "Origem do acompanhamento do orçamento",
   "{{minutes}} min ago": "há {{minutes}} min",
   "{{hours}} h ago": "há {{hours}} h",
-  "{{days}} d ago": "há {{days}} d"
+  "{{days}} d ago": "há {{days}} d",
+  "Budget tracking from V2 (reports still use V1)": "Acompanhamento de orçamento pelo V2 (os relatórios ainda usam o V1)"
 }

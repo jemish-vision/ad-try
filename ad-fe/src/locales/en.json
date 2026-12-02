@@ -9016,5 +9016,6 @@
   "Budget tracking source": "Budget tracking source",
   "{{minutes}} min ago": "{{minutes}} min ago",
   "{{hours}} h ago": "{{hours}} h ago",
-  "{{days}} d ago": "{{days}} d ago"
+  "{{days}} d ago": "{{days}} d ago",
+  "Budget tracking from V2 (reports still use V1)": "Budget tracking from V2 (reports still use V1)"
 }

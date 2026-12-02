@@ -296,6 +296,7 @@ async function readPublishedRows({ Publication, ReportRow }, partitionInput, { g
 
 module.exports = {
     LeaseLostError,
+    partitionOf,
     markPartitionsChanged,
     findDirtyPartitions,
     rebuildPartition,

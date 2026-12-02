@@ -190,3 +190,24 @@ test("after a switch the shadow comparison still uses V1's own rows, not the V2 
     const baseline = await loadV1Baseline(models, PARTITION);
     assert.deepEqual(baseline.map((r) => `${r.startTime}:${r.clicks}`).sort(), ["10:00:4", "11:00:6", "12:00:8"]);
 });
+
+test("an empty or partial published day does not count as covered for the hours V1 has", async () => {
+    const world = makeWorld();
+    const { models } = world;
+    const now = new Date("2026-11-30T23:00:00Z");
+    const check = (adProducts, boundary = new Date("2026-11-30T09:00:00Z")) => missingCoverage(models, PARTITION, [DATE], { adProducts, boundary, timezone: "UTC", now });
+    models.Hourly.docs.push(v1Row("08:00", 1), v1Row("10:00", 4), v1Row("11:00", 6), v1Row("10:00", 2, { type: "SB" }), v1Row("22:00", 3));
+
+    publish(models, []); // a generation with zero rows
+    assert.deepEqual(await check(["SP", "SB"]), {
+        missing: [`${DATE} SB 10:00`, `${DATE} SP 10:00`, `${DATE} SP 11:00`],
+        recent: [`${DATE} SP 22:00`],
+    }, "08:00 is before the boundary; 22:00 is within the last 3 hours");
+
+    publish(models, [["10:00", 4], ["11:00", 6]]); // SP only
+    assert.deepEqual((await check(["SP", "SB"])).missing, [`${DATE} SB 10:00`], "SB has V1 rows but no V2 rows");
+    assert.deepEqual((await check(["SP"])).missing, [], "switching SP alone is covered");
+
+    models.Hourly.docs.splice(0, models.Hourly.docs.length);
+    assert.deepEqual(await check(["SP", "SB"]), { missing: [], recent: [] }, "nothing to lose when V1 has no rows");
+});
