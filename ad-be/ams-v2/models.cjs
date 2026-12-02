@@ -13,4 +13,5 @@ module.exports = {
     amsV2Publication: require("../api-server/models/amsV2Publication.model"),
     amsV2SourceOwnership: require("../api-server/models/amsV2SourceOwnership.model"),
     amsV2ManagementObservation: require("../api-server/models/amsV2ManagementObservation.model"),
+    amsV2V1ShadowHourly: require("../api-server/models/amsV2V1ShadowHourly.model"),
 };

@@ -101,3 +101,34 @@ test("boundaries must be whole hours and sources must be V1 or V2", async () => 
     ]), /overlap/);
     assert.equal(store.docs.length, 0);
 });
+
+// ---------------------------------------------------------------- cached lookups for the write paths
+const { createOwnershipCache } = require("../../ams-v2/ownershipCache.cjs");
+
+test("the ownership cache answers V1 without any switch, follows switches after its refresh, and never guesses", async () => {
+    const store = makeStore();
+    let now = 0;
+    const cache = createOwnershipCache(store, { ttlMs: 60_000, clock: () => now });
+    const ask = (at) => cache.ownerOf({ ...SCOPE, at: T(at) });
+    assert.equal(await ask("2026-12-01T10:00:00Z"), "V1");
+    assert.equal(await cache.anyV2(), false);
+
+    await own.setSourceFrom(store, SCOPE, { boundary: T("2026-12-01T05:00:00Z"), source: "V2", expectedRevision: 0 });
+    assert.equal(await ask("2026-12-01T10:00:00Z"), "V1", "still the cached answer within a minute");
+    now += 61_000;
+    assert.equal(await ask("2026-12-01T10:00:00Z"), "V2");
+    assert.equal(await ask("2026-12-01T04:00:00Z"), "V1");
+    assert.equal(await cache.anyV2(), true);
+    assert.equal(await cache.ownerOf({ ...SCOPE, adProduct: "SB", at: T("2026-12-01T10:00:00Z") }), "V1");
+
+    // A failed refresh keeps the last known answer...
+    let down = false;
+    const flaky = { find: (...a) => (down ? { lean: async () => { throw new Error("db down"); } } : store.find(...a)) };
+    const known = createOwnershipCache(flaky, { ttlMs: 60_000, clock: () => now });
+    assert.equal(await known.ownerOf({ ...SCOPE, at: T("2026-12-01T10:00:00Z") }), "V2");
+    down = true;
+    now += 61_000;
+    assert.equal(await known.ownerOf({ ...SCOPE, at: T("2026-12-01T10:00:00Z") }), "V2");
+    // ...but with nothing loaded yet it refuses to answer.
+    await assert.rejects(createOwnershipCache(flaky).ownerOf({ ...SCOPE, at: T("2026-12-01T10:00:00Z") }), /Cannot read AMS source ownership/);
+});

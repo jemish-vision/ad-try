@@ -17,6 +17,8 @@ import SQSMessageSchema from "../api-server/models/sqsMessages.model.js";
 import { write_logs } from "../winston/ams/logger.js";
 import { ARN_MAP } from "../api-server/helper/amsArn.js";
 import realtimeBatch from "./realtimeBatch.cjs";
+import amsV2Models from "../ams-v2/models.cjs";
+import ownershipCacheModule from "../ams-v2/ownershipCache.cjs";
 
 // Message flow: poll SQS -> validate and prepare -> buffer -> save in MongoDB
 // -> delete from SQS. A message stays in SQS when preparation or saving fails.
@@ -41,6 +43,9 @@ const models = {
     hourly: keywordsHourlyPerformanceSchema,
     processed: processedSQSMessageSchema,
     staged: SQSMessageSchema,
+    // AMS V2 switch: hours a profile has moved to V2 are written to V1's side collection.
+    hourlyShadow: amsV2Models.amsV2V1ShadowHourly,
+    ownership: ownershipCacheModule.createOwnershipCache(amsV2Models.amsV2SourceOwnership),
 };
 const queueBuffers = new Map();
 let activeProfiles = new Map();

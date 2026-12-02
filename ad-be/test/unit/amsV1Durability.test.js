@@ -103,6 +103,8 @@ function controllerContext(models, extra = {}) {
     setInterval, clearInterval,
     process: { pid: 1, env: {} },
     keywordsHourlyPerformanceSchema: models.hourly,
+    // AMS V2 switch: a test may set models.owner = "V2" (and models.shadow) to route hours to V1's side collection.
+    amsV2SwitchState: () => ({ ownership: { ownerOf: async () => models.owner || "V1" }, shadow: models.shadow }),
     campaignsSchema: models.sp,
     sbCampaignsSchema: models.sb,
     sdCampaignsSchema: models.sd,
@@ -368,7 +370,7 @@ test("processAMSQueue quarantines unsupported datasets and, after 3 tries, unmat
 });
 
 const CONVERSION_FUNCTIONS = [
-  "refreshCampaignStreamingTotals", "stagedMessageKey", "markStagedStep", "validDate", "updateConversionData",
+  "refreshCampaignStreamingTotals", "stagedMessageKey", "markStagedStep", "validDate", "hourlyModelFor", "updateConversionData",
 ];
 
 function conversion(id, sales, units, conversions) {
@@ -433,7 +435,7 @@ test("conversion retries after a failed step finish cleanly and keep the newest 
 test("staged traffic retried after a crash is counted once", async () => {
   const models = makeModels();
   const { updateKeywordsHourlyData } = loadController([
-    "refreshCampaignStreamingTotals", "stagedMessageKey", "markStagedStep", "updateKeywordsHourlyData",
+    "refreshCampaignStreamingTotals", "stagedMessageKey", "markStagedStep", "hourlyModelFor", "updateKeywordsHourlyData",
   ], controllerContext(models));
 
   models.processed.injectFault({
@@ -486,4 +488,56 @@ test("a retried campaign management event does not store a second raw event row"
 
   assert.equal(rawEvents.docs.length, 1);
   assert.equal(models.processed.docs.find((doc) => doc.idempotencyId === "mgmt-1").state, "COMPLETED");
+});
+
+// ---------------------------------------------------------------- AMS V2 switch: V1 writes for V2-owned hours
+
+const ownedByV2From = (boundary) => ({
+  ownerOf: async ({ at }) => (at.getTime() >= Date.parse(boundary) ? "V2" : "V1"),
+});
+
+test("after a switch, V1 writes the hours V2 owns to its side collection and earlier hours as before", async () => {
+  const models = makeModels();
+  models.hourlyShadow = createFakeModel("amsv2v1shadowhourlies", { unique: [HOURLY_KEYS] });
+  models.ownership = ownedByV2From("2026-11-30T11:00:00Z");
+  await persistBatch([
+    trafficItem("before", { time_window_start: "2026-11-30T10:00:00Z" }),
+    trafficItem("after", { time_window_start: "2026-11-30T11:00:00Z", keyword_id: 701 }),
+  ], QUEUE, models);
+  assert.deepEqual(models.hourly.docs.map((d) => d.startTime), ["10:00"], "reports only get V1's hour before the switch");
+  assert.deepEqual(models.hourlyShadow.docs.map((d) => d.startTime), ["11:00"]);
+  assert.equal(models.hourlyShadow.docs[0].clicks, 10);
+});
+
+test("if V2 owns an hour but no side collection is set, the message is retried instead of written to reports", async () => {
+  const models = makeModels();
+  models.ownership = ownedByV2From("2026-11-30T00:00:00Z");
+  await assert.rejects(persistBatch([trafficItem("t-x")], QUEUE, models), /side collection/);
+  assert.equal(models.hourly.docs.length, 0);
+});
+
+test("if ownership cannot be read, the message is retried instead of guessed", async () => {
+  const models = makeModels();
+  models.hourlyShadow = createFakeModel("amsv2v1shadowhourlies");
+  models.ownership = { ownerOf: async () => { throw new Error("Cannot read AMS source ownership"); } };
+  await assert.rejects(persistBatch([trafficItem("t-y")], QUEUE, models), /Cannot read AMS source ownership/);
+  assert.equal(models.hourly.docs.length + models.hourlyShadow.docs.length, 0);
+});
+
+test("the staged queue handlers also send V2-owned hours to V1's side collection", async () => {
+  const models = makeModels();
+  models.owner = "V2";
+  models.shadow = createFakeModel("amsv2v1shadowhourlies", { unique: [HOURLY_KEYS] });
+  const { updateKeywordsHourlyData } = loadController([
+    "refreshCampaignStreamingTotals", "stagedMessageKey", "markStagedStep", "hourlyModelFor", "updateKeywordsHourlyData",
+  ], controllerContext(models));
+  await updateKeywordsHourlyData(trafficBody("k-v2"), PROFILE);
+  assert.equal(models.hourly.docs.length, 0);
+  assert.equal(models.shadow.docs.length, 1);
+
+  const { updateConversionData } = loadController(CONVERSION_FUNCTIONS, controllerContext(models));
+  await updateConversionData(conversion("c-v2", 10, 1, 1), PROFILE, { sentAt: new Date("2026-11-30T11:00:00Z") });
+  assert.equal(models.hourly.docs.length, 0);
+  assert.equal(models.shadow.docs.length, 1, "the conversion lands on the same hourly row");
+  assert.equal(models.shadow.docs[0].sales, 10);
 });

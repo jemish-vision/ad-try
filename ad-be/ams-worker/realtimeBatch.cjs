@@ -95,6 +95,8 @@ function trafficInstructions(body, profile) {
 
     return {
         campaignKind: type,
+        // UTC start of the hour, used to ask whether V1 or V2 owns it.
+        windowStart: moment(body.time_window_start, moment.ISO_8601, true).toDate(),
         hourly: {
             filter: hourlyFilter,
             inc: { impressions, clicks, spends: cost },
@@ -577,17 +579,42 @@ async function persistBatch(batch, queueUrl, models, _connection, options = {}) 
         (entry) => entry.item.kind === "traffic" && !entry.doc.hourlyApplied,
     );
     if (hourlyTargets.length > 0) {
-        const { failedErrors } = await applyHourlyTraffic(models.hourly, hourlyTargets.map((entry) => ({
-            key: entry.key,
-            ...entry.item.instructions.hourly,
-        })));
-        for (const [idx, err] of failedErrors.entries()) hourlyTargets[idx].error = hourlyTargets[idx].error || err;
-        await persistStepProgress(
-            models.processed,
-            hourlyTargets.filter((_, idx) => !failedErrors.has(idx)),
-            leaseOwner,
-            "hourlyApplied",
-        );
+        // Hours owned by V2 (after a profile was switched) go to V1's side collection, so reports
+        // never add V1 and V2 copies of the same hour. Without any switch everything is V1.
+        const groups = { V1: [], V2: [] };
+        for (const entry of hourlyTargets) {
+            let owner = "V1";
+            if (models.ownership) {
+                const { campaign, windowStart } = entry.item.instructions;
+                try {
+                    owner = await models.ownership.ownerOf({ configId: campaign.configId, profileId: campaign.profileId, adProduct: campaign.type, at: windowStart });
+                } catch (error) {
+                    entry.error = entry.error || error;
+                    continue;
+                }
+            }
+            groups[owner].push(entry);
+        }
+        if (groups.V2.length && !models.hourlyShadow) {
+            const error = new Error("V2 owns this hour but no V1 side collection is configured");
+            groups.V2.forEach((entry) => { entry.error = entry.error || error; });
+            groups.V2 = [];
+        }
+        for (const [owner, targets] of Object.entries(groups)) {
+            if (!targets.length) continue;
+            const model = owner === "V2" ? models.hourlyShadow : models.hourly;
+            const { failedErrors } = await applyHourlyTraffic(model, targets.map((entry) => ({
+                key: entry.key,
+                ...entry.item.instructions.hourly,
+            })));
+            for (const [idx, err] of failedErrors.entries()) targets[idx].error = targets[idx].error || err;
+            await persistStepProgress(
+                models.processed,
+                targets.filter((_, idx) => !failedErrors.has(idx)),
+                leaseOwner,
+                "hourlyApplied",
+            );
+        }
     }
 
     // 2. Campaign-day totals recalculated from the hourly rows (safe to repeat).

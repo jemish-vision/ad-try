@@ -9310,6 +9310,26 @@ async function processAMSQueue() {
   return messages.length;
 }
 
+// AMS V2 switch: which hourly collection the V1 staged handlers write an hour to. Hours a profile
+// has moved to V2 go to V1's side collection (reports read V2's rows for them). Loaded lazily;
+// with no switch configured every hour is V1, exactly as before.
+function amsV2SwitchState() {
+  if (!amsV2SwitchState.cache) {
+    const v2Models = require("../../ams-v2/models.cjs");
+    const { createOwnershipCache } = require("../../ams-v2/ownershipCache.cjs");
+    amsV2SwitchState.cache = {
+      ownership: createOwnershipCache(v2Models.amsV2SourceOwnership),
+      shadow: v2Models.amsV2V1ShadowHourly,
+    };
+  }
+  return amsV2SwitchState.cache;
+}
+
+async function hourlyModelFor(scope) {
+  const { ownership, shadow } = amsV2SwitchState();
+  return (await ownership.ownerOf(scope)) === "V2" ? shadow : keywordsHourlyPerformanceSchema;
+}
+
 // Recalculate one campaign-day's streaming totals from its hourly rows. Safe to repeat;
 // it never goes through the campaign models' findOneAndUpdate metrics hook.
 async function refreshCampaignStreamingTotals(target) {
@@ -9383,7 +9403,13 @@ async function updateKeywordsHourlyData(data, profile, meta = {}) {
 
   try {
     if (!leaseDoc?.hourlyApplied) {
-      const { failedErrors } = await applyHourlyTraffic(keywordsHourlyPerformanceSchema, [
+      const hourlyModel = await hourlyModelFor({
+        configId: profile.configId,
+        profileId: profile.profileId,
+        adProduct: instructions.campaign.type,
+        at: instructions.windowStart,
+      });
+      const { failedErrors } = await applyHourlyTraffic(hourlyModel, [
         { key: idempotencyKey, ...instructions.hourly },
       ]);
       if (failedErrors.size) throw [...failedErrors.values()][0];
@@ -9471,7 +9497,13 @@ async function updateConversionData(data, profile, meta = {}) {
 
   try {
     if (!leaseDoc?.conversionApplied) {
-      await applyHourlyConversion(keywordsHourlyPerformanceSchema, {
+      const hourlyModel = await hourlyModelFor({
+        configId: profile.configId,
+        profileId: profile.profileId,
+        adProduct: type,
+        at: moment(data.time_window_start).toDate(),
+      });
+      await applyHourlyConversion(hourlyModel, {
         filter: hourlyFilter,
         set: {
           marketplaceId: data.marketplace_id,
