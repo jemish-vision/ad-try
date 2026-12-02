@@ -41,11 +41,10 @@ const models = {
     sb: sbCampaignsSchema,
     sd: sdCampaignsSchema,
     hourly: keywordsHourlyPerformanceSchema,
-    processed: processedSQSMessageSchema,
-    staged: SQSMessageSchema,
-    // AMS V2 switch: hours a profile has moved to V2 are written to V1's side collection.
     hourlyShadow: amsV2Models.amsV2V1ShadowHourly,
     ownership: ownershipCacheModule.createOwnershipCache(amsV2Models.amsV2SourceOwnership),
+    processed: processedSQSMessageSchema,
+    staged: SQSMessageSchema,
 };
 const queueBuffers = new Map();
 let activeProfiles = new Map();

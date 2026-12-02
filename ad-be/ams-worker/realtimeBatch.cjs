@@ -95,8 +95,6 @@ function trafficInstructions(body, profile) {
 
     return {
         campaignKind: type,
-        // UTC start of the hour, used to ask whether V1 or V2 owns it.
-        windowStart: moment(body.time_window_start, moment.ISO_8601, true).toDate(),
         hourly: {
             filter: hourlyFilter,
             inc: { impressions, clicks, spends: cost },
@@ -212,8 +210,9 @@ async function runBulkWithPartialTracking(model, ops, { ignoreDuplicate = false 
         return { succeededIndexes: new Set(), failedErrors: new Map() };
     }
     try {
-        await model.bulkWrite(ops, { ordered: false });
+        const result = await model.bulkWrite(ops, { ordered: false });
         return {
+            matchedCount: result?.matchedCount,
             succeededIndexes: new Set(ops.map((_, index) => index)),
             failedErrors: new Map(),
         };
@@ -333,18 +332,30 @@ async function applyHourlyTraffic(hourlyModel, writes) {
         opIndexes.push(index);
         ops.push({
             updateOne: {
-                filter: { _id: ids.get(identity), streamMessageIds: { $ne: write.key } },
+                filter: { _id: ids.get(identity), streamMessageIds: { $ne: write.key }, v1TransferPending: { $ne: true }, source: { $ne: "AMS_V2" } },
                 update: {
-                    $inc: write.inc,
-                    $set: write.set,
+                    $inc: { ...write.inc, v1WriteRevision: 1 },
+                    $set: { ...write.set },
                     $push: { streamMessageIds: { $each: [write.key] } },
                 },
             },
         });
     });
-    // A non-match means this message id is already on the row: it was applied before.
     const applied = await runBulkWithPartialTracking(hourlyModel, ops);
     for (const [opIndex, error] of applied.failedErrors.entries()) failedErrors.set(opIndexes[opIndex], error);
+    // A row can be frozen or removed by a transfer between resolving it and writing.
+    // Only a persisted message id proves that an unmatched operation is safe to acknowledge.
+    if (applied.matchedCount !== ops.length && applied.succeededIndexes.size) {
+        const targets = await execQuery(hourlyModel.find({ _id: { $in: ops.map((op) => op.updateOne.filter._id) } }, { _id: 1, streamMessageIds: 1 }));
+        const recorded = new Map(targets.map((row) => [String(row._id), new Set(row.streamMessageIds || [])]));
+        for (const opIndex of applied.succeededIndexes) {
+            const index = opIndexes[opIndex];
+            const id = ops[opIndex].updateOne.filter._id;
+            if (!recorded.get(String(id))?.has(writes[index].key)) {
+                failedErrors.set(index, new Error("Hourly row moved while applying traffic; retry"));
+            }
+        }
+    }
     return { failedErrors };
 }
 
@@ -362,21 +373,26 @@ async function applyHourlyConversion(hourlyModel, { filter, set, version }) {
     );
     if (failed.has(identity)) throw failed.get(identity);
 
-    if (!version) {
-        await hourlyModel.updateOne({ _id: ids.get(identity) }, { $set: set });
-        return { applied: true };
-    }
+    const id = ids.get(identity);
     const result = await hourlyModel.updateOne(
         {
-            _id: ids.get(identity),
-            $or: [
+            _id: id,
+            v1TransferPending: { $ne: true },
+            source: { $ne: "AMS_V2" },
+            ...(version ? { $or: [
                 { conversionUpdatedAt: { $exists: false } },
                 { conversionUpdatedAt: null },
                 { conversionUpdatedAt: { $lte: version } },
-            ],
+            ] } : {}),
         },
-        { $set: { ...set, conversionUpdatedAt: version } },
+        { $set: version ? { ...set, conversionUpdatedAt: version } : set, $inc: { v1WriteRevision: 1 } },
     );
+    if (result?.matchedCount === 0) {
+        const current = await execQuery(hourlyModel.findOne({ _id: id }));
+        if (!current || current.v1TransferPending || current.source === "AMS_V2") {
+            throw new Error("Hourly row moved while applying conversions; retry");
+        }
+    }
     return { applied: result?.matchedCount !== 0 };
 }
 
@@ -575,51 +591,46 @@ async function persistBatch(batch, queueUrl, models, _connection, options = {}) 
     }
 
     // 1. Hourly traffic rows first: they are the source of every traffic total.
-    const hourlyTargets = leasedEntries.filter(
-        (entry) => entry.item.kind === "traffic" && !entry.doc.hourlyApplied,
-    );
-    if (hourlyTargets.length > 0) {
-        // Hours owned by V2 (after a profile was switched) go to V1's side collection, so reports
-        // never add V1 and V2 copies of the same hour. Without any switch everything is V1.
-        const groups = { V1: [], V2: [] };
-        for (const entry of hourlyTargets) {
-            let owner = "V1";
-            if (models.ownership) {
-                const { campaign, windowStart } = entry.item.instructions;
-                try {
-                    owner = await models.ownership.ownerOf({ configId: campaign.configId, profileId: campaign.profileId, adProduct: campaign.type, at: windowStart });
-                } catch (error) {
-                    entry.error = entry.error || error;
-                    continue;
-                }
-            }
-            groups[owner].push(entry);
+    const hourlyGroups = new Map();
+    for (const entry of leasedEntries) {
+        if (entry.item.kind !== "traffic" || entry.doc.campaignApplied) continue;
+        const { configId, profileId, type } = entry.item.instructions.campaign;
+        try {
+            const owner = models.ownership ? await models.ownership.ownerOf({
+                configId, profileId, adProduct: type, at: moment(entry.item.body.time_window_start).toDate(),
+            }) : "V1";
+            const hourlyModel = owner === "V2" ? models.hourlyShadow : models.hourly;
+            if (!hourlyModel) throw new Error("V2 owns this hour but V1's side collection is unavailable");
+            entry.hourlyOwner = owner;
+            if (entry.doc.hourlyApplied) continue;
+            if (!hourlyGroups.has(hourlyModel)) hourlyGroups.set(hourlyModel, []);
+            hourlyGroups.get(hourlyModel).push(entry);
+        } catch (error) {
+            entry.error = error;
         }
-        if (groups.V2.length && !models.hourlyShadow) {
-            const error = new Error("V2 owns this hour but no V1 side collection is configured");
-            groups.V2.forEach((entry) => { entry.error = entry.error || error; });
-            groups.V2 = [];
-        }
-        for (const [owner, targets] of Object.entries(groups)) {
-            if (!targets.length) continue;
-            const model = owner === "V2" ? models.hourlyShadow : models.hourly;
-            const { failedErrors } = await applyHourlyTraffic(model, targets.map((entry) => ({
-                key: entry.key,
-                ...entry.item.instructions.hourly,
-            })));
-            for (const [idx, err] of failedErrors.entries()) targets[idx].error = targets[idx].error || err;
-            await persistStepProgress(
-                models.processed,
-                targets.filter((_, idx) => !failedErrors.has(idx)),
-                leaseOwner,
-                "hourlyApplied",
-            );
-        }
+    }
+    for (const [hourlyModel, hourlyTargets] of hourlyGroups) {
+        const { failedErrors } = await applyHourlyTraffic(hourlyModel, hourlyTargets.map((entry) => ({
+            key: entry.key,
+            ...entry.item.instructions.hourly,
+        })));
+        for (const [idx, err] of failedErrors.entries()) hourlyTargets[idx].error = hourlyTargets[idx].error || err;
+        await persistStepProgress(
+            models.processed,
+            hourlyTargets.filter((_, idx) => !failedErrors.has(idx)),
+            leaseOwner,
+            "hourlyApplied",
+        );
     }
 
     // 2. Campaign-day totals recalculated from the hourly rows (safe to repeat).
+    const shadowTargets = leasedEntries.filter(
+        (entry) => entry.hourlyOwner === "V2" && entry.doc.hourlyApplied && !entry.doc.campaignApplied && !entry.error,
+    );
+    // Shadow traffic is preserved for rollback. The active report collection owns campaign totals.
+    if (shadowTargets.length) await persistStepProgress(models.processed, shadowTargets, leaseOwner, "campaignApplied");
     const campaignTargets = leasedEntries.filter(
-        (entry) => entry.item.kind === "traffic" && entry.doc.hourlyApplied && !entry.doc.campaignApplied,
+        (entry) => entry.hourlyOwner === "V1" && entry.doc.hourlyApplied && !entry.doc.campaignApplied && !entry.error,
     );
     if (campaignTargets.length > 0) {
         const { failed } = await recomputeCampaignTotals(
