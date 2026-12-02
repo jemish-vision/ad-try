@@ -178,6 +178,34 @@ async function reconcile({ Subscription }, api, { realm, now = new Date() }) {
     return report;
 }
 
+/**
+ * Record a subscription that already exists at Amazon (for example created during the local
+ * shadow run) in this database, without calling Amazon. Use when moving the V2 worker to the live
+ * server, so live does not create a second subscription.
+ */
+async function adoptSubscription({ Subscription, AccountMapping }, { realm, advertiserAccountId, remoteSubscriptionId, datasetId = DEFAULT_DATASET, now = new Date() }) {
+    if (!remoteSubscriptionId) throw new Error("--remote-id (Amazon's streamSubscriptionId) is required");
+    const mapping = await allowedMapping(AccountMapping, advertiserAccountId, realm);
+    const identity = { realm: realm.realm, advertiserAccountId, datasetId, "destination.bucketArn": realm.bucketArn, isCurrent: true };
+    const existing = await Subscription.findOne(identity).lean();
+    if (existing) {
+        if (existing.remoteSubscriptionId === remoteSubscriptionId) return { status: "EXISTS", subscription: existing };
+        throw new Error(`A current subscription record already exists (${existing._id}, remote ${existing.remoteSubscriptionId || "none"})`);
+    }
+    const subscription = await Subscription.create({
+        realm: realm.realm,
+        advertiserAccountId,
+        datasetId,
+        destination: { bucketArn: realm.bucketArn, queueArn: realm.queueArn },
+        remoteSubscriptionId,
+        localState: "ACTIVE",
+        isCurrent: true,
+        grantConfigId: mapping.grantConfigId,
+        lastReconciledAt: now,
+    });
+    return { status: "ADOPTED", subscription };
+}
+
 /** Ask Amazon to delete (archive) one V2 subscription by its local record id. */
 async function archiveSubscription({ Subscription }, api, { realm, id, now = new Date() }) {
     const record = await Subscription.findOne({ _id: id }).lean();
@@ -193,4 +221,4 @@ async function archiveSubscription({ Subscription }, api, { realm, id, now = new
     return { status: "FAILED", response };
 }
 
-module.exports = { DEFAULT_DATASET, createRequestBody, readCreateResponse, createSubscription, reconcile, archiveSubscription, remoteItems };
+module.exports = { DEFAULT_DATASET, createRequestBody, readCreateResponse, createSubscription, adoptSubscription, reconcile, archiveSubscription, remoteItems };

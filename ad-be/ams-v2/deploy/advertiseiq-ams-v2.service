@@ -1,0 +1,25 @@
+# AMS V2 worker as a systemd service (live server).
+# Copy to /etc/systemd/system/advertiseiq-ams-v2.service and replace the <...> values.
+# The worker reads .env from WorkingDirectory (the backend root folder), like the other services.
+
+[Unit]
+Description=AdvertiseIQ AMS V2 worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<service user, the same as the existing backend services>
+WorkingDirectory=<absolute path of the backend root folder>
+ExecStart=<absolute path of node, e.g. /usr/bin/node> ams-v2/worker.js
+Restart=on-failure
+RestartSec=15
+# SIGTERM lets the worker finish or hand back its current file; force-stop after 90 s.
+KillSignal=SIGTERM
+TimeoutStopSec=90
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=advertiseiq-ams-v2
+
+[Install]
+WantedBy=multi-user.target

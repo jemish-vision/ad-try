@@ -166,3 +166,15 @@ test("mapping refuses ids that are not Global Accounts and profiles that do not 
     assert.equal(await setAllowed(store, { advertiserAccountId: ACCOUNT }, false), 1);
     assert.equal(store.AccountMapping.docs[0].v2Allowed, false);
 });
+
+test("an existing Amazon subscription can be recorded in another database without calling Amazon", async () => {
+    const store = makeStore();
+    const adopted = await subs.adoptSubscription(store, { realm: REALM, advertiserAccountId: ACCOUNT, remoteSubscriptionId: "sub-local" });
+    assert.equal(adopted.status, "ADOPTED");
+    assert.equal(store.Subscription.docs[0].localState, "ACTIVE");
+    assert.equal((await subs.adoptSubscription(store, { realm: REALM, advertiserAccountId: ACCOUNT, remoteSubscriptionId: "sub-local" })).status, "EXISTS");
+    await assert.rejects(subs.adoptSubscription(store, { realm: REALM, advertiserAccountId: ACCOUNT, remoteSubscriptionId: "sub-other" }), /already exists/);
+    const api = fakeApi([]);
+    assert.equal((await subs.createSubscription(store, api, { realm: REALM, advertiserAccountId: ACCOUNT })).status, "EXISTS");
+    assert.equal(api.calls.length, 0);
+});

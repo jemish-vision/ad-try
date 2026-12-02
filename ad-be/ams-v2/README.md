@@ -1,70 +1,58 @@
 # AMS V2
 
-New Amazon Marketing Stream V2 pipeline. It runs alongside V1 and writes only to its own `amsv2*` collections; V1 collections are never changed by it.
+Amazon Marketing Stream V2 pipeline. It runs alongside V1 and writes only to its own `amsv2*` collections; V1 data, reports, automation and alerts are never changed by it.
 
-Status: settings, preflight, storage models, index migration, the fact writer, report generations and the source switch exist. The SQS reader, file decoder, projector and subscription management come in later phases. Nothing here runs on its own yet. Step-by-step commands: `scripts/AMS_V2_RUNBOOK.md`.
+**Step-by-step commands (local shadow run and live deployment): `scripts/AMS_V2_RUNBOOK.md`.**
 
-## Settings
+## How data flows
 
-`config.cjs` reads the `AMS_V2_*` variables and refuses to start a V2 service when a listed realm is incomplete or inconsistent (wrong region for the realm, queue URL and ARN naming different queues, a V1 queue used by mistake, ...). While `AMS_V2_ENABLED=false`, incomplete realms do not block anything.
-
-| Variable | Meaning |
-|---|---|
-| `AMS_V2_ENABLED` | Master switch for V2 services |
-| `AMS_V2_MODE` | `shadow` (V2 data is collected and compared only) or `live` |
-| `AMS_V2_REALMS` | Realms the V2 reader handles: any of `NA,EU,FE` |
-| `AMS_V2_CONCURRENCY` | Files processed at once (1–32) |
-| `AMS_V2_VISIBILITY_SECONDS` | Must equal the stack's queue visibility timeout |
-| `AMS_V2_AUTOMATION_ENABLED` | May V2 data drive bid/budget changes (must be `false` in shadow) |
-| `AMS_V2_CUSTOMER_ALERTS_ENABLED` | May V2 data trigger customer alerts (must be `false` in shadow) |
-| `AMS_V2_<REALM>_REGION`, `_BUCKET_ARN`, `_QUEUE_URL`, `_QUEUE_ARN`, `_DLQ_URL` | From that realm's CloudFormation outputs |
-| `AMS_V2_AWS_ACCESS_KEY_ID`, `AMS_V2_AWS_SECRET_ACCESS_KEY` | Optional; without them the server's own AWS identity is used |
-
-The Ads API host per realm comes from the existing `ROOT_LINK`, `EU_ROOT_LINK` and `FE_ROOT_LINK`.
-
-## Scripts
-
-Run from the backend root folder:
-
-```bash
-node scripts/ams-v2-preflight.js                    # read-only AWS checks for every realm
-node scripts/ams-v2-preflight.js --read-sample      # also read one delivered file (S3 + KMS decrypt)
-node scripts/ams-v2-preflight.js --check-v1-denied  # confirm the V2 keys cannot reach V1 queues
-node scripts/ams-v2-migrate.js                      # dry run: which V2 indexes exist or are missing
-node scripts/ams-v2-migrate.js --apply              # create missing V2 indexes, then verify
-node --test test/unit/amsV2Config.test.js test/unit/amsV2Storage.test.js test/unit/amsV2FactStore.test.js test/unit/amsV2Generations.test.js test/unit/amsV2SourceOwnership.test.js   # V2 unit tests
+```text
+Amazon -> S3 Parquet files (one bucket per realm: NA, EU, FE)
+       -> SQS notification -> capture.cjs: save raw notification + one file task per file, then delete the message
+       -> processor.cjs: read the file by ranges (parquetSource.cjs), check it against the confirmed
+          column mapping (mapping.cjs), route rows to allowed profiles (routing.cjs), decode (decoder.cjs),
+          store the newest version of each record (factStore.cjs), mark the profile-days changed
+       -> projection.cjs + generations.cjs: rebuild each changed profile-day into a new generation of
+          hourly/daily report rows and publish it in one step
+       -> compare.cjs: V1 vs V2 per campaign-hour (shadow comparison)
+Amazon Ads API -> management.cjs: campaign state and budget observations (V2 has no budget stream)
 ```
 
-The preflight never receives, deletes or writes messages or files. The migration only creates missing V2 indexes; it never drops anything and stops if an index exists with a different definition.
+`worker.js` runs all of it (via `service.cjs`); `scan.cjs` rebuilds file tasks by listing a bucket.
 
-## Stores
+## Modules
 
-| Collection | Holds |
+| File | Role |
 |---|---|
-| `amsv2accountmappings` | Global Account → permitted config/profile, the owning authorization, and the per-advertiser V2 switch (`v2Allowed`) |
-| `amsv2subscriptions` | V2 subscriptions: remote id and status, local state, owner, destination |
-| `amsv2notifications` | Each SQS notification as received (raw text), for replay |
-| `amsv2filetasks` | Durable inbox: one task per delivered S3 object version |
-| `amsv2facts` | Newest version of every Amazon record (or its deletion tombstone), per profile |
-| `amsv2factconflicts` | Same-version records with different content, kept for investigation |
-| `amsv2generations` | One rebuild of a profile's report rows for one date |
-| `amsv2reportrows` | Hourly and daily report rows, tied to a generation |
-| `amsv2publications` | Which generation readers use, per profile and date |
-| `amsv2sourceownerships` | Which source (V1 or V2) owns each time interval, per profile and ad product |
-| `amsv2managementobservations` | Polled budget and campaign/ad group/target state |
-
-Identities and numbers (`keys.cjs`):
-
-- **Fact identity** = hash of dataset + Global Account + all dimension columns, nulls included (`factKey`). It is stored per AdvertiseIQ configuration and profile: the unique key is (configId, profileId, factKey), so two customers connected to the same advertiser never share or overwrite records.
-- **Versions** (64-bit) are kept as exact text and compared as 20-digit zero-padded strings.
-- **Money and metrics** are Decimal128 built from text, never from JavaScript floats.
+| `config.cjs` | Reads and checks the `AMS_V2_*` settings; a V2 service refuses to start on any inconsistency |
+| `db.cjs`, `cli.cjs` | Database connection for V2 (no automatic collection or index creation), script helpers |
+| `models.cjs`, `indexPlan.cjs` | The eleven `amsv2*` models; index comparison and the startup index check |
+| `keys.cjs`, `decimal.cjs` | Record identity over all dimensions, exact 64-bit versions, exact decimals |
+| `notifications.cjs`, `inbox.cjs`, `capture.cjs`, `scan.cjs` | Phase 5: SQS capture and the durable inbox |
+| `parquetSource.cjs`, `mapping.cjs`, `routing.cjs`, `decoder.cjs`, `processor.cjs` | Phase 7: reading and decoding files |
+| `factStore.cjs` | Newest-version-wins fact writes, safe on standalone MongoDB |
+| `generations.cjs`, `projection.cjs`, `sourceOwnership.cjs` | Phase 8: report generations, publishing, V1/V2 switch per hour |
+| `accounts.cjs`, `subscriptions.cjs`, `adsApi.cjs` | Phase 4: Global Account mapping and V2 subscriptions |
+| `management.cjs` | Phase 9: campaign state and budget polling |
+| `compare.cjs` | Shadow comparison |
+| `service.cjs`, `worker.js` | The V2 worker service |
+| `datasets/` | Confirmed column mapping per dataset (see `datasets/README.md`) |
+| `deploy/advertiseiq-ams-v2.service` | systemd unit for the live server |
 
 ## Recovery without transactions (standalone MongoDB)
 
-Every step is one of: a write that is safe to repeat, or a single-document switch. A crash anywhere leaves either the old state or a state the next attempt finishes.
+Every step is either a write that is safe to repeat or a single-document switch, so a crash anywhere leaves the old state or a state the next attempt finishes:
 
-1. **Capture.** Save the notification (unique on queue + SQS message id), then one file task per object (unique on bucket/key/version), then delete the SQS message. A crash before the delete means SQS redelivers and both saves are no-ops.
-2. **Process a file** (`factStore.cjs`). Lease the task (`leaseOwner`, `leaseUntil`, renewed while working). For each row and each profile it maps to, one conditional update per fact, filtered on (configId, profileId, factKey): apply only if the incoming version is newer than the stored one (`versionKey` comparison in the filter), or insert if absent (a duplicate-key error on a concurrent insert is retried as an update). Replaying a file changes nothing. Mark the task `DONE` last; a dead worker's lease expires and the file is simply processed again.
-3. **Build a generation** (`generations.cjs`). Create a `BUILDING` generation with a lease, write its report rows, then mark it `COMPLETE`. Readers never see it until step 4. A builder that dies leaves an unpublished generation that is abandoned.
-4. **Publish.** One update of the publication pointer, guarded by `fence`. A slower or stale publisher matches nothing. The previous generation stays until it is marked superseded and expires.
-5. **Choose the source** (`sourceOwnership.cjs`). Readers ask source ownership which source owns each hour; no document means V1. Changes are compare-and-set on `revision`, and intervals never overlap, so V1 and V2 copies are never added together.
+1. **Capture.** Notification saved (unique on queue + message id), then one task per file (unique on bucket/key), then the SQS message is deleted. A crash before the delete means SQS delivers again and the saves are no-ops. Unusable messages are kept and not deleted, so they reach the dead-letter queue.
+2. **Process a file.** The task is leased and the lease renewed; facts are written with one conditional upsert each, filtered on (configId, profileId, factKey) and "stored version older"; the days are marked changed after the facts are stored; the task is marked done last. A dead worker's file is simply processed again.
+3. **Build a generation.** A leased BUILDING generation is written in full and marked COMPLETE; readers never see it before step 4.
+4. **Publish.** One fenced update of the publication pointer; an older or slower generation can never replace a newer one.
+5. **Choose the source.** Each hour is owned by exactly one source (V1 by default), so V1 and V2 copies are never added together.
+
+## Tests
+
+```bash
+node --test test/unit/amsV2Config.test.js test/unit/amsV2Storage.test.js test/unit/amsV2FactStore.test.js test/unit/amsV2Generations.test.js test/unit/amsV2SourceOwnership.test.js test/unit/amsV2Capture.test.js test/unit/amsV2Decoder.test.js test/unit/amsV2Projection.test.js test/unit/amsV2Subscriptions.test.js test/unit/amsV2Management.test.js test/unit/amsV2EndToEnd.test.js
+```
+
+They need no database, AWS or Amazon: in-memory stand-ins enforce the same unique indexes, and real Parquet files are generated with `hyparquet-writer`.

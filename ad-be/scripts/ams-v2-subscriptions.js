@@ -6,6 +6,7 @@
  *   node scripts/ams-v2-subscriptions.js create  --account amzn1.ads-account.g.XXX --realm EU [--dataset ads-performance-v1] [--apply]
  *   node scripts/ams-v2-subscriptions.js query   --realm EU --config <configId>      (Amazon's raw list)
  *   node scripts/ams-v2-subscriptions.js reconcile --realm EU
+ *   node scripts/ams-v2-subscriptions.js adopt   --account amzn1.ads-account.g.XXX --realm EU --remote-id <streamSubscriptionId>   (record an existing one; no Amazon call)
  *   node scripts/ams-v2-subscriptions.js archive --realm EU --id <local record id> [--apply]
  *
  * create and archive are dry runs unless --apply is given. Calls to Amazon need Redis and the
@@ -55,6 +56,9 @@ run(async () => {
             if (result.response) console.log(`Amazon answered HTTP ${result.response.status}:\n${show(result.response.data)}`);
             console.log(`Record: ${show({ id: result.subscription?._id, localState: result.subscription?.localState, remoteSubscriptionId: result.subscription?.remoteSubscriptionId, lastError: result.subscription?.lastError })}`);
             if (result.status === "UNKNOWN") console.log("\nThe outcome is unknown. Do NOT create again: run reconcile first.");
+        } else if (cmd === "adopt") {
+            const result = await subs.adoptSubscription(store, { realm: realmOf(), advertiserAccountId: arg("account"), remoteSubscriptionId: arg("remote-id"), datasetId: arg("dataset", subs.DEFAULT_DATASET) });
+            console.log(`${result.status}: record ${result.subscription._id} for remote ${result.subscription.remoteSubscriptionId}`);
         } else if (cmd === "query") {
             const realm = realmOf();
             const response = await api().querySubscriptions(realm, arg("config"), {});
@@ -72,7 +76,7 @@ run(async () => {
             const result = await subs.archiveSubscription(store, api(), { realm, id });
             console.log(`Result: ${result.status}\nAmazon answered HTTP ${result.response.status}:\n${show(result.response.data)}`);
         } else {
-            console.log("Commands: list | create | query | reconcile | archive  (see the top of this file)");
+            console.log("Commands: list | create | adopt | query | reconcile | archive  (see the top of this file)");
         }
     } finally {
         await db.disconnect();
