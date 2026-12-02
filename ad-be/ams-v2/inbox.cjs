@@ -173,7 +173,7 @@ async function failTask({ FileTask }, task, owner, error, { now = new Date(), pe
 /** Put quarantined/failed tasks back in the queue (after the cause has been fixed). */
 async function requeueTasks({ FileTask }, filter) {
     const result = await FileTask.updateMany(
-        { ...filter, state: { $in: ["QUARANTINED", "FAILED"] } },
+        { state: { $in: ["QUARANTINED", "FAILED"] }, ...filter },
         { $set: { state: "PENDING", attempts: 0, nextAttemptAt: null, lastError: null, leaseOwner: null, leaseUntil: null } },
     );
     return result.modifiedCount ?? result.matchedCount ?? 0;

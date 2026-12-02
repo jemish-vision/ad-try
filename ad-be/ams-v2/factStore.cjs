@@ -65,6 +65,7 @@ function buildFact(record, { sourceTaskKey = null, now = new Date(), retentionDa
         tombstone: keys.isTombstone(metrics),
         reportDate: record.reportDate,
         reportHour: record.reportHour ?? null,
+        reportStartTime: record.reportStartTime ?? null,
         adProduct: record.adProduct ?? null,
         sourceTaskKey,
         appliedAt: now,

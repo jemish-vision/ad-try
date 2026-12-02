@@ -14,6 +14,7 @@ const amsV2ReportRowSchema = new mongoose.Schema(
     reportDate: { type: String, required: true },
     grain: { type: String, enum: ["HOURLY", "DAILY"], required: true },
     reportHour: { type: Number, default: null }, // 0-23 for HOURLY
+    startTime: { type: String, default: null }, // local "HH:mm" for HOURLY, as V1 stores it
     adProduct: { type: String, enum: ["SP", "SB", "SD"], required: true },
     // Report identity (campaignId, adGroupId, targetId, placement, ...) as strings.
     dimensions: { type: mongoose.Schema.Types.Mixed, required: true },

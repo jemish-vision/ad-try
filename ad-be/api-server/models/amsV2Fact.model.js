@@ -27,6 +27,7 @@ const amsV2FactSchema = new mongoose.Schema(
     // Where the record belongs in reports; filled by the dataset decoder.
     reportDate: { type: String, required: true }, // YYYY-MM-DD in the profile's reporting timezone
     reportHour: { type: Number, default: null }, // 0-23, null for daily-only records
+    reportStartTime: { type: String, default: null }, // local "HH:mm" (e.g. "15:30" in India), as V1 stores it
     adProduct: { type: String, default: null }, // SP | SB | SD
     sourceTaskKey: { type: String, default: null },
     appliedAt: { type: Date, default: Date.now },
