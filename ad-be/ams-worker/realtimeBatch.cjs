@@ -95,6 +95,7 @@ function trafficInstructions(body, profile) {
 
     return {
         campaignKind: type,
+        windowStart: start.toDate(),
         hourly: {
             filter: hourlyFilter,
             inc: { impressions, clicks, spends: cost },
@@ -597,7 +598,7 @@ async function persistBatch(batch, queueUrl, models, _connection, options = {}) 
         const { configId, profileId, type } = entry.item.instructions.campaign;
         try {
             const owner = models.ownership ? await models.ownership.ownerOf({
-                configId, profileId, adProduct: type, at: moment(entry.item.body.time_window_start).toDate(),
+                configId, profileId, adProduct: type, at: entry.item.instructions.windowStart,
             }) : "V1";
             const hourlyModel = owner === "V2" ? models.hourlyShadow : models.hourly;
             if (!hourlyModel) throw new Error("V2 owns this hour but V1's side collection is unavailable");

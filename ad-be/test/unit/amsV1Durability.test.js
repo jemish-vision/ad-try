@@ -8,6 +8,7 @@ const mongoose = require("mongoose");
 const moment = require("moment-timezone");
 
 const realtimeBatch = require("../../ams-worker/realtimeBatch.cjs");
+const { createOwnershipCache } = require("../../ams-v2/ownershipCache.cjs");
 const { createFakeModel } = require("../helpers/fakeMongoModel");
 
 const { persistBatch, trafficInstructions, recomputeCampaignTotals } = realtimeBatch;
@@ -103,8 +104,10 @@ function controllerContext(models, extra = {}) {
     setInterval, clearInterval,
     process: { pid: 1, env: {} },
     keywordsHourlyPerformanceSchema: models.hourly,
-    // AMS V2 switch: a test may set models.owner = "V2" (and models.shadow) to route hours to V1's side collection.
-    amsV2SwitchState: () => ({ ownership: { ownerOf: async () => models.owner || "V1" }, shadow: models.shadow }),
+    amsV2SwitchState: () => ({
+      ownership: models.ownership || createOwnershipCache(createFakeModel("sourceOwnership")),
+      shadow: models.shadow,
+    }),
     campaignsSchema: models.sp,
     sbCampaignsSchema: models.sb,
     sdCampaignsSchema: models.sd,
@@ -526,20 +529,31 @@ test("if ownership cannot be read, the message is retried instead of guessed", a
   assert.equal(models.hourly.docs.length + models.hourlyShadow.docs.length, 0);
 });
 
-test("the staged queue handlers also send V2-owned hours to V1's side collection", async () => {
+test("staged traffic and conversion use the ownership of each hour around cutover", async () => {
   const models = makeModels();
-  models.owner = "V2";
+  const ownershipStore = createFakeModel("sourceOwnership");
+  await ownershipStore.create({
+    configId: PROFILE.configId,
+    profileId: PROFILE.profileId,
+    adProduct: "SP",
+    metricContract: "performance",
+    intervals: [{ from: new Date("2026-11-30T11:00:00Z"), to: null, source: "V2" }],
+  });
+  models.ownership = createOwnershipCache(ownershipStore);
   models.shadow = createFakeModel("amsv2v1shadowhourlies", { unique: [HOURLY_KEYS] });
   const { updateKeywordsHourlyData } = loadController([
     "refreshCampaignStreamingTotals", "stagedMessageKey", "markStagedStep", "hourlyModelFor", "updateKeywordsHourlyData",
   ], controllerContext(models));
-  await updateKeywordsHourlyData(trafficBody("k-v2"), PROFILE);
-  assert.equal(models.hourly.docs.length, 0);
-  assert.equal(models.shadow.docs.length, 1);
+  await updateKeywordsHourlyData(trafficBody("k-v1"), PROFILE);
+  const boundary = "2026-11-30T16:30:00+05:30";
+  await updateKeywordsHourlyData(trafficBody("k-v2", { time_window_start: boundary }), PROFILE);
+  assert.deepEqual(models.hourly.docs.map(({ startTime, clicks }) => [startTime, clicks]), [["10:00", 10]]);
+  assert.deepEqual(models.shadow.docs.map(({ startTime, clicks }) => [startTime, clicks]), [["11:00", 10]]);
 
   const { updateConversionData } = loadController(CONVERSION_FUNCTIONS, controllerContext(models));
-  await updateConversionData(conversion("c-v2", 10, 1, 1), PROFILE, { sentAt: new Date("2026-11-30T11:00:00Z") });
-  assert.equal(models.hourly.docs.length, 0);
+  await updateConversionData({ ...conversion("c-v2", 10, 1, 1), time_window_start: boundary }, PROFILE,
+    { sentAt: new Date("2026-11-30T12:00:00Z") });
+  assert.equal(models.hourly.docs.length, 1);
   assert.equal(models.shadow.docs.length, 1, "the conversion lands on the same hourly row");
   assert.equal(models.shadow.docs[0].sales, 10);
 });
