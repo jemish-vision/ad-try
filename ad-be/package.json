@@ -4,7 +4,7 @@
   "description": "",
   "main": "api-server/index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test \"unittest/**/*.test.js\" \"test/unit/**/*.test.js\" \"test/health/**/*.test.js\" test/queues/biweeklyAndReportWriter.test.js test/queues/hourlyDataConsolidation.test.js test/queues/jobId.test.js test/queues/producers.test.js test/queues/ruleActionExecution.test.js test/queues/rulesWorker.test.js test/queues/services.test.js test/queues/spApi.test.js test/queues/syncWorker.test.js",
     "start-api": "nodemon --no-warnings api-server/index.js 2>> logs/api-error.log",
     "start-worker": "nodemon --no-warnings worker-service/index.js 2>> logs/cron-error.log",
     "start-worker-fast": "nodemon worker-service/worker-fast.js",
@@ -32,10 +32,19 @@
     "test-queues": "node --test test/queues/*.test.js",
     "shadow-verify": "node scripts/run-shadow-dryrun-verification.js",
     "monitor-queues": "node scripts/monitor-queues.js",
-    "test-ams": "node --test test/unit/amsV1Durability.test.js",
-    "test-ams-v2": "node --test test/unit/amsV2Config.test.js test/unit/amsV2Storage.test.js",
-    "ams-v2-preflight": "node scripts/ams-v2-preflight.js",
-    "ams-v2-migrate": "node scripts/ams-v2-migrate.js"
+    "test:unit": "node --test \"test/unit/**/*.test.js\"",
+    "test:queue": "node --test \"test/unit/queue/**/*.test.js\"",
+    "test:health": "node --test \"test/health/**/*.test.js\"",
+    "health:prelive": "node monitoring/runPreLive.js",
+    "health:daily": "node monitoring/runDaily.js",
+    "audit:live": "node unittest/live-health-audit.js",
+    "test:unittest": "node --test \"unittest/**/*.test.js\"",
+    "drain:redis": "node unittest/drain-redis-staging.js",
+    "predeploy": "npm test",
+    "test:redis-integration": "node --test test/queues/distributed.integration.test.js",
+    "test:db-integration": "node --test test/queues/shadowDryRun.test.js",
+    "test:root": "node --test \"test/*.test.js\"",
+    "test:all": "node --test \"test/unit/**/*.test.js\" \"test/*.test.js\""
   },
   "repository": {
     "type": "git",
