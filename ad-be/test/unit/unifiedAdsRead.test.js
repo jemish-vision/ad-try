@@ -362,6 +362,27 @@ test("SP campaigns: audience adjustments without an exact ID or a legacy-valid p
     assert.deepEqual([result.status, result.fieldDiffs], ["fail", { unmappedAudienceAdjustments: 1 }]);
 });
 
+test("regression: an audience ID already rounded by JSON parsing is rejected, never stored as another ID (reviewer finding)", () => {
+    // The response text carries an ID beyond 2^53-1 as a number; plain JSON.parse rounds it before the mapper sees it.
+    const parsed = JSON.parse('[{"audienceId":9007199254740993,"percentage":25}]');
+    assert.equal(String(parsed[0].audienceId), "9007199254740992", "why: String() of the parsed number is a different ID");
+    const r = u.toShopperCohortBidding(parsed);
+    assert.deepEqual([r.cohorts, r.rejected], [[], 1]);
+    assert.equal(audienceTwin(parsed).unifiedAudienceAdjustmentsRejected, 1);
+
+    // Exact text is kept as is; a number only as a safe positive integer.
+    for (const [value, expected] of [["9007199254740993", "9007199254740993"], ["900719925474099312", "900719925474099312"], ["amzn1.audience.42", "amzn1.audience.42"],
+        ["007", "007"], [12345, "12345"], [Number.MAX_SAFE_INTEGER, "9007199254740991"]]) {
+        assert.equal(u.audienceIdText(value), expected, JSON.stringify(value));
+    }
+    for (const value of [2 ** 53, 9007199254740993, 1e21, 12.5, 0, -1, NaN, Infinity, "", " ", " 5", "5 ", true, null, undefined, {}, [5]]) {
+        assert.equal(u.audienceIdText(value), undefined, String(value));
+    }
+    // An unsafe ID next to valid ones: the valid ones map, the unsafe one is counted, so the sync stops the batch.
+    const mixed = u.toShopperCohortBidding([{ audienceId: "1", percentage: 10 }, { audienceId: 2 ** 53 + 2, percentage: 20 }, { audienceId: 3, percentage: 30 }]);
+    assert.deepEqual([mixed.cohorts.map((c) => c.audienceSegments[0].audienceId), mixed.rejected], [["1", "3"], 1]);
+});
+
 test("SP campaigns parity: audience adjustments compare by audience ID and percentage, as a set, plus the modifier the sync derives", () => {
     const twin = audienceTwin([{ audienceId: "111", percentage: 30 }, { audienceId: "222", percentage: 50 }]);
     // Same audiences and percentages; legacy's (deprecated) audienceSegmentType is ignored.

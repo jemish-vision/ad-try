@@ -1,8 +1,22 @@
 # Amazon API migration: test runs and live-check list
 
-Rounds 2–12, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is commit `6aab6a6`; round 8 is commit `891cf11`; round 9 is commit `c834a17`; round 10 is commit `7dae81e`; round 11 is commits `6dffaaf`, `942a0f5`, `82dc6e1`, `6a386d5` and `29df541`; the user's commit `44e9fea` followed; round 12 is commits `1f5e4dc`, `6de7636`, `53ba19a` and the docs commit after them. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
+Rounds 2–12, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is commit `6aab6a6`; round 8 is commit `891cf11`; round 9 is commit `c834a17`; round 10 is commit `7dae81e`; round 11 is commits `6dffaaf`, `942a0f5`, `82dc6e1`, `6a386d5` and `29df541`; the user's commit `44e9fea` followed; round 12 is commits `1f5e4dc`, `6de7636`, `53ba19a` and `7e8907c`; the round 12 review fixes are the next commit. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
 
 Runtime: Node `v22.23.5`, `node:test`. Commands run from `ad-be/`.
+
+## 00000000. Round 12 review fixes
+
+**Live result reported by the reviewer** (read-only; evidence kept outside this repository): SP campaigns matched 50/50 and 119/119 on two profiles; SD product ads matched 126/126 through scoped listings and 264/264 including 8 resolved through the legacy SD read. That profile still depends on the legacy read, so the pass does not close legacy retirement. The reviewer's combined local run passed 328/329; the one failure was a test that starts a child process, which the reviewer's runner blocked (its four CLI scenarios gave the expected exit codes when run directly).
+
+**Fix 1: blank report values became 0.** A whitespace-only `campaign.budgetAmount` passed the v1 download adapter (`Number("  ")` is 0), and the real importer normalizer stored a budget of 0. `isNumberValue` in `adsReportRouter.service.js` now accepts only a finite JSON number or a plain decimal string (`^-?\d+(\.\d+)?$`); blanks, whitespace, surrounding spaces, hex, exponent and `Infinity` strings are refused for the budget and for every required and optional metric. Regression: `adsReportingV1SpCampaigns.test.js` "a blank or whitespace-only budget or metric is refused" (11 budget values, 4 values for each of the 5 required metric fields; plain decimal strings still accepted; the normalizer's blank-to-0 behaviour shown as the reason).
+
+**Fix 2: a rounded audience ID was accepted.** An audience ID sent as a number beyond 2^53-1 is rounded by `JSON.parse`, and `String()` of it gave a different ID. `audienceIdText` in `unifiedAdsRead.service.js` keeps string IDs exactly as sent (no trimming) and accepts a number only as a safe positive integer; anything else is rejected, so the SP campaign page stops. Regressions: `unifiedAdsRead.test.js` (the rounded literal `9007199254740993`, exact strings kept, unsafe, fractional, zero, negative, blank and padded values rejected, valid entries next to an unsafe one) and `unifiedReadSwitch.test.js` (a page parsed from response text with that literal: the pager throws and the real `processSPCampaigns` writes nothing).
+
+Mutations: restoring either previous check, accepting unsafe numbers, accepting padded audience IDs, or trimming report strings before the check: each fails at least one new test (5 of 5).
+
+Focused command (as in round 12): **332 tests, 332 pass, 0 fail, 0 cancelled.** Deployment suite: **895 tests, 884 pass, 5 fail, 6 cancelled** (round 12: 892; the 3 new tests pass; the 5 failing files are the baseline ones). `node --check` and `git diff --check`: clean.
+
+The round 12 test and fixture files the reviewer listed as untracked are tracked on this branch (commits `1f5e4dc` and `53ba19a`): `test/unit/financeOrderDifferences.test.js`, `test/unit/adsReportingV1SpCampaigns.test.js`, `test/fixtures/reportingV1/sp-campaigns.v1-report.json`, `sp-campaigns.importer-rows.seller.json`, `sp-campaigns.importer-rows.vendor.json`.
 
 ## 0000000. Round 12 (audience bidding, SD identity fallback, Reporting v1 sp-campaigns, Finance differences)
 

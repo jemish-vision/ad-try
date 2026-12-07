@@ -167,6 +167,35 @@ test("sp-campaigns importer guards: other ad products, other currencies, repeate
     }
 });
 
+test("regression: a blank or whitespace-only budget or metric is refused, never imported as 0 (reviewer finding)", async () => {
+    fixture.fillOpenItems("sp-campaigns");
+    try {
+        // What the real importer normalizer does with a whitespace-only budget: Number("  ") is 0, so it would store 0.
+        const seller = v1.parseReportJson(readFixture("sp-campaigns.importer-rows.seller.json"))[0];
+        const ctx = { importRunId: "run", entity: "campaign", configId: "cfg", profileId: 7, accountType: "seller" };
+        assert.equal(normalizeReportRow({ ...seller, campaignBudgetAmount: "  " }, ctx).campaignBudgetAmount, 0, "why: the normalizer turns blank into 0");
+
+        const refuses = (field, value, pattern) => assert.rejects(importSynthetic("seller", { edit: (rows) => { rows[0][field] = value; return rows; } }), pattern,
+            `${field} = ${JSON.stringify(value)}`);
+        for (const value of [" ", "   ", "\t", "\n", " 25.00", "25.00 ", "0x19", "1e3", "Infinity", "-", "."]) {
+            await refuses("campaign.budgetAmount", value, /Row 0: campaignBudgetAmount is not a number/);
+        }
+        // Required metrics, one per source field, including the ones the seller and vendor columns share.
+        for (const [field, column] of [["metric.impressions", "impressions"], ["metric.clicks", "clicks"], ["metric.totalCost", "(cost|spend)"],
+            ["metric.purchases", "purchases7d"], ["metric.sales", "sales7d"]]) {
+            for (const value of [" ", "\t", "0x10", "1e2"]) {
+                await refuses(field, value, new RegExp(`Row 0: ${column} is missing or not a number`));
+            }
+        }
+        // Plain decimal strings and JSON numbers are still accepted, unchanged.
+        const text = await importSynthetic("seller", { edit: (rows) => { rows[0]["campaign.budgetAmount"] = "25.50"; rows[0]["metric.sales"] = "74.97"; rows[1]["metric.clicks"] = -0; return rows; } });
+        const row = v1.parseReportJson(text)[0];
+        assert.deepEqual([row.campaignBudgetAmount, row.sales7d], ["25.50", "74.97"]);
+    } finally {
+        fixture.restore();
+    }
+});
+
 test("reviewer comparison: --partial compares the verified sp-campaigns columns and never reports a pass", (t) => {
     const { spawnSync } = require("node:child_process");
     const os = require("node:os");
