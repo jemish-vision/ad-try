@@ -190,29 +190,73 @@ test("enablement is refused while any requirement or field is unresolved or unso
         entry.field = "impressions";
         assert.deepEqual(defs.readyForV1(sd, "seller").missing, ["impressions"], "not a v1 field name");
         entry.field = "fixture.impressions";
+        // Several sources: every one must be documented.
+        entry.source = [fixture.FIXTURE_SOURCE, "https://github.com/amzn/ads-advanced-tools-docs"];
+        assert.deepEqual(defs.readyForV1(sd, "seller").missing, ["impressions"], "one undocumented source in a list");
+        entry.source = [];
+        assert.deepEqual(defs.readyForV1(sd, "seller").missing, ["impressions"], "an empty source list");
+        entry.source = [fixture.FIXTURE_SOURCE, "spec:AmazonAdsAPIALLMerged_prod_3p.json#/components/schemas/Report"];
+        assert.equal(defs.readyForV1(sd, "seller").ready, true);
+        // An entry is claimed only for the ad products it was checked for.
+        entry.adProducts = ["SPONSORED_PRODUCTS"];
+        assert.deepEqual(defs.readyForV1(sd, "seller").missing, ["impressions"], "checked for another ad product");
+        delete entry.adProducts;
+        assert.deepEqual(defs.readyForV1(sd, "seller").missing, ["impressions"], "no ad product stated");
+        entry.adProducts = ["SPONSORED_DISPLAY"];
+        // Companion fields ("Required fields") must be v1 field names.
+        entry.requires = ["budgetCurrency"];
+        assert.deepEqual(defs.readyForV1(sd, "seller").missing, ["impressions"], "a companion that is not a v1 field name");
+        entry.requires = "budgetCurrency.value";
+        assert.deepEqual(defs.readyForV1(sd, "seller").missing, ["impressions"], "companions must be a list");
+        entry.requires = ["budgetCurrency.value"];
+        assert.equal(defs.readyForV1(sd, "seller").ready, true);
+        assert.ok(defs.v1ReportPlan(sd, "seller").fields.includes("budgetCurrency.value"), "a companion is requested with the report");
         // Attribution: SD's unsuffixed sales is 14d in this fixture, so a 7d field does not map it.
-        defs.V1_FLOW_FIELDS["sd-adgroups"].sales.attributionWindow = "7d";
+        defs.V1_FLOW_FIELDS["sd-adgroups"].sales.attributionWindow = { seller: "7d", vendor: "7d" };
         assert.deepEqual(defs.readyForV1(sd, "seller").missing, ["sales"]);
+        defs.V1_FLOW_FIELDS["sd-adgroups"].sales.attributionWindow = "14d";
+        assert.deepEqual(defs.readyForV1(sd, "seller").missing, ["sales"], "the window is stated per account type");
+        defs.V1_FLOW_FIELDS["sd-adgroups"].sales.attributionWindow = { vendor: "14d" };
+        assert.deepEqual(defs.readyForV1(sd, "seller").missing, ["sales"], "a vendor window says nothing about sellers");
         delete defs.V1_FLOW_FIELDS["sd-adgroups"].sales.attributionWindow;
         assert.deepEqual(defs.readyForV1(sd, "seller").missing, ["sales"], "an attributed column needs a stated window");
+        defs.V1_FLOW_FIELDS["sd-adgroups"].sales.attributionWindow = { seller: "14d" };
+        // The resolved ad product filter must select exactly this flow's product.
+        const filter = defs.V1_RESOLVED["sd-adgroups:adProduct"].value.filter;
+        for (const [change, undo] of [
+            [() => { filter.on.values = ["SPONSORED_PRODUCTS"]; }, () => { filter.on.values = ["SPONSORED_DISPLAY"]; }],
+            [() => { filter.on.values = ["SPONSORED_DISPLAY", "SPONSORED_BRANDS"]; }, () => { filter.on.values = ["SPONSORED_DISPLAY"]; }],
+            [() => { filter.on.not = true; }, () => { filter.on.not = false; }],
+            [() => { filter.on.comparisonOperator = "IN"; }, () => { filter.on.comparisonOperator = "EQUALS"; }],
+        ]) {
+            change();
+            assert.throws(() => defs.v1ReportPlan(sd, "seller"), /does not select exactly SPONSORED_DISPLAY/);
+            undo();
+        }
+        assert.ok(defs.v1ReportPlan(sd, "seller"));
+        // A resolved row check must name a v1 field (and a profile field, when it reads the profile).
+        const currency = defs.V1_RESOLVED["sd-adgroups:currency"];
+        for (const value of [{ currencyOfView: null, rowField: "budgetCurrency" }, { currencyOfView: null, profileField: "currencyCode" },
+            { currencyOfView: null, rowField: "budgetCurrency.value", profileField: 3 }]) {
+            currency.value = value;
+            assert.throws(() => defs.v1ReportPlan(sd, "seller"), /resolved row check has no valid field\/profileField/, JSON.stringify(value));
+        }
+        currency.value = { currencyOfView: null, rowField: "budgetCurrency.value", profileField: "currencyCode" };
+        assert.deepEqual(defs.v1ReportPlan(sd, "seller").rowChecks, [{ field: "budgetCurrency.value", profileField: "currencyCode" }]);
     } finally {
         fixture.restore();
     }
-    // Seller and vendor read different SP columns (7d vs 14d): a seller-only mapping leaves vendors on v3.
-    const sp = defs.FLOWS.find((f) => f.id === "sp-campaigns");
-    fixture.applyFixtureMapping(["sp-campaigns"], { accountType: "seller" });
-    try {
-        assert.equal(defs.readyForV1(sp, "seller").ready, true);
-        assert.deepEqual(defs.readyForV1(sp, "vendor").missing, ["purchases14d", "sales14d"]);
-        assert.ok(!defs.requirementsFor(sp, "seller").includes("v3Attribution"), "SP columns carry their window in the name");
-        assert.ok(defs.requirementsFor(defs.FLOWS.find((f) => f.id === "sb-campaigns"), "seller").includes("v3Attribution"));
-    } finally {
-        fixture.restore();
-    }
-    // This checkout: nothing mapped, nothing resolved, every flow on v3 for both account types.
+    assert.ok(!defs.requirementsFor(defs.FLOWS.find((f) => f.id === "sp-campaigns"), "seller").includes("v3Attribution"), "SP columns carry their window in the name");
+    assert.ok(defs.requirementsFor(defs.FLOWS.find((f) => f.id === "sb-campaigns"), "seller").includes("v3Attribution"));
+    // This checkout: no flow is mapped for both account types; sp-campaigns is the only flow with documented entries.
     for (const status of defs.flowStatus({ ADS_REPORTING_V1_FLOWS: defs.FLOWS.map((f) => f.id).join(",") })) {
         assert.equal(status.mapped, false, status.id);
-        assert.ok(status.requirements.length >= 5, status.id);
+        if (status.id === "sp-campaigns") {
+            assert.deepEqual(status.unmapped, ["campaignStatus"]);
+            assert.deepEqual(status.requirements, ["account", "dayBoundary"]);
+        } else {
+            assert.ok(status.requirements.length >= 5, status.id);
+        }
     }
 });
 

@@ -170,7 +170,7 @@ test("ADS_REPORTING_V1_FLOWS defaults to v3 and cannot move a flow that is not f
     assert.equal(enabled.provider, "v3");
     assert.match(enabled.reason, /not fully mapped: .*campaignStatus/);
     assert.equal(defs.reportingProviderFor("nope", "seller", { ADS_REPORTING_V1_FLOWS: "nope" }).provider, "v3");
-    // Every flow is still unmapped in this checkout (V1_FIELDS is empty), so nothing is wired to v1.
+    // No flow is fully mapped in this checkout (sp-campaigns has documented entries but open items), so nothing is wired to v1.
     const status = defs.flowStatus({ ADS_REPORTING_V1_FLOWS: "sp-campaigns" });
     assert.equal(status.length, 16);
     assert.equal(status.filter((s) => s.mapped).length, 0);

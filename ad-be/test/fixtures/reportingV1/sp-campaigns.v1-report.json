@@ -1,0 +1,44 @@
+[
+  {
+    "date.value": "2026-11-01",
+    "adProduct.value": "SPONSORED_PRODUCTS",
+    "budgetCurrency.value": "USD",
+    "campaign.id": "283417665102837",
+    "campaign.name": "Synthetic SP campaign A",
+    "fixture.campaignStatus": "ENABLED",
+    "campaign.budgetAmount": "25.00",
+    "metric.impressions": 1200,
+    "metric.clicks": 31,
+    "metric.totalCost": 18.62,
+    "metric.purchases": 3,
+    "metric.sales": 74.97
+  },
+  {
+    "date.value": "2026-11-02",
+    "adProduct.value": "SPONSORED_PRODUCTS",
+    "budgetCurrency.value": "USD",
+    "campaign.id": "283417665102837",
+    "campaign.name": "Synthetic SP campaign A",
+    "fixture.campaignStatus": "ENABLED",
+    "campaign.budgetAmount": "25.00",
+    "metric.impressions": 0,
+    "metric.clicks": 0,
+    "metric.totalCost": 0,
+    "metric.purchases": 0,
+    "metric.sales": 0
+  },
+  {
+    "date.value": "2026-11-01",
+    "adProduct.value": "SPONSORED_PRODUCTS",
+    "budgetCurrency.value": "USD",
+    "campaign.id": "283417665102838",
+    "campaign.name": "Synthetic SP campaign B",
+    "fixture.campaignStatus": "PAUSED",
+    "campaign.budgetAmount": "10.00",
+    "metric.impressions": 640,
+    "metric.clicks": 9,
+    "metric.totalCost": 7.2,
+    "metric.purchases": 1,
+    "metric.sales": 19.99
+  }
+]

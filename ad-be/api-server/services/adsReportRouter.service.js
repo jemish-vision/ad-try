@@ -71,6 +71,7 @@ async function createReport(route, v3) {
     }
     const currencyOfView = plan.currencyOfView === "profile" ? route.account?.currencyCode : undefined;
     if (plan.currencyOfView === "profile" && !currencyOfView) throw new ReportingV1Error(`${flow.id}: the profile has no currencyCode`);
+    rowCheckValues(plan, route.account); // a report whose rows could never be checked is not requested
     const report = await v1.createReport({ ...v1Call(route), [plan.account.accountType]: String(accountId),
         fields: plan.fields, filter: plan.filter, startDate: route.startDate, endDate: route.endDate, format: "GZIP_JSON", currencyOfView });
     const response = { status: 200, data: { reportId: report.reportId, status: v1.recordStatusOf(report), startDate: route.startDate, endDate: route.endDate,
@@ -135,11 +136,25 @@ function importerRowJson(row, idColumns, index) {
     }).join(",")}}`;
 }
 
+/** The value each of the plan's row checks expects: a fixed value, or a field of the stored profile (which must exist). */
+function rowCheckValues(plan, account) {
+    return plan.rowChecks.map((check) => {
+        const expected = check.profileField !== undefined ? readField(account, check.profileField) : check.equals;
+        if (expected === undefined || expected === null || expected === "") {
+            throw new ReportingV1Error(`${plan.flowId}: the profile has no ${check.profileField || "value"} to check ${check.field} against`);
+        }
+        return { field: check.field, expected: String(expected) };
+    });
+}
+
+const isNumberValue = (value) => value !== null && value !== "" && typeof value !== "boolean" && typeof value !== "object" && Number.isFinite(Number(value));
+
 /**
  * Write a completed v1 report to `filePath` as the v3-shaped JSON array the importers read. The field list the
  * report was created with must contain every field the current plan reads; nothing is written that the plan
- * does not map. Any failure (a part, a missing field, a malformed ID or date) throws, and the caller's temporary
- * file is discarded with it, so a partial report is never imported.
+ * does not map. Any failure (a part, a missing field, a malformed ID or date, a row outside the flow's ad
+ * product or the profile's currency, a repeated row key) throws, and the caller's temporary file is discarded
+ * with it, so a partial report is never imported.
  */
 async function writeImporterFile({ route, report, call, filePath, http }) {
     const flow = flowOf(route.flowId);
@@ -152,6 +167,8 @@ async function writeImporterFile({ route, report, call, filePath, http }) {
     // accounts. Either on a field the importer reads would import incomplete numbers, so the report is refused.
     const blocking = (report.warnings || []).filter((w) => plan.fields.includes(w?.field) && (w.warningCodes || []).some((code) => code !== "PENDING_DEPRECATION"));
     if (blocking.length) throw new ReportingV1Error(`Report ${report.reportId} has incomplete fields: ${blocking.map((w) => `${w.field} (${w.warningCodes.join("/")})`).join(", ")}`);
+    const checks = rowCheckValues(plan, route.account);
+    const seenKeys = new Set();
     const out = await fs.promises.open(filePath, "w");
     try {
         let written = 0;
@@ -159,15 +176,34 @@ async function writeImporterFile({ route, report, call, filePath, http }) {
         await v1.downloadReport({ http, report,
             refresh: () => v1.retrieveReport({ ...call, reportId: report.reportId }),
             onRows: async (rows) => {
+                rows.forEach((row, i) => {
+                    for (const { field, expected } of checks) {
+                        const value = row?.[field];
+                        if (value === undefined || value === null || String(value) !== expected) {
+                            throw new ReportingV1Error(`Row ${written + i}: ${field} is ${JSON.stringify(value ?? null)}, expected ${JSON.stringify(expected)}`);
+                        }
+                    }
+                });
                 const mapped = v1.toImporterRows(rows, plan.fieldMap);
                 if (!mapped.length) return;
                 mapped.forEach((row, i) => {
                     for (const column of plan.requiredMetrics) {
                         const value = row[column];
-                        if (value === null || value === "" || typeof value === "boolean" || typeof value === "object" || !Number.isFinite(Number(value))) {
+                        if (!isNumberValue(value)) {
                             throw new ReportingV1Error(`Row ${written + i}: ${column} is missing or not a number (${JSON.stringify(value)}); a missing metric is never imported as 0`);
                         }
                     }
+                    for (const column of plan.optionalMetrics) {
+                        const value = row[column];
+                        if (value !== null && !isNumberValue(value)) throw new ReportingV1Error(`Row ${written + i}: ${column} is not a number (${JSON.stringify(value)})`);
+                    }
+                    for (const column of plan.notNull) {
+                        if (row[column] === null) throw new ReportingV1Error(`Row ${written + i}: ${column} is null; the importer would store it over the existing value`);
+                    }
+                    // The importers upsert on these columns: a repeated key would overwrite a row with another.
+                    const key = JSON.stringify(plan.keyColumns.map((c) => (row[c] === null || row[c] === undefined ? null : String(row[c]))));
+                    if (seenKeys.has(key)) throw new ReportingV1Error(`Row ${written + i}: repeats ${plan.keyColumns.join("/")} ${key}; the report is not one row per key`);
+                    seenKeys.add(key);
                 });
                 await out.write(mapped.map((row, i) => `${written + i ? "," : ""}${importerRowJson(row, plan.idColumns, written + i)}`).join(""));
                 written += mapped.length;
