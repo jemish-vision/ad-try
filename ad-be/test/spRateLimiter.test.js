@@ -34,6 +34,8 @@ describe("Amazon rate → enforced window", () => {
       ["GET", "/catalog/2022-04-01/items", { points: 2, duration: 1 }],
       ["GET", "/catalog/2020-12-01/items/B0X0000001", { points: 2, duration: 1 }],
       ["POST", "/products/fees/v0/items/B0X0000001/feesEstimate", { points: 1, duration: 1 }],
+      ["POST", "/products/fees/v0/feesEstimate", { points: 1, duration: 2 }],
+      ["GET", "/finances/2024-06-19/transactions", { points: 1, duration: 2 }],
       ["GET", "/products/pricing/v0/items/B0X0000001/offers", { points: 1, duration: 2 }],
       ["POST", "/batches/products/pricing/v0/itemOffers", { points: 1, duration: 10 }],
       ["GET", "/listings/2021-08-01/items/A1SELLER", { points: 5, duration: 1 }],

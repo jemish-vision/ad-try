@@ -1,3 +1,4 @@
+const { withLegacySummaries } = require("../helper/catalogItems");
 const { settleTerminalReportStatus } = require("../helpers/spReportStatus.helper");
 const { withReportWorkspace } = require("../helper/reportFile.helper");
 const { runHistoricalSellerReport, aggregateSellerReportStatus, saveHistoricalSellerHistory, sellerReportStreamHandler } = require("../services/historicalSellerReport.service");
@@ -3452,7 +3453,7 @@ exports.checkASIN = async (req, res) => {
         if (checkConfigSP && checkConfigSP.spAccessToken) {
 
             const marketplaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: profile.marketplaceStringId }).lean();
-            let url = `${marketplaceConfig?.endPoint}/catalog/2020-12-01/items/${asin}?marketplaceIds=${marketplaceConfig?.marketPlaceId}&includedData=attributes,summaries,productTypes`;
+            let url = `${marketplaceConfig?.endPoint}/catalog/2022-04-01/items/${encodeURIComponent(asin)}?marketplaceIds=${marketplaceConfig?.marketPlaceId}&includedData=attributes,summaries,productTypes`;
             let config = {
                 method: 'get',
                 url: url,
@@ -3473,7 +3474,7 @@ exports.checkASIN = async (req, res) => {
                         asin: response?.data?.asin,
                         attributes: response?.data?.attributes,
                         productTypes: response?.data?.productTypes,
-                        summaries: response?.data?.summaries,
+                        summaries: withLegacySummaries(response?.data)?.summaries,
                         languageTag: Object.values(response?.data?.attributes ?? {}).flat().find(item => item?.language_tag)?.language_tag ?? null,
                     },
                 });
@@ -3620,7 +3621,7 @@ exports.productSearchOnAmazon = async (req, res) => {
 
 
             const marketplaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: profile.marketplaceStringId }).lean();
-            let url = `${marketplaceConfig?.endPoint}/catalog/2020-12-01/items?keywords=${encodeURIComponent(keyword)}&marketplaceIds=${marketplaceConfig?.marketPlaceId}&includedData=images,summaries${brand ? `&brandNames=${encodeURIComponent(brand)}` : ""}`;
+            let url = `${marketplaceConfig?.endPoint}/catalog/2022-04-01/items?keywords=${encodeURIComponent(keyword)}&marketplaceIds=${marketplaceConfig?.marketPlaceId}&includedData=images,summaries${brand ? `&brandNames=${encodeURIComponent(brand)}` : ""}`;
             let config = {
                 method: 'get',
                 url: url,
@@ -3638,7 +3639,7 @@ exports.productSearchOnAmazon = async (req, res) => {
                     isSuccess: true,
                     message: "Product get Successfully!",
                     data: {
-                        items: response?.data?.items
+                        items: (response?.data?.items || []).map(withLegacySummaries)
                     },
                 });
             }

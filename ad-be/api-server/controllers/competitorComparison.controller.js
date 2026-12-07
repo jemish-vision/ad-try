@@ -16,6 +16,7 @@ const amazonAxios = require("../helper/amazonAxios");
 const { retryWithBackoff } = require("../helper/retryHelper");
 const { write_logs } = require("../../winston/utility/logger");
 const { buildComparison, normalizeFees } = require("../helpers/competitorComparison.helper");
+const { buildFeesBatch, matchFeesResults } = require("../helpers/feesEstimateBatch.helper");
 
 // getItemOffers is limited to 0.5 req/s — cache briefly so re-opening the page doesn't burn quota.
 const CACHE_TTL_SECONDS = 180;
@@ -142,8 +143,9 @@ exports.getProductComparison = async (req, res) => {
  * POST /api/products/fees-estimate
  * body: { profileId, items: [{ asin, price, shipping?, isFba }] }   (max 4 items)
  *
- * Read-only Product Fees API (getMyFeesEstimateForASIN) — referral, FBA and closing fees
- * for any ASIN at a given price. Each estimate is cached for 12h.
+ * Read-only Product Fees API (getMyFeesEstimates batch) — referral, FBA and closing fees
+ * for any ASIN at a given price. Cache misses go to Amazon in one batch request; each
+ * successful estimate is cached for 12h, failures are not cached.
  */
 const FEES_CACHE_TTL_SECONDS = 12 * 60 * 60;
 const MAX_FEE_ITEMS = 4;
@@ -169,9 +171,11 @@ exports.getFeesEstimate = async (req, res) => {
         const { endPoint, marketPlaceId } = marketplaceConfig;
         const currency = req.body?.currency || profile.currencyCode || "USD";
         const results = [];
+        const misses = [];
 
-        // Sequential on purpose: fees API is rate limited (1 req/s)
-        for (const item of items) {
+        // Cache hits and invalid inputs are answered locally; only cache misses go to Amazon,
+        // all of them in one batch request (getMyFeesEstimates).
+        for (const [index, item] of items.entries()) {
             const asin = String(item?.asin || "").trim().toUpperCase();
             const price = Number(item?.price);
             const shipping = Number(item?.shipping) || 0;
@@ -187,33 +191,38 @@ exports.getFeesEstimate = async (req, res) => {
                 results.push({ asin, price, isFba, fees: cached });
                 continue;
             }
+            const entry = { key: `${index}-${asin}-${isFba ? "fba" : "fbm"}-${Date.now()}`, asin, price, shipping, isFba, cacheKey };
+            misses.push(entry);
+            results.push(entry);
+        }
 
+        if (misses.length) {
+            let answers;
             try {
                 const resp = await retryWithBackoff(() =>
                     amazonAxios({
                         method: "post",
-                        url: `${endPoint}/products/fees/v0/items/${asin}/feesEstimate`,
+                        url: `${endPoint}/products/fees/v0/feesEstimate`,
                         headers: { "x-amz-access-token": spConfig.spAccessToken, "Content-Type": "application/json" },
-                        data: {
-                            FeesEstimateRequest: {
-                                MarketplaceId: marketPlaceId,
-                                IsAmazonFulfilled: isFba,
-                                Identifier: `${asin}-${isFba ? "fba" : "fbm"}-${Date.now()}`,
-                                PriceToEstimateFees: {
-                                    ListingPrice: { CurrencyCode: currency, Amount: price },
-                                    Shipping: { CurrencyCode: currency, Amount: shipping },
-                                },
-                            },
-                        },
+                        data: buildFeesBatch(misses, { marketplaceId: marketPlaceId, currency }),
                         meta: { configId, tokenKey: "spAccessToken", sp: true, profileId },
                     })
                 );
-                const fees = normalizeFees(resp?.data?.payload?.FeesEstimateResult);
-                if (fees) await setCacheWithLog(cacheKey, JSON.stringify(fees), FEES_CACHE_TTL_SECONDS);
-                results.push({ asin, price, isFba, fees });
+                answers = matchFeesResults(misses, resp?.data);
             } catch (err) {
-                write_logs({ message: `[getFeesEstimate] asin=${asin} price=${price}: ${amazonErrorMessage(err)}`, log_type: "warn" });
-                results.push({ asin, price, isFba, fees: null, error: amazonErrorMessage(err) });
+                const message = amazonErrorMessage(err);
+                write_logs({ message: `[getFeesEstimate] batch of ${misses.length}: ${message}`, log_type: "warn" });
+                answers = new Map(misses.map((entry) => [entry.key, { error: message }]));
+            }
+            for (const entry of misses) {
+                const answer = answers.get(entry.key);
+                const fees = answer?.result ? normalizeFees(answer.result) : null;
+                // Only a successful, usable estimate is cached; failures are retried next time.
+                if (fees) await setCacheWithLog(entry.cacheKey, JSON.stringify(fees), FEES_CACHE_TTL_SECONDS);
+                const error = fees ? undefined : answer?.error || "Amazon returned an unusable fee estimate";
+                if (error) write_logs({ message: `[getFeesEstimate] asin=${entry.asin} price=${entry.price}: ${error}`, log_type: "warn" });
+                const position = results.indexOf(entry);
+                results[position] = { asin: entry.asin, price: entry.price, isFba: entry.isFba, fees, ...(error ? { error } : {}) };
             }
         }
 

@@ -44,8 +44,10 @@ const spApiLimits = [
 
     // --- PRODUCT FEES API (v0) ---
     { regex: /^\/products\/fees\/v0\/items\/[^/]+\/feesEstimate$/, method: 'POST', rate: 1.0, burst: 2 },
+    // getMyFeesEstimates — batch of up to 20 items per request
+    { regex: /^\/products\/fees\/v0\/feesEstimate$/, method: 'POST', rate: 0.5, burst: 1 },
 
-    // --- CATALOG ITEMS API (2020-12-01) — older version still used by order.controller ---
+    // --- CATALOG ITEMS API (2020-12-01) — no runtime caller since the 2022-04-01 migration; kept for older deployments ---
     { regex: /^\/catalog\/2020-12-01\/items$/, method: 'GET', rate: 2.0, burst: 2 },
     { regex: /^\/catalog\/2020-12-01\/items\/[^/]+$/, method: 'GET', rate: 2.0, burst: 2 },
 
@@ -76,6 +78,8 @@ const spApiLimits = [
     // --- FINANCES API (v0) ---
     { regex: /^\/finances\/v0\/financialEventGroups$/, method: 'GET', rate: 0.5, burst: 30 },
     { regex: /^\/finances\/v0\/financialEvents$/, method: 'GET', rate: 0.5, burst: 30 },
+    // Finances 2024-06-19 listTransactions (SP-02 comparison; production writer still on v0)
+    { regex: /^\/finances\/2024-06-19\/transactions$/, method: 'GET', rate: 0.5, burst: 10 },
 ];
 
 /**
