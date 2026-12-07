@@ -48,6 +48,9 @@ const reportsSchema = new mongoose.Schema(
     // every current Ads writer, which all use v3, so absent means v3 and those jobs are polled and
     // downloaded through v3 until they finish. Not used for Seller (SP-API) reports.
     adsReportingApi: { type: String, enum: ["v3", "v1"] },
+    // Reporting v1 only: the flow (reportingV1Definitions FLOWS id) the report was created for, so it is
+    // retrieved and imported with that flow's field map. Never set on v3 records.
+    adsReportingFlow: { type: String, trim: true },
   },
   { timestamps: true }
 );

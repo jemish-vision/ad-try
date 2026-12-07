@@ -70,6 +70,7 @@ const {
 const { cron_logs } = require("../../winston/cronAutomation/logger");
 
 const amazonAxios = require("../helper/amazonAxios");
+const adsReportRouter = require("../services/adsReportRouter.service");
 const { isDuplicateSearchTermRule, checkDuplicateSearchTermRule } = require("../helper/ruleChecker");
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
 const { getSuggestedBid } = require("../helper/recommendation");
@@ -457,7 +458,7 @@ async function spGenerateReport(
                 const isVendor = getAccount?.type?.toLowerCase() === "vendor";
                 const purchasesCol = isVendor ? "purchases14d" : "purchases7d";
                 const salesCol = isVendor ? "sales14d" : "sales7d";
-                createResp = await phaseRetry(() => amazonAxios({
+                createResp = await phaseRetry(() => adsReportRouter.createReport({ flowId: "sp-search-term", startDate, endDate, account: getAccount, credentials: checkConfigAds, profileId, configId, request: amazonAxios }, () => amazonAxios({
                     method: "POST",
                     url: `${getAccount.amazonUrl}/reporting/reports`,
                     headers: {
@@ -501,7 +502,7 @@ async function spGenerateReport(
                         },
                     },
                     meta: { configId, tokenKey: "adsAccessToken" },
-                }));
+                })));
             } catch (createErr) {
                 cron_logs({
                     message: `[SearchTerm Report SP] Report creation failed for profile ${profileId}: ${createErr.message || createErr}`,
@@ -522,6 +523,7 @@ async function spGenerateReport(
                 adProduct: createResp?.data?.configuration?.adProduct,
                 reportTypeId: historicalPhase ? "spSearchTerm" : createResp?.data?.configuration?.reportTypeId,
                 reportName: "SEARCHTERM",
+                ...adsReportRouter.recordFields(createResp),
             });
 
             return createResp.data.status;
@@ -540,7 +542,7 @@ async function spGenerateReport(
         }
 
         // 2️⃣ Poll status
-        const statusResp = await phaseRetry(() => amazonAxios({
+        const statusResp = await phaseRetry(() => adsReportRouter.retrieveReport({ flowId: "sp-search-term", record: existing, account: getAccount, credentials: checkConfigAds, profileId, configId, request: amazonAxios }, () => amazonAxios({
             method: "GET",
             url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
             headers: {
@@ -549,7 +551,7 @@ async function spGenerateReport(
                 Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
             },
             meta: { configId: configId, tokenKey: "adsAccessToken" }
-        }));
+        })));
 
         if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
 
@@ -628,7 +630,7 @@ async function sbGenerateReport(
   if (!existing) {
             let createResp;
             try {
-                const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
+                const submitPost = (reqStartDate) => phaseRetry(() => adsReportRouter.createReport({ flowId: "sb-search-term", startDate: reqStartDate, endDate, account: getAccount, credentials: checkConfigAds, profileId, configId, request: amazonAxios }, () => amazonAxios({
                     method: "POST",
                     url: `${getAccount.amazonUrl}/reporting/reports`,
                     headers: {
@@ -669,7 +671,7 @@ async function sbGenerateReport(
                         },
                     },
                     meta: { configId, tokenKey: "adsAccessToken" },
-                }));
+                })));
                 createResp = historicalPhase?.postWithRetention
                     ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
                     : await submitPost(startDate);
@@ -694,6 +696,7 @@ async function sbGenerateReport(
                 adProduct: createResp?.data?.configuration?.adProduct,
                 reportTypeId: historicalPhase ? "sbSearchTerm" : createResp?.data?.configuration?.reportTypeId,
                 reportName: "SEARCHTERM",
+                ...adsReportRouter.recordFields(createResp),
             });
 
             return createResp.data.status;
@@ -712,7 +715,7 @@ async function sbGenerateReport(
         }
 
         // 2️⃣ Poll status
-        const statusResp = await phaseRetry(() => amazonAxios({
+        const statusResp = await phaseRetry(() => adsReportRouter.retrieveReport({ flowId: "sb-search-term", record: existing, account: getAccount, credentials: checkConfigAds, profileId, configId, request: amazonAxios }, () => amazonAxios({
             method: "GET",
             url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
             headers: {
@@ -721,7 +724,7 @@ async function sbGenerateReport(
                 Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
             },
             meta: { configId: configId, tokenKey: "adsAccessToken" }
-        }));
+        })));
 
         if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
 

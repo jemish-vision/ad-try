@@ -10,9 +10,12 @@
  *   columns or `retailer` (targeting.controller.js only seeds purchases1d/sales1d with 0 on insert,
  *   and keywordSuggestion's sales30d is an aggregation alias, not a report column).
  *
- * `v1Fields`: v3 column -> v1 query field. Every value is null because the v1 field catalogue is not in
- * the OpenAPI spec and its documentation pages could not be read. No writer may switch while any
- * consumed column maps to null; `readyForV1()` enforces that.
+ * `V1_FIELDS` / `V1_FLOW_FIELDS`: v3 column -> verified v1 query field. Both are empty because the v1 field
+ * catalogue is not in the OpenAPI spec and its documentation pages could not be read. `V1_RESOLVED`: the
+ * report-level questions v1 answers differently from v3 (account, ad product, grain, day boundary, currency,
+ * v3 attribution of unsuffixed columns); also empty. No writer may switch while any consumed column or any
+ * requirement is unresolved; `readyForV1()` enforces that. The per-flow mapping, candidates and gaps are in
+ * docs/migrations/REPORTING_V1_MAPPING.md.
  */
 const ATTR = "{attr}";
 
@@ -88,12 +91,118 @@ function consumedColumns(flow, accountType) {
     return columnsFor(flow, accountType).filter((c) => !NO_CONSUMER.test(c));
 }
 
-/** v3 column -> v1 field. Null = not verified. Fill only from the published v1 field catalogue. */
+/**
+ * Verified v1 field per v3 column: { field, source, attributionWindow? }. `V1_FIELDS` applies to every flow;
+ * `V1_FLOW_FIELDS[flowId][column]` overrides it for one flow (a field whose meaning differs by ad product).
+ * An entry counts only when:
+ *   - `field` has the v1 field-name form `<entity>.<name>` (the pattern the spec gives filter and warning
+ *     fields, components.schemas.CreateComparisonPredicate.field and ReportWarning.field);
+ *   - `source` is Amazon's documentation (https://advertising.amazon.com/...) or the published spec
+ *     ("spec:<file>#<JSON pointer>"). Field names seen only in Amazon's sample collections or stream sample
+ *     schemas are candidates, not sources, and are listed in the mapping doc instead;
+ *   - for an attributed column (purchases, sales, unitsSoldClicks), `attributionWindow` equals the window the v3
+ *     column carries: its suffix (7d, 14d), or for SB/SD's unsuffixed columns the resolved `v3Attribution`.
+ * Empty until the catalogue is read: nothing here is a claim about Amazon's fields.
+ */
 const V1_FIELDS = {};
+const V1_FLOW_FIELDS = {};
 
+/** Report-level questions with no answer in the v1 spec. Each must be resolved (with a source) per flow before v1. */
+const V1_REQUIREMENTS = Object.freeze({
+    account: "which accessRequestedAccounts entry (advertiserAccountId or managerAccountId) a profile-scoped report sends, and which stored profile field holds it",
+    adProduct: "how a v1 report is limited to this flow's ad product (v1 has no adProduct or reportTypeId; only query.filter)",
+    grain: "that the requested v1 fields give exactly one row per v3 groupBy key per day (v1 has no groupBy or timeUnit)",
+    dayBoundary: "which time zone a v1 date uses (v3 reports use the profile's time zone)",
+    currency: "which currency v1 money metrics use (v3 reports use the profile currency; v1 has an optional currencyOfView)",
+    v3Attribution: "the attribution window behind the unsuffixed v3 purchases/sales/unitsSoldClicks columns this flow reads",
+});
+
+/**
+ * Resolved requirements: V1_RESOLVED[requirement] (every flow) or V1_RESOLVED[`${flowId}:${requirement}`] (one
+ * flow) = { value, source }. Value shapes:
+ *   account       { accountType: "advertiserAccountId" | "managerAccountId", profileField: "<field of the stored profile>" }
+ *   adProduct     { filter: <CreateFilter> }  (sent as query.filter)
+ *   grain, dayBoundary   true
+ *   currency      { currencyOfView: null | "profile" }  ("profile" sends the profile's currencyCode)
+ *   v3Attribution "7d" | "14d"
+ * Empty: none of these is answered by the spec or a readable documentation page.
+ */
+const V1_RESOLVED = {};
+
+const DOCUMENTED_SOURCE = /^(https:\/\/advertising\.amazon\.com\/\S+|spec:\S+\.json#\/\S*)$/;
+const V1_FIELD_NAME = /^[a-zA-Z0-9]+\.[a-zA-Z0-9]+$/;
+const ATTRIBUTED_COLUMN = /^(purchases|sales|unitsSoldClicks)(1d|7d|14d|30d)?$/;
+const hasDocumentedSource = (entry) => typeof entry?.source === "string" && DOCUMENTED_SOURCE.test(entry.source);
+
+/** Amazon ID columns. The importer file carries them as JSON integer literals with their exact digits, as v3 does. */
+const ID_COLUMNS = Object.freeze(["campaignId", "adGroupId", "adId", "keywordId", "targetingId"]);
+
+function resolvedRequirement(flow, requirement) {
+    const entry = V1_RESOLVED[`${flow.id}:${requirement}`] ?? V1_RESOLVED[requirement];
+    return entry && entry.value !== undefined && entry.value !== null && hasDocumentedSource(entry) ? entry : null;
+}
+
+/** Requirements that apply to this flow: v3Attribution only where an unsuffixed attributed column is read. */
+function requirementsFor(flow, accountType) {
+    const unsuffixed = consumedColumns(flow, accountType).some((c) => ATTRIBUTED_COLUMN.test(c) && !/\d+d$/.test(c));
+    return Object.keys(V1_REQUIREMENTS).filter((r) => r !== "v3Attribution" || unsuffixed);
+}
+
+/** The attribution window the v3 column carries, or null while unknown. */
+function v3AttributionWindow(flow, column) {
+    const suffix = column.match(/(\d+d)$/);
+    if (suffix) return suffix[1];
+    const resolved = resolvedRequirement(flow, "v3Attribution");
+    return resolved ? String(resolved.value) : null;
+}
+
+/** The verified v1 field for a v3 column in this flow, or null. */
+function verifiedV1Field(flow, column) {
+    const entry = V1_FLOW_FIELDS[flow.id]?.[column] ?? V1_FIELDS[column];
+    if (!entry || typeof entry.field !== "string" || !V1_FIELD_NAME.test(entry.field) || !hasDocumentedSource(entry)) return null;
+    if (ATTRIBUTED_COLUMN.test(column)) {
+        const window = v3AttributionWindow(flow, column);
+        if (!window || entry.attributionWindow !== window) return null;
+    }
+    return entry.field;
+}
+
+/** Ready only when every consumed column has a verified field and every requirement is resolved. */
 function readyForV1(flow, accountType) {
-    const missing = consumedColumns(flow, accountType).filter((c) => !V1_FIELDS[c]);
+    const missing = consumedColumns(flow, accountType).filter((c) => !verifiedV1Field(flow, c));
+    for (const requirement of requirementsFor(flow, accountType)) {
+        if (!resolvedRequirement(flow, requirement)) missing.push(`requirement:${requirement}`);
+    }
     return { ready: missing.length === 0, missing };
+}
+
+/**
+ * Everything a v1 create and import need for one flow and account type. Throws while the flow is not ready, so a
+ * caller can never build a v1 request from a partial mapping.
+ */
+function v1ReportPlan(flow, accountType) {
+    const { ready, missing } = readyForV1(flow, accountType);
+    if (!ready) throw new Error(`${flow.id} is not ready for reporting v1: ${missing.join(", ")}`);
+    const columns = consumedColumns(flow, accountType);
+    const fieldMap = Object.fromEntries(columns.map((c) => [c, verifiedV1Field(flow, c)]));
+    const account = resolvedRequirement(flow, "account").value;
+    if (!["advertiserAccountId", "managerAccountId"].includes(account?.accountType) || typeof account?.profileField !== "string") {
+        throw new Error(`${flow.id}: the resolved account requirement has no accountType/profileField`);
+    }
+    const adProduct = resolvedRequirement(flow, "adProduct").value;
+    if (!adProduct?.filter || typeof adProduct.filter !== "object") throw new Error(`${flow.id}: the resolved adProduct requirement has no filter`);
+    return {
+        flowId: flow.id,
+        fieldMap,
+        fields: [...new Set(Object.values(fieldMap))],
+        filter: adProduct.filter,
+        account,
+        currencyOfView: resolvedRequirement(flow, "currency").value?.currencyOfView || null,
+        idColumns: columns.filter((c) => ID_COLUMNS.includes(c)),
+        // Metrics the importers need as numbers. Some importers turn a missing value into 0 (keyword.controller.js
+        // sales7d), so a v1 row without one is refused rather than imported as zero.
+        requiredMetrics: columns.filter((c) => isMetricColumn(c) && !OPTIONAL_COLUMNS.includes(c)),
+    };
 }
 
 /**
@@ -115,17 +224,20 @@ function reportingProviderFor(flowId, accountType, env = process.env) {
     return { provider: "v1", reason: "enabled and fully mapped" };
 }
 
-/** Status of every flow for the handoff/tracker: wired (selectable) only when fully mapped for both account types. */
+/** Status of every flow for the handoff/tracker: wired (selectable) only when fully mapped and resolved for both account types. */
 function flowStatus(env = process.env) {
     const enabled = enabledV1Flows(env);
     return FLOWS.map((flow) => {
         const seller = readyForV1(flow, "seller");
         const vendor = readyForV1(flow, "vendor");
+        const unresolved = [...new Set([...seller.missing, ...vendor.missing])];
         return { id: flow.id, controller: flow.controller, enabled: enabled.includes(flow.id),
             mapped: seller.ready && vendor.ready,
-            unmapped: [...new Set([...seller.missing, ...vendor.missing])] };
+            unmapped: unresolved.filter((m) => !m.startsWith("requirement:")),
+            requirements: unresolved.filter((m) => m.startsWith("requirement:")).map((m) => m.slice("requirement:".length)) };
     });
 }
 
 module.exports = { FLOWS, columnsFor, dropOnV1, consumedColumns, readyForV1, V1_FIELDS, isMetricColumn, metricColumns, OPTIONAL_COLUMNS, optionalColumns,
-    enabledV1Flows, reportingProviderFor, flowStatus };
+    enabledV1Flows, reportingProviderFor, flowStatus,
+    V1_FLOW_FIELDS, V1_REQUIREMENTS, V1_RESOLVED, ID_COLUMNS, requirementsFor, verifiedV1Field, v3AttributionWindow, v1ReportPlan };

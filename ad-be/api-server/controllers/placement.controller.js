@@ -68,6 +68,7 @@ const { cron_logs } = require("../../winston/cronAutomation/logger");
 const { isDuplicatePlacementRule, checkDuplicatePlacementRule } = require("../helper/ruleChecker");
 
 const amazonAxios = require("../helper/amazonAxios");
+const adsReportRouter = require("../services/adsReportRouter.service");
 const { processBatchUpdates } = require("../services/amazonBatchService");
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
 const { stageDownloadedAdsReport } = require("../services/adsReportImport.service");
@@ -323,7 +324,7 @@ async function spGenerateReport(
       const purchasesCol = isVendor ? "purchases14d" : "purchases7d";
       const salesCol = isVendor ? "sales14d" : "sales7d";
       const unitsCol = isVendor ? "unitsSoldClicks14d" : "unitsSoldClicks7d";
-      createResp = await phaseRetry(() => amazonAxios({
+      createResp = await phaseRetry(() => adsReportRouter.createReport({ flowId: "sp-placement", startDate, endDate, account: getAccount, credentials: checkConfigAds, profileId, configId, request: amazonAxios }, () => amazonAxios({
         method: "POST",
         url: `${getAccount.amazonUrl}/reporting/reports`,
         headers: {
@@ -364,7 +365,7 @@ async function spGenerateReport(
           },
         },
         meta: { configId, tokenKey: "adsAccessToken" },
-      }));
+      })));
     } catch (createErr) {
       cron_logs({
         message: `[Placement Report SP] Report creation failed for profile ${profileId}: ${getAxiosErrorMessage(createErr)}`,
@@ -385,6 +386,7 @@ async function spGenerateReport(
       adProduct: createResp?.data?.configuration?.adProduct,
       reportTypeId: historicalPhase ? "spCampaigns" : createResp?.data?.configuration?.reportTypeId,
       reportName: "PLACEMENTS",
+      ...adsReportRouter.recordFields(createResp),
     });
 
     return createResp.data.status;
@@ -403,7 +405,7 @@ async function spGenerateReport(
   }
 
   // 2️⃣ Poll status
-  const statusResp = await phaseRetry(() => amazonAxios({
+  const statusResp = await phaseRetry(() => adsReportRouter.retrieveReport({ flowId: "sp-placement", record: existing, account: getAccount, credentials: checkConfigAds, profileId, configId, request: amazonAxios }, () => amazonAxios({
     method: "GET",
     url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
     headers: {
@@ -412,7 +414,7 @@ async function spGenerateReport(
       Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
     },
     meta: { configId: configId, tokenKey: "adsAccessToken" }
-  }));
+  })));
 
   if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
 
@@ -483,7 +485,7 @@ async function sbGenerateReport(
   if (!existing) {
     let createResp;
     try {
-      const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
+      const submitPost = (reqStartDate) => phaseRetry(() => adsReportRouter.createReport({ flowId: "sb-placement", startDate: reqStartDate, endDate, account: getAccount, credentials: checkConfigAds, profileId, configId, request: amazonAxios }, () => amazonAxios({
         method: "POST",
         url: `${getAccount.amazonUrl}/reporting/reports`,
         headers: {
@@ -521,7 +523,7 @@ async function sbGenerateReport(
           },
         },
         meta: { configId, tokenKey: "adsAccessToken" },
-      }));
+      })));
       createResp = historicalPhase?.postWithRetention
         ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
         : await submitPost(startDate);
@@ -546,6 +548,7 @@ async function sbGenerateReport(
       adProduct: createResp?.data?.configuration?.adProduct,
       reportTypeId: historicalPhase ? "sbCampaignPlacement" : createResp?.data?.configuration?.reportTypeId,
       reportName: "PLACEMENTS",
+      ...adsReportRouter.recordFields(createResp),
     });
 
     return createResp.data.status;
@@ -564,7 +567,7 @@ async function sbGenerateReport(
   }
 
   // 2️⃣ Poll status
-  const statusResp = await phaseRetry(() => amazonAxios({
+  const statusResp = await phaseRetry(() => adsReportRouter.retrieveReport({ flowId: "sb-placement", record: existing, account: getAccount, credentials: checkConfigAds, profileId, configId, request: amazonAxios }, () => amazonAxios({
     method: "GET",
     url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
     headers: {
@@ -573,7 +576,7 @@ async function sbGenerateReport(
       Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
     },
     meta: { configId: configId, tokenKey: "adsAccessToken" }
-  }));
+  })));
 
   if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
 

@@ -21,6 +21,7 @@ for (const controller of controllerNames) {
       Report.findOne = () => { throw new Error('Historical adapter unexpectedly used legacy lookup'); };
       const context = {
         getProfile: async () => ({ amazonUrl: 'https://ads.test', type: 'seller' }),
+        adsReportRouter: require('../../api-server/services/adsReportRouter.service'),
         reportsSchema: Report, moment, cron_logs() {}, getAxiosErrorMessage: error => error.message,
         retryWithBackoff() { throw new Error('Historical phase must not use retry delays'); },
         setTimeout() { throw new Error('Unexpected report wait'); },

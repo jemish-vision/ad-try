@@ -58,6 +58,7 @@ function fixture(initial = [], { busy = false, loseLock = false, getStatus = 'PE
     __dirname: path.join(__dirname, '../api-server/controllers'),
     getOrCreateReportRequest: helper?.getOrCreateReportRequest,
     getProfile: async () => ({ amazonUrl: 'https://amazon.invalid' }),
+    adsReportRouter: require('../api-server/services/adsReportRouter.service'),
     reportsSchema: model,
     retryWithBackoff: async fn => fn(),
     amazonAxios: async request => {

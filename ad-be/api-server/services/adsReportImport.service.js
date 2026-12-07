@@ -4,11 +4,15 @@ const reports = require("../models/report.model");
 const { stageReportFileInRedis } = require("./reportFileStager.service");
 const { acquireImportLock, renewImportLock, checkImportLock, releaseImportLock } = require("./reportStaging.service");
 const { write_logs } = require("../../winston/utility/logger");
+const { importMismatch } = require("./adsReportRouter.service");
 
 const ATTACHED_STATUSES = ["COMPLETED", "SUCCESS", "STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"];
 const LEASE_SECONDS = 120;
 
 async function stageDownloadedAdsReport({ report, url, entity, runPrefix, meta, downloadFile, retryOnFailure }) {
+  // Provider routing for the importer: a v1 record only from a v1 download, a v3/provider-less record only from a v3 URL.
+  const mismatch = importMismatch(report, url);
+  if (mismatch) throw new Error(mismatch);
   const lockScope = `stage:${meta.configId}:${meta.profileId}:${report.reportId}`;
   const token = await acquireImportLock(lockScope, LEASE_SECONDS);
   if (!token) return "PENDING";

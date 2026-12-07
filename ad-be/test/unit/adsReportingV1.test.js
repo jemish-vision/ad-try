@@ -175,14 +175,15 @@ test("ADS_REPORTING_V1_FLOWS defaults to v3 and cannot move a flow that is not f
     assert.equal(status.length, 16);
     assert.equal(status.filter((s) => s.mapped).length, 0);
     assert.equal(status.find((s) => s.id === "sp-campaigns").enabled, true);
-    // Once a flow's columns are all mapped, the same setting selects v1 (fixture map, not a claim about Amazon's catalogue).
-    const flow = defs.FLOWS.find((f) => f.id === "sd-adgroups");
-    for (const c of defs.consumedColumns(flow, "seller")) defs.V1_FIELDS[c] = `fixture.${c}`;
+    // Once a flow's columns are all mapped and its requirements resolved, the same setting selects v1 (fixture map,
+    // not a claim about Amazon's catalogue).
+    const fixture = require("../fixtures/reportingV1/mapping");
+    fixture.applyFixtureMapping(["sd-adgroups"]);
     try {
         assert.equal(defs.reportingProviderFor("sd-adgroups", "seller", { ADS_REPORTING_V1_FLOWS: "sd-adgroups" }).provider, "v1");
         assert.equal(defs.reportingProviderFor("sd-adgroups", "seller", {}).provider, "v3", "mapped but not enabled stays v3");
     } finally {
-        for (const key of Object.keys(defs.V1_FIELDS)) delete defs.V1_FIELDS[key];
+        fixture.restore();
     }
 });
 

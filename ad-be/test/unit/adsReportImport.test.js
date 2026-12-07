@@ -59,7 +59,7 @@ function fixture({ stage } = {}) {
     },
     "../../winston/utility/logger": { write_logs: entry => logs.push(entry) },
   });
-  const run = (bytes, beforeDownload = async () => {}) => stageDownloadedAdsReport({
+  const run = (bytes, beforeDownload = async () => {}, overrides = {}) => stageDownloadedAdsReport({
     report: { _id: "record", reportId: "same-report" },
     url: "https://example.invalid/report", entity: "productAd", runPrefix: "run_productad",
     meta: { configId: "config", profileId: 123, reportId: "same-report" }, retryOnFailure: true,
@@ -68,6 +68,7 @@ function fixture({ stage } = {}) {
       await beforeDownload();
       await fs.promises.writeFile(file, bytes);
     },
+    ...overrides,
   });
   return { run, record, attempts, staged, states, logs };
 }
@@ -228,5 +229,79 @@ test("a rejected row is reported with its number and a short sample", async () =
     assert.ok(entry.message.length < 800, "row sample is truncated");
   } finally {
     await fs.promises.rm(folder, { recursive: true, force: true });
+  }
+});
+
+// Reporting v1 (ADS-02): the importer is routed by the record's provider, and a v1 report goes through the same
+// staging lock, status guard and retry as v3. Synthetic fixture mapping; no Amazon call.
+const router = require("../../api-server/services/adsReportRouter.service");
+const v1Fixture = require("../fixtures/reportingV1/mapping");
+const v1Record = { _id: "record", reportId: "same-report", adsReportingApi: "v1", adsReportingFlow: "sd-adgroups" };
+const v1Fields = () => [...new Set(require("../../api-server/helper/reportingV1Definitions").consumedColumns(
+  require("../../api-server/helper/reportingV1Definitions").FLOWS.find(f => f.id === "sd-adgroups"), "seller").map(v1Fixture.v1FieldFor))];
+const v1Row = v1Fixture.v1RowFor({ campaignId: 11, adGroupId: 22, adGroupName: "AG", impressions: 10, clicks: 2, cost: 1.5, sales: 3, purchases: 1, date: "2026-11-01" });
+async function v1Url(http) {
+  const report = { reportId: "same-report", status: "COMPLETED", format: "GZIP_JSON", query: { fields: v1Fields() },
+    completedReportParts: [{ url: "https://dl/part-1", urlExpirationDateTime: "2999-01-01T00:00:00Z", sizeInBytes: 1 }] };
+  const polled = await router.retrieveReport({ flowId: "sd-adgroups", record: v1Record, http, profileId: 123, configId: "config",
+    account: { amazonUrl: "https://ads.test", type: "seller" }, credentials: { adsClientId: "client" },
+    request: async () => ({ status: 207, data: { success: [{ index: 0, report }] } }) }, async () => { throw new Error("no v3 poll for a v1 record"); });
+  return polled.data.url;
+}
+
+test("importer routing: a v1 record only from a v1 download, a v3 or provider-less record only from a v3 URL", async () => {
+  v1Fixture.applyFixtureMapping(["sd-adgroups"]);
+  try {
+    const h = fixture();
+    let v1Downloads = 0;
+    const source = await v1Url(async () => { v1Downloads++; return { data: gzipSync(JSON.stringify([v1Row])) }; });
+    await assert.rejects(h.run(gzipSync("[]"), undefined, { report: v1Record }), /reporting v1 report; it is imported only through the v1 route/);
+    await assert.rejects(h.run(gzipSync("[]"), undefined, { url: source }), /reporting v3 report; a v1 download cannot be imported/);
+    await assert.rejects(h.run(gzipSync("[]"), undefined, { report: { ...v1Record, adsReportingApi: "v3" }, url: source }), /reporting v3 report/);
+    assert.deepEqual([h.attempts.length, v1Downloads, h.staged.length, h.states.length, h.record.status], [0, 0, 0, 0, "PENDING"],
+      "refused before any lock, download or status change");
+    assert.equal(await h.run(gzipSync('[{"id":1}]')), "STAGED", "a provider-less record still imports through v3");
+  } finally {
+    v1Fixture.restore();
+  }
+});
+
+test("the same v1 report imported twice is downloaded and staged once", async () => {
+  v1Fixture.applyFixtureMapping(["sd-adgroups"]);
+  try {
+    const files = [];
+    const h = fixture({ stage: async ({ filePath, beforeReady }) => {
+      files.push(JSON.parse(await fs.promises.readFile(filePath, "utf8")));
+      return beforeReady();
+    } });
+    let downloads = 0;
+    const http = async () => { downloads++; return { data: gzipSync(JSON.stringify([v1Row])) }; };
+    assert.equal(await h.run(null, undefined, { report: v1Record, url: await v1Url(http) }), "STAGED");
+    assert.equal(await h.run(null, undefined, { report: v1Record, url: await v1Url(http) }), "STAGED");
+    h.record.status = "COMPLETED";
+    assert.equal(await h.run(null, undefined, { report: v1Record, url: await v1Url(http) }), "COMPLETED");
+    assert.deepEqual([downloads, h.staged.length, h.states], [1, 1, ["STAGED"]]);
+    assert.deepEqual(files, [[{ campaignId: 11, adGroupId: 22, adGroupName: "AG", impressions: 10, clicks: 2, cost: 1.5, sales: 3, purchases: 1, date: "2026-11-01" }]]);
+  } finally {
+    v1Fixture.restore();
+  }
+});
+
+test("a failed v1 download leaves the record for a retry, and the retry imports it once", async () => {
+  v1Fixture.applyFixtureMapping(["sd-adgroups"]);
+  try {
+    const h = fixture();
+    const failing = async () => { throw Object.assign(new Error("HTTP 500"), { response: { status: 500 } }); };
+    await assert.rejects(h.run(null, undefined, { report: v1Record, url: await v1Url(failing) }), /part 1 failed: HTTP 500/);
+    assert.equal(h.record.status, "PENDING");
+    assert.match(h.record.errorMessage, /Staging failed: .*HTTP 500/);
+    assert.equal(h.staged.length, 0);
+    const truncated = gzipSync(JSON.stringify([v1Row]));
+    await assert.rejects(h.run(null, undefined, { report: v1Record, url: await v1Url(async () => ({ data: truncated.subarray(0, -4) })) }), /unexpected end of file/i);
+    assert.equal(h.staged.length, 0, "a truncated part is never staged");
+    assert.equal(await h.run(null, undefined, { report: v1Record, url: await v1Url(async () => ({ data: gzipSync(JSON.stringify([v1Row])) })) }), "STAGED");
+    assert.deepEqual([h.staged.length, h.states.at(-1), h.record.errorMessage], [1, "STAGED", undefined]);
+  } finally {
+    v1Fixture.restore();
   }
 });

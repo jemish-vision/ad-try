@@ -30,6 +30,7 @@ const {
 const { write_logs } = require("../../winston/keywords/logger");
 const { cron_logs } = require("../../winston/cronAutomation/logger");
 const amazonAxios = require("../helper/amazonAxios");
+const adsReportRouter = require("../services/adsReportRouter.service");
 const { getCachedAdsToken } = require("../helper/adsTokenCache.helper");
 const { retryWithBackoff } = require("../helper/retryHelper");
 
@@ -690,13 +691,14 @@ async function spGenerateReport(
           (timeDifferenceMinutes >= 10 || timeDifferenceMinutes < 0)
         ) {
           try {
-            const response = await phaseRetry(() => amazonAxios(reportPOSTOptions));
+            const response = await phaseRetry(() => adsReportRouter.createReport({ flowId: "sp-keyword", startDate, endDate, account: getAccount, credentials: checkConfigAds, profileId, configId, request: amazonAxios }, () => amazonAxios(reportPOSTOptions)));
             if (response.status === 200) {
               const body = response.data;
               await reportsSchema.findByIdAndUpdate(getReportData._id, {
                 $set: {
                   reportId: body.reportId,
                   status: body.status,
+                  ...adsReportRouter.recordFields(response, getReportData),
                 },
               });
               resolve(body.status);
@@ -732,7 +734,7 @@ async function spGenerateReport(
           };
 
           try {
-            const response = await phaseRetry(() => amazonAxios(reportIdOptions));
+            const response = await phaseRetry(() => adsReportRouter.retrieveReport({ flowId: "sp-keyword", record: getReportData, account: getAccount, credentials: checkConfigAds, profileId, configId, request: amazonAxios }, () => amazonAxios(reportIdOptions)));
             if (historicalPhase) historicalPhase.onProviderStatus?.(response.data?.status);
             if (response.status === 200) {
               const body = response.data;
@@ -813,7 +815,7 @@ async function spGenerateReport(
       }
       else {
         try {
-          const response = await phaseRetry(() => amazonAxios(reportPOSTOptions));
+          const response = await phaseRetry(() => adsReportRouter.createReport({ flowId: "sp-keyword", startDate, endDate, account: getAccount, credentials: checkConfigAds, profileId, configId, request: amazonAxios }, () => amazonAxios(reportPOSTOptions)));
           if (response.status == 200) {
             const body = response.data;
             let create = {
@@ -826,6 +828,7 @@ async function spGenerateReport(
               profileId,
               configId,
               reportName: "KEYWORDS",
+              ...adsReportRouter.recordFields(response),
             };
             let createReport = new reportsSchema(create);
             await createReport.save();

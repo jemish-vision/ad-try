@@ -48,6 +48,7 @@ for (const name of ['spGenerateReport', 'sbGenerateReport', 'sdGenerateReport'])
     const row = { profileId: 1, configId: 'config', reportTypeId: name.slice(0, 2) + 'Targeting', reportName: 'Targeting Report', startDate: '2026-10-28', endDate: '2026-10-28', reportId: 'already-pending', status: 'PENDING', createdAt };
     const ctx = {
       getProfile: async () => ({ amazonUrl: 'https://example.invalid' }),
+      adsReportRouter: require('../api-server/services/adsReportRouter.service'),
       reportsSchema: { findOne(filter) { return { sort() { return this; }, lean: async () => matches(filter, row) ? row : null }; }, create() { throw new Error('must not create a second pending request'); } },
       retryWithBackoff: async fn => fn(),
       amazonAxios: async request => { assert.equal(request.method, 'GET', 'must poll existing report instead of POSTing another'); assert.ok(request.url.endsWith('/already-pending')); polled = true; return { data: { status: 'IN_PROGRESS' } }; },

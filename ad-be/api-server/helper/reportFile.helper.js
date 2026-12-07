@@ -31,14 +31,22 @@ async function extractReportFile(download, filePath) {
   }
 }
 
+// A report download that is not a single v3 file URL carries its own writer under this key: the Ads reporting
+// v1 route (services/adsReportRouter.service.js) hands the writers such a source in place of the v3 `url`.
+// A string URL (every v3 report) is downloaded with the caller's downloadFile, exactly as before.
+const REPORT_DOWNLOAD_SOURCE = Symbol.for("adsReporting.downloadSource");
+const downloadSourceOf = url => (url && typeof url === "object" && typeof url[REPORT_DOWNLOAD_SOURCE] === "function" ? url[REPORT_DOWNLOAD_SOURCE] : null);
+
 async function withDownloadedReportFile(url, downloadFile, consume) {
   return withReportWorkspace(async directory => {
     const download = path.join(directory, "download");
     const extracted = path.join(directory, "report.json");
-    await downloadFile(url, download);
+    const source = downloadSourceOf(url);
+    if (source) await source(download);
+    else await downloadFile(url, download);
     await extractReportFile(download, extracted);
     return consume(extracted);
   });
 }
 
-module.exports = { withReportWorkspace, withDownloadedReportFile };
+module.exports = { withReportWorkspace, withDownloadedReportFile, REPORT_DOWNLOAD_SOURCE, downloadSourceOf };

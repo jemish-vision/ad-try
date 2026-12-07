@@ -163,6 +163,7 @@ for (const [file, name, campaign] of [
       const updates = [];
       let sorted = false, getCalled = false;
       const ctx = { require, getProfile: async () => ({ amazonUrl: 'https://amazon.invalid' }),
+        adsReportRouter: require('../api-server/services/adsReportRouter.service'),
         retryWithBackoff: async fn => fn(),
         amazonAxios: async request => {
           assert.equal(request.method, 'GET');

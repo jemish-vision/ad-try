@@ -15,7 +15,8 @@
  * NOT in the spec, and so NOT implemented as fact here: the catalogue of valid query field names
  * and filter fields, and which identifier a profile-scoped caller sends as advertiserAccountId.
  * The documentation pages that carry them render client-side and could not be read. Every writer
- * therefore stays on v3 (see helper/reportingV1Definitions.js).
+ * therefore stays on v3 (see helper/reportingV1Definitions.js). Which API a report uses is decided in
+ * services/adsReportRouter.service.js; this module only speaks v1.
  */
 const zlib = require("node:zlib");
 
@@ -39,6 +40,16 @@ const isRetryableStatus = (status) => status === 429 || (status >= 500 && status
 /** The report status contract existing pollers already understand. */
 function toLegacyStatus(report) {
     return report?.status || "PENDING";
+}
+
+/**
+ * The status a v1 report gets in the report record and in the writers' v3-shaped poll answer. The spec's
+ * ReportStatus has exactly PENDING, PROCESSING, COMPLETED and FAILED. Anything else (Amazon's own sample shows
+ * DELETED) is not a state any poller can wait on, so it is FAILED: the writers then request a new report.
+ */
+const V1_STATUSES = new Set(["PENDING", "PROCESSING", "COMPLETED", "FAILED"]);
+function recordStatusOf(report) {
+    return V1_STATUSES.has(report?.status) ? report.status : "FAILED";
 }
 
 /** Absent means v3: every report created before the field existed, and every current writer. */
@@ -182,29 +193,43 @@ function parsePart(buffer, format) {
     throw new ReportingV1Error(`Parsing ${format} parts is not implemented; request GZIP_JSON`);
 }
 
+const checkParts = (report) => {
+    const parts = report?.completedReportParts;
+    if (!Array.isArray(parts) || !parts.length) throw new ReportingV1Error("Completed report has no parts");
+    parts.forEach((part, index) => {
+        if (typeof part?.url !== "string" || !part.url) throw new ReportingV1Error(`Completed report part ${index + 1} has no URL`);
+    });
+    return parts;
+};
+
 /**
  * Download every completed part. A part whose URL has expired (or answers 403) is refreshed once by
  * retrieving the report again; a second failure stops the download so nothing partial is imported.
+ * A truncated part fails its gzip or JSON parse and stops the download the same way.
+ * With `onRows(rows, partIndex)` each parsed part is handed over instead of collected (the return value is
+ * then the row count); an error from `onRows` stops the download as it is.
  */
-async function downloadReport({ http, report, refresh, clock = () => Date.now() }) {
-    const parts = report?.completedReportParts;
-    if (!Array.isArray(parts) || !parts.length) throw new ReportingV1Error("Completed report has no parts");
+async function downloadReport({ http, report, refresh, clock = () => Date.now(), onRows }) {
+    const parts = checkParts(report);
     let current = report;
     let refreshed = false;
     const rows = [];
+    let count = 0;
     for (let index = 0; index < current.completedReportParts.length; index++) {
         const part = current.completedReportParts[index];
         const expired = part.urlExpirationDateTime && Date.parse(part.urlExpirationDateTime) <= clock();
+        let partRows;
         try {
             if (expired) throw Object.assign(new Error("URL expired"), { expired: true });
             const response = await http({ method: "GET", url: part.url, responseType: "arraybuffer" });
-            rows.push(...parsePart(Buffer.from(response.data), current.format));
+            partRows = parsePart(Buffer.from(response.data), current.format);
         } catch (error) {
             const status = error?.response?.status;
             if ((error.expired || status === 403) && !refreshed && refresh) {
                 refreshed = true;
                 current = await refresh();
                 if (current?.completedReportParts?.length !== parts.length) throw new ReportingV1Error("Refreshed report has a different number of parts");
+                checkParts(current);
                 index--; // retry the same part with the fresh URL
                 continue;
             }
@@ -212,8 +237,11 @@ async function downloadReport({ http, report, refresh, clock = () => Date.now() 
             throw new ReportingV1Error(`Downloading report part ${index + 1} failed: ${error.expired ? "URL expired" : status ? `HTTP ${status}` : error.message}`,
                 { status, retryable: !status || isRetryableStatus(status) });
         }
+        count += partRows.length;
+        if (onRows) await onRows(partRows, index);
+        else rows.push(...partRows);
     }
-    return rows;
+    return onRows ? count : rows;
 }
 
 /**
@@ -339,5 +367,5 @@ function compareReportRows(v3Rows, v1Rows, { keyColumns, columns, metrics = [], 
 module.exports = {
     CREATE_PATH, RETRIEVE_PATH, ReportingV1Error,
     buildCreateBody, createReport, retrieveReport, pollReport, downloadReport, toImporterRows,
-    toLegacyStatus, adsReportingApiOf, compareReportRows, parseReportJson,
+    toLegacyStatus, adsReportingApiOf, compareReportRows, parseReportJson, recordStatusOf, V1_STATUSES,
 };
