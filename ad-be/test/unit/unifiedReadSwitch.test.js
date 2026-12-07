@@ -224,7 +224,7 @@ test("SP campaigns: the persisted campaign records are identical on both paths a
             autoCreationSettings: { autoCreateTargets: true }, optimizations: { bidSettings: { bidStrategy: "SALES_UP_AND_DOWN",
                 bidAdjustments: { placementBidAdjustments: [{ placement: "SITE_AMAZON_BUSINESS", percentage: 0 }] } } } },
     ];
-    const u2 = [{ campaignId: "3", name: "Old", state: "ARCHIVED", startDateTime: "2025-01-01T00:00:00Z", budgets: daily(5),
+    const u2 = [{ campaignId: "3", name: "Old", state: "ARCHIVED", startDateTime: "2025-01-01T08:00:00Z", budgets: daily(5),
         optimizations: { bidSettings: { bidStrategy: "MANUAL", bidAdjustments: { placementBidAdjustments: [{ placement: "PRODUCT_PAGE", percentage: 20 }] } } } }];
     const { legacyOut, unifiedOut, on } = await bothPaths({ file: "campaign.controller.js", fn: "fetchSPCampaignPage", end: "\nasync function processSBCampaigs(",
         slice: "SP.campaigns", listKey: "campaigns", drain: drainTokens, legacyPages: v3Pages("campaigns", v3),
@@ -312,7 +312,7 @@ test("SD product ads: listed or not, production stays on legacy; the Unified pat
         [["41", "ENABLED", null, "B000TEST04"], ["42", "PAUSED", null, "B000TEST05"], ["43", "ARCHIVED", "SKU-6", "B000TEST06"]]);
 });
 
-test("SD product ads: a seller ad keeps both SKU and ASIN; one Unified cannot give an ASIN for is flagged and never stored", async () => {
+test("SD product ads: a seller ad without a verified ASIN blocks the entire sync page", async () => {
     const v3 = [{ adId: 51, adGroupId: 21, campaignId: 5, state: "enabled", sku: "SKU-51", asin: "B000TEST51" },
         { adId: 52, adGroupId: 21, campaignId: 5, state: "enabled", sku: "SKU-52", asin: "B000TEST52" }];
     const legacyPages = (req) => { const start = Number(/startIndex=(\d+)/.exec(req.url)[1]); return v3.slice(start, start + 2); };
@@ -324,10 +324,9 @@ test("SD product ads: a seller ad keeps both SKU and ASIN; one Unified cannot gi
             sdAd("52", "ENABLED", [{ productIdType: "SKU", productId: "SKU-52" }]), // documented SD shape: no ASIN to derive
         ] }] };
     const legacyOut = plain(await drainIndex(await loadFetcher(spec.file, spec.fn, spec.end, {}, spec).fetch(fetchArgs), "productAds")).flat();
-    const unifiedOut = plain(await drainIndex(await loadFetcher(spec.file, spec.fn, spec.end, ON("SD.ads"), spec).fetch(fetchArgs), "productAds")).flat();
+    const getUnified = await loadFetcher(spec.file, spec.fn, spec.end, ON("SD.ads"), spec).fetch(fetchArgs);
     assert.deepEqual(legacyOut.map((a) => [a.adId, a.sku, a.asins]), [[51, "SKU-51", "B000TEST51"], [52, "SKU-52", "B000TEST52"]]);
-    assert.deepEqual(unifiedOut.map((a) => [a.adId, a.sku, a.asins]), [["51", "SKU-51", "B000TEST51"]], "52 is left out, not stored with asins null");
-    assert.ok(unifiedOut.every((a) => a.asins), "no stored SD product ad without an ASIN");
+    await assert.rejects(getUnified(0), /1 unmapped product ad/);
     assert.deepEqual(flagged, [{ slice: "SD.ads", unmapped: { ASIN_NOT_DERIVABLE: 1 }, adIds: ["52"] }]);
 });
 

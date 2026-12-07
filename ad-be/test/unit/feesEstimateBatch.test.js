@@ -4,8 +4,10 @@ const path = require("node:path");
 const { buildFeesBatch, matchFeesResults } = require("../../api-server/helpers/feesEstimateBatch.helper");
 
 const root = path.join(__dirname, "../../api-server");
+const savedModules = new Map();
 const stub = (rel, exports) => {
     const file = require.resolve(path.join(root, rel));
+    savedModules.set(file, require.cache[file]);
     require.cache[file] = { id: file, filename: file, loaded: true, exports };
 };
 const state = { cache: new Map(), calls: [], respond: null, logs: [] };
@@ -16,7 +18,15 @@ stub("services/redis.service", { getCacheWithLog: async (k) => state.cache.get(k
 stub("helper/amazonAxios", async (options) => { state.calls.push(options); return state.respond(options); });
 stub("helper/retryHelper", { retryWithBackoff: (fn) => fn() });
 stub("../winston/utility/logger", { write_logs: (entry) => state.logs.push(entry) });
-const { getFeesEstimate } = require("../../api-server/controllers/competitorComparison.controller");
+const controller = require.resolve("../../api-server/controllers/competitorComparison.controller");
+const previousController = require.cache[controller];
+delete require.cache[controller];
+const { getFeesEstimate } = require(controller);
+savedModules.set(controller, previousController);
+for (const [file, previous] of savedModules) {
+    if (previous) require.cache[file] = previous;
+    else delete require.cache[file];
+}
 
 const fee = (amount) => ({ TotalFeesEstimate: { Amount: amount, CurrencyCode: "USD" }, FeeDetailList: [{ FeeType: "ReferralFee", FinalFee: { Amount: amount, CurrencyCode: "USD" } }] });
 const answer = (request, status = "Success", amount = 1.5) => ({

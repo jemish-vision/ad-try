@@ -56,25 +56,10 @@ function sameBidAtMinorUnit(a, b, { unified: twin }) {
     return same(readAdapter.bidAtMinorUnit(a, currency), readAdapter.bidAtMinorUnit(b, currency));
 }
 
-/** Calendar date of an instant in an IANA time zone, or a reason it cannot be worked out. */
-function dateInTimeZone(dateTime, timeZone) {
-    if (blank(dateTime)) return { kind: "NO_UNIFIED_VALUE" };
-    if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(String(dateTime))) return { kind: "NO_OFFSET_IN_VALUE" };
-    if (blank(timeZone)) return { kind: "NO_PROFILE_TIMEZONE" };
-    const instant = new Date(String(dateTime));
-    if (Number.isNaN(instant.getTime())) return { kind: "UNPARSEABLE_VALUE" };
-    try {
-        const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
-            .formatToParts(instant).map((x) => [x.type, x.value]));
-        return { date: `${parts.year}-${parts.month}-${parts.day}` };
-    } catch {
-        return { kind: "INVALID_PROFILE_TIMEZONE" };
-    }
-}
+const { dateInTimeZone } = readAdapter;
 
 /**
- * Evidence for an SP start/end date difference. The adapter keeps the date as Unified writes it; the conversion
- * this checks (the instant's date in the profile's time zone) is not verified, so the difference still fails.
+ * Evidence for any remaining SP date difference after profile-timezone normalization.
  */
 const dateEvidence = (rawField) => (a, b, { unified: twin, timezone }) => {
     const raw = twin?.[rawField];
@@ -319,15 +304,15 @@ function createReadOnlyAdsReader({ http, credentials, authUrl = "https://api.ama
  * ads eligibility rule are the ones the sync pager uses (unifiedAdsRead.service queryAll and selectLegacyAds).
  * Returns { items, outOfSlice, unmapped } where unmapped counts, by reason, records that were not mapped.
  */
-async function unifiedSliceItems({ request, baseUrl, headers, slice }) {
+async function unifiedSliceItems({ request, baseUrl, headers, slice, timezone, findListings }) {
     if (!SLICES[slice]) throw new Error(`Unknown slice: ${slice}`);
     const [product, entity] = slice === "portfolios" ? [null, "portfolios"] : slice.split(".");
     const query = (name) => readAdapter.queryAll({ request, baseUrl, headers, entity: name, adProduct: product && readAdapter.AD_PRODUCT[product] });
     if (entity === "portfolios") return { items: (await query("portfolios")).map(readAdapter.toLegacyPortfolio), outOfSlice: 0, unmapped: {} };
-    if (entity === "campaigns") return { items: (await query("campaigns")).map((c) => readAdapter.toLegacyCampaign(product, c)), outOfSlice: 0, unmapped: {} };
+    if (entity === "campaigns") return { items: (await query("campaigns")).map((c) => readAdapter.toLegacyCampaign(product, c, { timezone })), outOfSlice: 0, unmapped: {} };
     if (entity === "adGroups") return { items: (await query("adGroups")).map((g) => readAdapter.toLegacyAdGroup(product, g)), outOfSlice: 0, unmapped: {} };
     if (entity === "ads") {
-        const { items, outOfSlice, unmapped } = readAdapter.selectLegacyAds(product, await query("ads"));
+        const { items, outOfSlice, unmapped } = await readAdapter.resolveLegacyAds(product, await query("ads"), findListings);
         return { items, outOfSlice, unmapped };
     }
     if (entity === "productTargets") {

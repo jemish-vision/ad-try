@@ -3030,7 +3030,7 @@ async function fetchSPCampaignPage({
   // Unified read only when UNIFIED_ADS_READS lists SP.campaigns (default: legacy). See helper/unifiedReadSwitch.js.
   const unifiedPage = unifiedReadSwitch.useUnifiedRead("SP.campaigns", "campaign.controller fetchSPCampaignPage")
     ? unifiedReadSwitch.pagerForSync({ slice: "SP.campaigns", amazonUrl: getAccount.amazonUrl, clientId: checkConfigAds.adsClientId,
-      accessToken: checkConfigAds.adsAccessToken, profileId, configId, chunkSize: Number(process.env.BATCH), mode: "token" })
+      accessToken: checkConfigAds.adsAccessToken, profileId, configId, timezone, chunkSize: Number(process.env.BATCH), mode: "token" })
     : null;
 
   return async function getPage(nextToken) {

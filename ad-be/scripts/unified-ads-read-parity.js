@@ -96,7 +96,7 @@ async function main() {
     let profile, config;
     try {
         const db = client.db();
-        profile = await db.collection("profiles").findOne({ configId: new ObjectId(configId), profileId }, { projection: { amazonUrl: 1, timezone: 1 } });
+        profile = await db.collection("profiles").findOne({ configId: new ObjectId(configId), profileId }, { projection: { amazonUrl: 1, timezone: 1, marketplaceStringId: 1 } });
         config = await db.collection("configs").findOne({ _id: new ObjectId(configId) }, { projection: { adsClientId: 1, adsClientSeceret: 1, adsRefressToken: 1, isActive: 1 } });
     } finally {
         await client.close();
@@ -127,7 +127,17 @@ async function main() {
                 legacy = kept;
             }
             // Same query (per-product page size) and ads eligibility rule as the sync pager.
-            const { items, outOfSlice, unmapped } = await unifiedSliceItems({ request, baseUrl: profile.amazonUrl, headers: unifiedHeaders, slice });
+            const findListings = slice === "SD.ads" && profile.marketplaceStringId ? async (skus) => {
+                const listingClient = new MongoClient(uri, { serverSelectionTimeoutMS: 15000, readPreference: "secondaryPreferred" });
+                try {
+                    return await listingClient.db().collection("productlistings").find({
+                        configId: new ObjectId(configId), profileId, marketplaceId: profile.marketplaceStringId, sku: { $in: skus },
+                    }, { projection: { sku: 1, asin: 1, _id: 0 } }).toArray();
+                } finally { await listingClient.close(); }
+            } : undefined;
+            const { items, outOfSlice, unmapped } = await unifiedSliceItems({
+                request, baseUrl: profile.amazonUrl, headers: unifiedHeaders, slice, timezone: profile.timezone, findListings,
+            });
             const result = { ...compareSlice(slice, legacy, items, { timezone: profile.timezone, unmapped }),
                 outOfSlice: { legacy: legacyOutOfSlice, unified: outOfSlice } };
             results.push(result);

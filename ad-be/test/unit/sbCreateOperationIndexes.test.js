@@ -5,8 +5,7 @@
  */
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { main: runIndexCheck } = require("../../scripts/sb-create-operations-indexes");
 
 const ix = require("../../api-server/helpers/sbCreateOperation.indexes");
 const { createOperationStore, operationKey } = require("../../api-server/helpers/sbCreateOperation.store");
@@ -161,22 +160,13 @@ test("store: when index creation succeeds the indexes are not read back, and it 
 
 // ---- the operator script: arguments and configuration, without a database --------------------------------------
 
-const SCRIPT = path.join(__dirname, "../../scripts/sb-create-operations-indexes.js");
-function runScript(args, env = {}) {
-    const clean = { ...process.env, ...env };
-    if (!("SB_OPERATIONS_MONGO_URI" in env)) delete clean.SB_OPERATIONS_MONGO_URI;
-    return spawnSync(process.execPath, [SCRIPT, ...args], { env: clean, encoding: "utf8", cwd: path.join(__dirname, "../..") });
-}
-
-test("script: no URI, an unknown argument or a malformed URI exit 2 without printing the URI", () => {
-    const none = runScript([]);
-    assert.equal(none.status, 2);
-    assert.match(none.stderr, /SB_OPERATIONS_MONGO_URI/);
-    const unknown = runScript(["--drop"], { SB_OPERATIONS_MONGO_URI: "mongodb://127.0.0.1:1/x" });
-    assert.equal(unknown.status, 2);
-    assert.match(unknown.stderr, /Unknown argument: --drop/);
+test("script: no URI, an unknown argument or a malformed URI exit 2 without printing the URI", async (t) => {
+    const stderr = t.mock.method(console, "error", () => {});
+    assert.equal(await runIndexCheck([], {}), 2);
+    assert.match(stderr.mock.calls.at(-1).arguments[0], /SB_OPERATIONS_MONGO_URI/);
+    assert.equal(await runIndexCheck(["--drop"], { SB_OPERATIONS_MONGO_URI: "mongodb://127.0.0.1:1/x" }), 2);
+    assert.match(stderr.mock.calls.at(-1).arguments[0], /Unknown argument: --drop/);
     const secret = "not-a-uri-s3cret";
-    const bad = runScript([], { SB_OPERATIONS_MONGO_URI: secret });
-    assert.equal(bad.status, 2);
-    assert.ok(!bad.stdout.includes(secret) && !bad.stderr.includes(secret), "the URI is never printed");
+    assert.equal(await runIndexCheck([], { SB_OPERATIONS_MONGO_URI: secret }), 2);
+    assert.ok(stderr.mock.calls.every(({ arguments: args }) => !args.join(" ").includes(secret)));
 });

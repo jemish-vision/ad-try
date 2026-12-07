@@ -196,9 +196,25 @@ function toLegacyPortfolio(p) {
     };
 }
 
+/** Calendar date of an instant in an IANA time zone, or a reason it cannot be worked out. */
+function dateInTimeZone(dateTime, timeZone) {
+    if (!dateTime) return { kind: "NO_UNIFIED_VALUE" };
+    if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(String(dateTime))) return { kind: "NO_OFFSET_IN_VALUE" };
+    if (!timeZone) return { kind: "NO_PROFILE_TIMEZONE" };
+    const instant = new Date(String(dateTime));
+    if (Number.isNaN(instant.getTime())) return { kind: "UNPARSEABLE_VALUE" };
+    try {
+        const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
+            .formatToParts(instant).map((x) => [x.type, x.value]));
+        return { date: `${parts.year}-${parts.month}-${parts.day}` };
+    } catch {
+        return { kind: "INVALID_PROFILE_TIMEZONE" };
+    }
+}
+
 // ---- campaigns --------------------------------------------------------------------------
 
-function toLegacyCampaign(product, c) {
+function toLegacyCampaign(product, c, { timezone } = {}) {
     const base = { campaignId: str(c.campaignId), name: c.name, portfolioId: str(c.portfolioId), servingStatus: c.status };
     if (product === "SP") {
         const daily = monetaryBudget(c.budgets, "DAILY");
@@ -207,11 +223,10 @@ function toLegacyCampaign(product, c) {
         return {
             ...base,
             state: c.state,
-            // SP v3 startDate/endDate are YYYY-MM-DD and the sync stores them as given. Unified sends date-times and
-            // documents no time zone, so the date is taken as written. Converting to the marketplace time zone is
-            // not verified; parity reports start/end differences together with the raw value below.
-            startDate: datePart(c.startDateTime),
-            endDate: datePart(c.endDateTime),
+            // Legacy SP dates are marketplace calendar dates. Use the profile timezone for a timestamp
+            // with an explicit offset, and retain the written date when an instant cannot be determined.
+            startDate: dateInTimeZone(c.startDateTime, timezone).date ?? datePart(c.startDateTime),
+            endDate: dateInTimeZone(c.endDateTime, timezone).date ?? datePart(c.endDateTime),
             unifiedStartDateTime: c.startDateTime ?? undefined,
             unifiedEndDateTime: c.endDateTime ?? undefined,
             budget: daily ? { budget: daily.value, budgetType: "DAILY" } : undefined,
@@ -312,7 +327,7 @@ const SD_PRODUCT_SETTINGS = ["responsiveEcommerceSettings", "productVideoSetting
  *
  * Returns { ok: true, sku, asin } or { ok: false, reason, outOfSlice }. Records that are not ok are never persisted.
  */
-function productAdIdentity(product, ad) {
+function productAdIdentity(product, ad, asinBySku) {
     if (product === "SP") {
         if (ad?.adType !== "PRODUCT_AD") return { ok: false, outOfSlice: true, reason: `AD_TYPE_${ad?.adType || "MISSING"}` };
         return { ok: true, ...skuAndAsin(advertisedProduct(ad)) };
@@ -327,8 +342,9 @@ function productAdIdentity(product, ad) {
         const p = products[0] || {};
         if (!str(p.productId) || !["ASIN", "SKU"].includes(p.productIdType)) return { ok: false, reason: "UNKNOWN_PRODUCT_ID" };
         const { sku, asin } = skuAndAsin(p);
-        if (!asin) return { ok: false, reason: "ASIN_NOT_DERIVABLE" };
-        return { ok: true, sku, asin };
+        const resolvedAsin = asin || (sku ? asinBySku?.get(sku) : undefined);
+        if (!resolvedAsin) return { ok: false, reason: "ASIN_NOT_DERIVABLE" };
+        return { ok: true, sku, asin: resolvedAsin };
     }
     throw new Error(`No product ad rule for ${product}`);
 }
@@ -337,15 +353,15 @@ function productAdIdentity(product, ad) {
  * Map a page of Unified ads to legacy list items, keeping only what productAdIdentity accepts (SB: every ad).
  * `unmapped` counts by reason the records that look like product ads but cannot be mapped; they are flagged, not stored.
  */
-function selectLegacyAds(product, ads) {
+function selectLegacyAds(product, ads, asinBySku) {
     const items = [];
     const unmapped = {};
     const unmappedIds = [];
     let outOfSlice = 0;
     for (const ad of ads || []) {
         if (product === "SB") { items.push(toLegacyAd(product, ad)); continue; }
-        const identity = productAdIdentity(product, ad);
-        if (identity.ok) items.push(toLegacyAd(product, ad));
+        const identity = productAdIdentity(product, ad, asinBySku);
+        if (identity.ok) items.push(toLegacyAd(product, ad, identity));
         else if (identity.outOfSlice) outOfSlice++;
         else {
             unmapped[identity.reason] = (unmapped[identity.reason] || 0) + 1;
@@ -355,10 +371,38 @@ function selectLegacyAds(product, ads) {
     return { items, outOfSlice, unmapped, unmappedIds };
 }
 
-function toLegacyAd(product, a) {
+/** Resolve SKU-only SD creatives using listings from the caller's account and marketplace. */
+async function resolveLegacyAds(product, ads, findListings) {
+    if (product !== "SD" || !findListings) return selectLegacyAds(product, ads);
+    const skus = new Set();
+    for (const ad of ads) {
+        if (productAdIdentity(product, ad).reason !== "ASIN_NOT_DERIVABLE") continue;
+        for (const key of SD_PRODUCT_SETTINGS) {
+            const sku = ad.creative.componentCreative[key]?.products?.[0]?.productId;
+            if (typeof sku === "string" && sku) skus.add(sku);
+        }
+    }
+    if (!skus.size) return selectLegacyAds(product, ads);
+    const asinBySku = new Map();
+    const ambiguous = new Set();
+    const requested = [...skus];
+    for (let offset = 0; offset < requested.length; offset += 500) {
+        const batch = requested.slice(offset, offset + 500);
+        const rows = await findListings(batch);
+        for (const { sku, asin } of rows) {
+            if (!skus.has(sku) || typeof asin !== "string" || !/^[A-Z0-9]{10}$/.test(asin)) continue;
+            if (asinBySku.has(sku) && asinBySku.get(sku) !== asin) ambiguous.add(sku);
+            asinBySku.set(sku, asin);
+        }
+    }
+    for (const sku of ambiguous) asinBySku.delete(sku);
+    return selectLegacyAds(product, ads, asinBySku);
+}
+
+function toLegacyAd(product, a, knownIdentity) {
     const base = { adId: str(a.adId), adGroupId: str(a.adGroupId), campaignId: str(a.campaignId), servingStatus: a.status };
     if (product === "SP" || product === "SD") {
-        const identity = productAdIdentity(product, a);
+        const identity = knownIdentity || productAdIdentity(product, a);
         return { ...base, state: product === "SD" ? lower(a.state) : a.state,
             sku: identity.ok ? identity.sku : undefined, asin: identity.ok ? identity.asin : undefined };
     }
@@ -489,8 +533,8 @@ function toLegacyProductTarget(product, t) {
 module.exports = {
     QUERY_PATH, AD_PRODUCT, LEGACY_STATES, MAX_RESULTS, MINOR_UNITS,
     buildHeaders, queryAll, maxResultsFor,
-    monetaryBudget, datePart, withoutZeroAdjustments, bidAtMinorUnit,
+    monetaryBudget, datePart, dateInTimeZone, withoutZeroAdjustments, bidAtMinorUnit,
     toLegacyPortfolio, toLegacyCampaign, toLegacyAdGroup, toLegacyAd, toLegacyProductTarget,
-    productAdIdentity, selectLegacyAds,
+    productAdIdentity, selectLegacyAds, resolveLegacyAds,
     sbCreativeAsins, sbCreativeSettings,
 };

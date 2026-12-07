@@ -428,8 +428,7 @@ test("SD product ads parity uses the same rule as the sync pager; unmapped recor
     const parity = await unifiedSliceItems({ request: pagedAmazon("ads", ads, 100).request, baseUrl: "", headers: {}, slice: "SD.ads" });
     const flagged = [];
     const pager = createUnifiedPager({ slice: "SD.ads", mode: "index", request: pagedAmazon("ads", ads, 100).request, baseUrl: "", headers: {}, onUnmapped: (x) => flagged.push(x) });
-    const runtime = (await pager(0)).items;
-    assert.deepEqual(runtime, parity.items, "runtime and parity keep and map the same records");
+    await assert.rejects(pager(0), /2 unmapped product ad/);
     assert.deepEqual(parity.items.map((a) => [a.adId, a.state, a.sku, a.asin]), [["101", "enabled", undefined, "B000TEST21"], ["102", "archived", "SKU-22", "B000TEST22"]]);
     assert.deepEqual(parity.unmapped, { ASIN_NOT_DERIVABLE: 1, NO_ADVERTISED_PRODUCT: 1 });
     assert.deepEqual(flagged, [{ slice: "SD.ads", unmapped: { ASIN_NOT_DERIVABLE: 1, NO_ADVERTISED_PRODUCT: 1 }, adIds: ["103", "104"] }]);
@@ -452,7 +451,42 @@ test("redaction also covers equivalent-difference examples and keeps date eviden
 
 test("the parity script reads the Unified side only through the shared unifiedSliceItems (same page size and ads rule as the sync)", () => {
     const source = require("node:fs").readFileSync(require("node:path").join(__dirname, "../../scripts/unified-ads-read-parity.js"), "utf8");
-    assert.match(source, /unifiedSliceItems\(\{ request, baseUrl: profile\.amazonUrl, headers: unifiedHeaders, slice \}\)/);
+    assert.match(source, /unifiedSliceItems\(\{\s*request, baseUrl: profile\.amazonUrl, headers: unifiedHeaders, slice, timezone: profile\.timezone, findListings,\s*\}\)/);
     assert.doesNotMatch(source, /unified\.queryAll|maxResults: 1000|adType ===|toLegacyAd\(/, "no second Unified query or eligibility rule in the script");
     assert.match(source, /compareSlice\(slice, legacy, items, \{ timezone: profile\.timezone, unmapped \}\)/);
+});
+
+test("SP runtime and parity use the profile date for offset timestamps", async () => {
+    const rows = [spCampaign({ startDateTime: "2026-11-06T20:00:00Z", endDateTime: "2026-11-09T18:50:00Z" })];
+    const { createUnifiedPager } = require("../../api-server/helper/unifiedReadSwitch");
+    const timezone = "Asia/Kolkata";
+    const options = { baseUrl: "", headers: {}, slice: "SP.campaigns", timezone };
+    const parity = await unifiedSliceItems({ ...options, request: pagedAmazon("campaigns", rows, 1000).request });
+    const pager = createUnifiedPager({ ...options, request: pagedAmazon("campaigns", rows, 1000).request });
+    assert.deepEqual((await pager()).items, parity.items);
+    assert.deepEqual([parity.items[0].startDate, parity.items[0].endDate], ["2026-11-07", "2026-11-10"]);
+});
+
+test("SD SKU-only components resolve from scoped listings and refuse ambiguous products", async () => {
+    const rows = [
+        sdComponentAd("201", rec([{ productId: "SKU-1", productIdType: "SKU" }])),
+        sdComponentAd("202", rec([{ productId: "SKU-2", productIdType: "SKU" }])),
+        sdComponentAd("203", rec([{ productId: "SKU-3", productIdType: "SKU" }])),
+    ];
+    const lookup = async (skus) => {
+        assert.deepEqual(skus, ["SKU-1", "SKU-2", "SKU-3"]);
+        return [{ sku: "SKU-1", asin: "B000TEST01" }, { sku: "SKU-2", asin: "B000TEST02" },
+            { sku: "SKU-2", asin: "B000TEST03" }];
+    };
+    const result = await u.resolveLegacyAds("SD", rows, lookup);
+    assert.deepEqual(result.items.map(({ adId, sku, asin }) => [adId, sku, asin]), [["201", "SKU-1", "B000TEST01"]]);
+    assert.deepEqual(result.unmappedIds, ["202", "203"]);
+    const { createUnifiedPager } = require("../../api-server/helper/unifiedReadSwitch");
+    const pager = createUnifiedPager({ slice: "SD.ads", mode: "index", baseUrl: "", headers: {},
+        request: pagedAmazon("ads", rows, 100).request, findListings: lookup });
+    await assert.rejects(pager(0), /2 unmapped product ad/);
+    const good = createUnifiedPager({ slice: "SD.ads", mode: "index", baseUrl: "", headers: {},
+        request: pagedAmazon("ads", rows.slice(0, 1), 100).request,
+        findListings: async () => [{ sku: "SKU-1", asin: "B000TEST01" }] });
+    assert.deepEqual((await good(0)).items, result.items);
 });

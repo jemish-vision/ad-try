@@ -734,7 +734,7 @@ async function fetchSDProductAdsPage({
   // Unified read only when UNIFIED_ADS_READS lists SD.ads (default: legacy). See helper/unifiedReadSwitch.js.
   const unifiedPage = unifiedReadSwitch.useUnifiedRead("SD.ads", "productAds.controller fetchSDProductAdsPage")
     ? unifiedReadSwitch.pagerForSync({ slice: "SD.ads", amazonUrl: getAccount.amazonUrl, clientId: checkConfigAds.adsClientId,
-      accessToken: checkConfigAds.adsAccessToken, profileId, configId, chunkSize: Number(process.env.BATCH), mode: "index" })
+      accessToken: checkConfigAds.adsAccessToken, profileId, configId, marketplaceId: getAccount.marketplaceStringId, chunkSize: Number(process.env.BATCH), mode: "index" })
     : null;
 
   return async function getPage(pageIndex) {
