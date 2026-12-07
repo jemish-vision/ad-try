@@ -111,7 +111,8 @@ test("range reconciliation counts a transaction once across windows and explains
         "seen as DEFERRED and then released: counted once, not 30, not 0");
     assert.deepEqual(range.orders.find((o) => o.orderId === "O-A").shiftDays, 1);
     assert.deepEqual(range.summary.transactions, { seen: 12, unique: 10, duplicatesCollapsed: 2, conflicts: 1, withoutId: 0, assigned: 10, conserved: true });
-    assert.deepEqual(range.summary.v2024OnlyResolvedAcrossWindows, { orders: 2, byStatusSet: { DEFERRED_RELEASED: 1, "DEFERRED+DEFERRED_RELEASED": 1 }, byShiftDays: { 1: 2 } });
+    assert.deepEqual(range.summary.v2024OnlyResolvedAcrossWindows, { orders: 2, byStatusSet: { DEFERRED_RELEASED: 1, "DEFERRED+DEFERRED_RELEASED": 1 }, byShiftDays: { 1: 2 },
+        byMaturity: { "no-window-bounds": 1, "no-maturity-date": 1 } });
     assert.equal(range.summary.unresolvedAtRangeEdge, 2, "O-C and O-G touch the range edge: widen the range before concluding");
 
     // Per window, the same data shows O-A as v2024-only on day 1 and v0-only on day 2.

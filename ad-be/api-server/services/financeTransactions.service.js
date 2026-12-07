@@ -228,7 +228,7 @@ const V0_HANDLED = ["ShipmentEventList", "RefundEventList", "ServiceFeeEventList
 function summarizeV0(financialEvents) {
     const orders = new Map();
     const order = (orderId) => {
-        if (!orders.has(orderId)) orders.set(orderId, { orderId, net: {}, kinds: {}, itemIds: new Set() });
+        if (!orders.has(orderId)) orders.set(orderId, { orderId, net: {}, kinds: {}, itemIds: new Set(), postedDates: [] });
         return orders.get(orderId);
     };
     const nonOrder = { serviceFees: {}, advertising: {}, adjustments: {}, safet: {} };
@@ -253,6 +253,7 @@ function summarizeV0(financialEvents) {
     for (const event of financialEvents.ShipmentEventList || []) {
         events++;
         const entry = order(event.AmazonOrderId);
+        if (event.PostedDate) entry.postedDates.push(parseDate(event.PostedDate));
         const net = shipmentNet(event, false, issues);
         mergeInto(entry.net, net);
         entry.kinds.shipment = mergeInto(entry.kinds.shipment || {}, net);
@@ -261,6 +262,7 @@ function summarizeV0(financialEvents) {
     for (const event of financialEvents.RefundEventList || []) {
         events++;
         const entry = order(event.AmazonOrderId);
+        if (event.PostedDate) entry.postedDates.push(parseDate(event.PostedDate));
         const net = shipmentNet(event, true, issues);
         mergeInto(entry.net, net);
         entry.kinds.refund = mergeInto(entry.kinds.refund || {}, net);
@@ -378,6 +380,15 @@ const toSecond = (date) => (date && !Number.isNaN(date.getTime()) ? Math.floor(d
  * one v2024 transaction carrying the same INVOICE_ID, and each pair must agree on sign, amount to the cent,
  * currency and posted date to the second. Counts must agree too. Accepted only when nothing fails.
  * The output carries counts only: no invoice IDs.
+ *
+ * No fallback matcher. The v0 event's only identifier is invoiceId; everything else it carries (postedDate,
+ * transactionType, baseValue, taxValue, transactionValue) is a value, not an identifier. Of the identifiers a
+ * 2024-06-19 transaction can carry (transactionId, relatedIdentifiers, item relatedIdentifiers, PaymentsContext
+ * paymentReference, sellingPartnerMetadata), only INVOICE_ID also exists on the v0 side. Events left over after
+ * invoice pairing are therefore counted, grouped by currency, amount and posting day (same-amount charges on one
+ * day could only pair arbitrarily) and kept unresolved, even when their totals match. `invoiceIdInOtherFields`
+ * counts v2024 transactions without INVOICE_ID whose other fields contain an unpaired v0 invoice ID as an exact
+ * token: a lead for review, never a pairing.
  */
 function verifyAdsCandidate(v0Events, transactions) {
     const failures = [];
@@ -390,27 +401,75 @@ function verifyAdsCandidate(v0Events, transactions) {
     const v0ByInvoice = new Map();
     let v0WithoutInvoice = 0;
     let v0DuplicateInvoices = 0;
+    const v0Unpaired = [];
     for (const event of v0Events) {
-        if (!event.invoiceId) v0WithoutInvoice++;
-        else if (v0ByInvoice.has(event.invoiceId)) v0DuplicateInvoices++;
-        else v0ByInvoice.set(event.invoiceId, event);
+        if (!event.invoiceId) { v0WithoutInvoice++; v0Unpaired.push(event); } else if (v0ByInvoice.has(event.invoiceId)) { v0DuplicateInvoices++; v0Unpaired.push(event); } else v0ByInvoice.set(event.invoiceId, event);
     }
     let v2024WithoutInvoice = 0;
     let v2024DuplicateInvoices = 0;
+    let v2024InvoiceNotInV0 = 0;
     const pairs = [];
     const used = new Set();
+    const v2024Unpaired = [];
     for (const tx of transactions) {
         const invoices = tx.relatedIds.INVOICE_ID || [];
-        if (invoices.length !== 1) { v2024WithoutInvoice++; continue; }
-        if (used.has(invoices[0])) { v2024DuplicateInvoices++; continue; }
+        if (invoices.length !== 1) { v2024WithoutInvoice++; v2024Unpaired.push({ tx, withoutInvoice: true }); continue; }
+        if (used.has(invoices[0])) { v2024DuplicateInvoices++; v2024Unpaired.push({ tx }); continue; }
         used.add(invoices[0]);
         if (v0ByInvoice.has(invoices[0])) pairs.push([v0ByInvoice.get(invoices[0]), tx]);
+        else { v2024InvoiceNotInV0++; v2024Unpaired.push({ tx }); }
     }
+    const pairedInvoices = new Set(pairs.map(([event]) => event.invoiceId));
+    for (const [invoice, event] of v0ByInvoice) if (!pairedInvoices.has(invoice)) v0Unpaired.push(event);
     if (v0WithoutInvoice || v2024WithoutInvoice) failures.push(`without exactly one invoice ID: v0 ${v0WithoutInvoice}, v2024 ${v2024WithoutInvoice}`);
     if (v0DuplicateInvoices || v2024DuplicateInvoices) failures.push(`repeated invoice IDs: v0 ${v0DuplicateInvoices}, v2024 ${v2024DuplicateInvoices}`);
     const unpairedV0 = v0Events.length - pairs.length;
     const unpairedV2024 = transactions.length - pairs.length;
     if (unpairedV0 || unpairedV2024) failures.push(`unpaired by invoice ID: v0 ${unpairedV0}, v2024 ${unpairedV2024}`);
+
+    // What is left after invoice pairing: compared for the record, never accepted.
+    const unpairedNet = (list, amountOf2, codeOf) => list.reduce((acc, x) => {
+        if (amountOf2(x) !== null && codeOf(x)) acc[codeOf(x)] = (acc[codeOf(x)] || 0) + amountOf2(x);
+        return acc;
+    }, {});
+    const v0Left = v0Unpaired.filter((e) => !e.problem);
+    const v2024Left = v2024Unpaired.map((u) => u.tx).filter((t) => t.totalAmount !== null && t.currencyCode);
+    const day = (date) => (date && !Number.isNaN(date.getTime()) ? date.toISOString().slice(0, 10) : "no-date");
+    const groups = new Map();
+    const group = (code, amount, date, side) => {
+        const key = `${code}|${cents(amount)}|${day(date)}`;
+        const entry = groups.get(key) || { currencyCode: code, amount: round2(amount), postedDay: day(date), v0: 0, v2024: 0 };
+        entry[side]++;
+        groups.set(key, entry);
+    };
+    v0Left.forEach((e) => group(e.currencyCode, e.amount, e.postedDate, "v0"));
+    v2024Left.forEach((t) => group(t.currencyCode, t.totalAmount, t.postedDate, "v2024"));
+    const groupList = [...groups.values()].sort((a, b) => `${a.currencyCode}|${a.postedDay}|${a.amount}`.localeCompare(`${b.currencyCode}|${b.postedDay}|${b.amount}`));
+    const v0Net = unpairedNet(v0Left, (e) => e.amount, (e) => e.currencyCode);
+    const v2024Net = unpairedNet(v2024Left, (t) => t.totalAmount, (t) => t.currencyCode);
+    const unpairedAny = v0Unpaired.length + v2024Unpaired.length > 0;
+    const totalsMatch = unpairedAny && v0Left.length === v0Unpaired.length && v2024Left.length === v2024Unpaired.length
+        && compareMoney(v0Net, v2024Net) === "match";
+    const leftInvoices = new Set(v0Unpaired.map((e) => e.invoiceId).filter(Boolean));
+    const invoiceIdInOtherFields = v2024Unpaired.filter((u) => u.withoutInvoice && u.tx.tokens && [...leftInvoices].some((id) => u.tx.tokens.has(id))).length;
+    if (v2024WithoutInvoice) {
+        failures.push(`${v2024WithoutInvoice} v2024 transaction(s) have no INVOICE_ID and no other identifier both APIs share: unresolved`
+            + (totalsMatch ? " although the unpaired totals match" : ""));
+    }
+    const pairing = {
+        byInvoiceId: pairs.length,
+        v2024WithoutInvoiceId: v2024WithoutInvoice,
+        v2024RepeatedInvoiceId: v2024DuplicateInvoices,
+        v2024InvoiceIdNotInV0: v2024InvoiceNotInV0,
+        v0WithoutInvoiceId: v0WithoutInvoice,
+        v0RepeatedInvoiceId: v0DuplicateInvoices,
+        v0InvoiceIdNotInV2024: v0Unpaired.length - v0WithoutInvoice - v0DuplicateInvoices,
+        fallback: "none: invoice ID is the only identifier both APIs expose",
+        unpaired: { v0: v0Unpaired.length, v2024: v2024Unpaired.length, resolution: unpairedAny ? "unresolved" : "none",
+            totalsMatch, v0Net: roundMap(v0Net), v2024Net: roundMap(v2024Net),
+            ambiguousGroups: groupList.filter((g) => g.v0 > 1 || g.v2024 > 1).length, groups: groupList },
+        invoiceIdInOtherFields,
+    };
 
     const sign = (amount) => (amount === null ? null : Math.sign(cents(amount)));
     const signs = { v0: {}, v2024: {}, mismatches: 0 };
@@ -442,6 +501,7 @@ function verifyAdsCandidate(v0Events, transactions) {
         currencies: { v0: [...new Set(v0Events.map((e) => e.currencyCode).filter(Boolean))].sort(),
             v2024: [...new Set(transactions.map((t) => t.currencyCode).filter(Boolean))].sort(), mismatches: currencyMismatches },
         dates: { mismatches: dateMismatches, maxDifferenceSeconds: maxDateDifferenceSeconds },
+        pairing,
     };
 }
 const CANDIDATE_VERIFIERS = Object.freeze({ advertising: (v0, transactions) => verifyAdsCandidate(v0.adsEvents, transactions) });
@@ -606,6 +666,7 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
             v2024Types: fresh ? Object.fromEntries(Object.entries(fresh.types).map(([k, v]) => [k, roundMap(v)])) : null,
             v2024ByStatus: fresh ? Object.fromEntries(Object.entries(fresh.byStatus).map(([k, v]) => [k, roundMap(v)])) : null,
             itemIdentity,
+            ...(status !== "match" ? { difference: classifyWindowDifference(status, old, fresh, { window, idsInWindow, namedAsOriginal }) } : {}),
             ...(status === "v2024-only" ? { v2024Diagnostics: fresh.transactions.map((tx) => diagnoseTransaction(tx, window, idsInWindow, namedAsOriginal)) } : {}) });
     }
 
@@ -726,6 +787,12 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
         v0UnmappedEventTypes: v0.otherEventTypes.map((e) => e.eventType),
         candidateMappings: nonOrderBuckets.filter((b) => b.candidate)
             .map((b) => `${b.bucket}:${b.v2024Types.join("+")}:${b.candidateVerification.accepted ? "accepted" : "rejected"}`),
+        // Per candidate bucket: how many events paired by invoice ID and how many stay unresolved without one.
+        candidatePairing: Object.fromEntries(nonOrderBuckets.filter((b) => b.candidate).map((b) => {
+            const p = b.candidateVerification.pairing;
+            return [b.bucket, { byInvoiceId: p.byInvoiceId, v2024WithoutInvoiceId: p.v2024WithoutInvoiceId, unresolvedV0: p.unpaired.v0,
+                unresolvedV2024: p.unpaired.v2024, unresolvedTotalsMatch: p.unpaired.totalsMatch }];
+        })),
         unresolvedAdjustmentTypes: adjustmentClassification.filter((a) => a.classification === "unresolved").map((a) => a.adjustmentType),
         empty,
     };
@@ -738,6 +805,16 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
         summary,
         // Output only: v2024-only orders by status, type, posting window position and likely cause.
         v2024OnlyDiagnostics: summarizeV2024OnlyDiagnostics(orders.filter((order) => order.status === "v2024-only")),
+        // Output only: every non-matching order by category and class. Each still fails the window.
+        orderDifferences: (() => {
+            const differing = orders.filter((order) => order.status !== "match");
+            const out = summarizeDifferences(differing.map((order) => order.difference), WINDOW_CLASSES);
+            out.transactions = differing.reduce((n, order) => n + (byOrder.get(order.orderId)?.transactions.length || 0), 0);
+            out.conserved = out.orders === orders.length - count("match")
+                && Object.values(out.byCategory).reduce((a, b) => a + b, 0) === out.orders
+                && Object.values(out.byClass).reduce((a, b) => a + b, 0) === out.orders;
+            return out;
+        })(),
         orders,
         nonOrder: { v0: Object.fromEntries(Object.entries(v0.nonOrder).map(([k, v]) => [k, roundMap(v)])),
             v2024ByType: Object.fromEntries(Object.entries(nonOrderByType).map(([k, v]) => [k, roundMap(v)])),
@@ -811,7 +888,154 @@ function summarizeV2024OnlyDiagnostics(orders) {
     return out;
 }
 
+// ---------------------------------------------------------------- order differences (output only)
+
+/**
+ * Every order that does not match gets one category and one class. Classes:
+ *   explained    a documented status or timing fact accounts for the whole difference, to the cent and currency
+ *                (still failing: an explanation is not a match);
+ *   needs-range  the money is plausibly in a neighbouring window; reconcileRange decides;
+ *   range-edge   (range only) the order touches the first or last day, or its release falls after the range;
+ *   unexplained  nothing above accounts for it.
+ * Explanations remove a named subset of v2024 transactions (or one v0 event kind) and require the rest to match
+ * v0 exactly, in every currency; at least one transaction (or v0 kind) must be kept. Nothing here changes
+ * a window's pass/fail.
+ */
+const DIFFERENCE_CLASSES = ["explained", "needs-range", "range-edge", "unexplained"];
+const worstClass = (classes) => classes.reduce((worst, c) => (DIFFERENCE_CLASSES.indexOf(c) > DIFFERENCE_CLASSES.indexOf(worst) ? c : worst), "explained");
+const netOfTransactions = (txs) => txs.reduce((net, tx) => {
+    if (tx.totalAmount !== null) net[tx.currencyCode || "UNKNOWN"] = (net[tx.currencyCode || "UNKNOWN"] || 0) + tx.totalAmount;
+    return net;
+}, {});
+/**
+ * True when leaving out `remove` makes the v2024 side equal v0 in every currency. At least one transaction must be
+ * kept; removing none never matches here, because the order already differs.
+ */
+function matchesWithout(v0Net, txs, remove) {
+    const kept = txs.filter((tx, i) => !remove(tx, i));
+    return kept.length > 0 && compareMoney(v0Net, netOfTransactions(kept)) === "match";
+}
+/** A v0 event kind (shipment, refund, serviceFee) whose removal makes v0 equal the v2024 side; at least one kind stays. */
+function v0KindWithout(kinds, v2024Net) {
+    const names = Object.keys(kinds);
+    if (names.length < 2) return null;
+    return names.find((kind) => compareMoney(names.filter((k) => k !== kind).reduce((net, k) => mergeInto(net, kinds[k]), {}), v2024Net) === "match") || null;
+}
+const signsDiffer = (a, b) => Object.keys(a).some((code) => code in b && Math.sign(cents(a[code])) * Math.sign(cents(b[code])) < 0);
+function moneyDelta(v0Net, v2024Net) {
+    const delta = {};
+    for (const code of new Set([...Object.keys(v0Net), ...Object.keys(v2024Net)])) delta[code] = (v2024Net[code] || 0) - (v0Net[code] || 0);
+    return roundMap(delta);
+}
+/** A release dropped where it repeats the same money as its linked deferred original in the same order. */
+function linkedRepeats(txs) {
+    const byId = new Map(txs.filter((tx) => tx.transactionId).map((tx) => [tx.transactionId, tx]));
+    const same = (a, b) => a.totalAmount !== null && b.totalAmount !== null && a.currencyCode === b.currencyCode && sameCents(a.totalAmount, b.totalAmount);
+    const dropped = new Set();
+    for (const tx of txs) {
+        for (const id of tx.deferredTransactionIds) { const original = byId.get(id); if (original && original !== tx && !dropped.has(original) && same(tx, original)) dropped.add(tx); }
+        for (const id of tx.releaseTransactionIds) { const release = byId.get(id); if (release && release !== tx && !dropped.has(tx) && same(tx, release)) dropped.add(release); }
+    }
+    return dropped;
+}
+
+// v2024-only transactions: diagnoseTransaction cause -> [category, class].
+const V2024_ONLY_CATEGORIES = Object.freeze({
+    "deferred:maturity-after-window": ["deferred-not-released", "explained"],
+    "deferred:no-maturity-date": ["deferred-not-released", "explained"],
+    "deferred:maturity-inside-window": ["deferred-past-maturity", "unexplained"],
+    "deferred:maturity-before-window": ["deferred-past-maturity", "unexplained"],
+    "deferred-released:maturity-after-window": ["released-after-window", "explained"],
+    "deferred-released:maturity-inside-window": ["released-inside-window-without-v0-event", "unexplained"],
+    "deferred-released:maturity-before-window": ["released-before-posting", "unexplained"],
+    "deferred-released:no-maturity-date": ["released-without-maturity-date", "needs-range"],
+    "released:deferred-original-outside-window": ["release-record-without-v0-event", "needs-range"],
+    "released:deferred-original-in-window": ["linked-pair-without-v0-event", "unexplained"],
+    "released:no-deferral-link": ["released-without-v0-event", "needs-range"],
+    "posted-outside-requested-window": ["posted-outside-window", "explained"],
+});
+
+/** One non-matching order in one window: category, class and the facts behind them (no identifiers). */
+function classifyWindowDifference(status, old, fresh, context) {
+    const txs = fresh ? fresh.transactions : [];
+    const diagnosed = txs.map((tx) => diagnoseTransaction(tx, context.window, context.idsInWindow, context.namedAsOriginal));
+    const v0Posted = (old?.postedDates || []).filter((d) => d && !Number.isNaN(d.getTime())).map((d) => d.getTime());
+    const v2024Posted = txs.map((tx) => tx.postedDate?.getTime()).filter((t) => Number.isFinite(t));
+    const facts = {
+        v2024Statuses: [...new Set(diagnosed.map((d) => d.status))].sort(),
+        v2024Types: [...new Set(diagnosed.map((d) => d.type))].sort(),
+        v0Kinds: old ? Object.keys(old.kinds).sort() : [],
+        postedPositions: diagnosed.reduce((acc, d) => tally(acc, d.posted), {}),
+        maturityPositions: diagnosed.reduce((acc, d) => tally(acc, d.maturity), {}),
+        deferralReasons: diagnosed.reduce((acc, d) => tally(acc, d.deferralReason || "none"), {}),
+        postedGapSeconds: v0Posted.length && v2024Posted.length ? Math.round((Math.min(...v2024Posted) - Math.min(...v0Posted)) / 1000) : null,
+        delta: moneyDelta(old?.net || {}, fresh?.net || {}),
+        transactions: txs.length,
+    };
+    const result = (category, cls, extra = {}) => ({ category, class: cls, ...extra, facts });
+    if (status === "mixed-deferred-released") return result("deferred-and-released-both-counted", "explained");
+    if (status === "linked-deferral-pair") return result("linked-pair-both-counted", "explained");
+    if (status === "v0-only") return result("v0-event-without-v2024-transaction", "needs-range");
+    if (status === "v2024-only") {
+        const parts = diagnosed.map((d) => V2024_ONLY_CATEGORIES[d.cause] || [d.cause, "unexplained"]);
+        const categories = [...new Set(parts.map(([category]) => category))];
+        if (categories.length === 1) return result(categories[0], parts[0][1]);
+        return result("mixed", worstClass(parts.map(([, cls]) => cls)), { parts: parts.reduce((acc, [category]) => tally(acc, category), {}) });
+    }
+    // Present on both sides with a different total (amount or currency).
+    if (matchesWithout(old.net, txs, (tx) => tx.transactionStatus === "DEFERRED")) return result("deferred-portion", "explained");
+    if (matchesWithout(old.net, txs, (tx, i) => tx.transactionStatus === "DEFERRED_RELEASED" && diagnosed[i].maturity === "after")) return result("released-after-window", "explained");
+    if (matchesWithout(old.net, txs, (tx, i) => diagnosed[i].posted !== "inside")) return result("posted-outside-window", "explained");
+    const repeats = linkedRepeats(txs);
+    if (matchesWithout(old.net, txs, (tx) => repeats.has(tx))) return result("linked-pair-counted-once", "explained");
+    const type = facts.v2024Types.find((t) => matchesWithout(old.net, txs, (tx) => (tx.transactionType || "UNKNOWN") === t));
+    if (type) return result("v2024-type-not-in-v0-window", "needs-range", { transactionType: type });
+    const kind = v0KindWithout(old.kinds, fresh.net);
+    if (kind) return result("v0-kind-not-in-v2024-window", "needs-range", { v0Kind: kind });
+    if (status === "currency-differs") return result("currency-mismatch", "unexplained");
+    if (signsDiffer(old.net, fresh.net)) return result("sign-differs", "unexplained");
+    return result("unexplained", "unexplained");
+}
+
+const WINDOW_CLASSES = ["explained", "needs-range", "unexplained"];
+function summarizeDifferences(entries, classes = DIFFERENCE_CLASSES) {
+    const out = { orders: entries.length, byClass: Object.fromEntries(classes.map((c) => [c, 0])), byCategory: {} };
+    for (const entry of entries) { out.byClass[entry.class]++; tally(out.byCategory, entry.category); }
+    return out;
+}
+
 // ---------------------------------------------------------------- coverage across windows (output only)
+
+/** One order over the whole range: null when it matches as-is, otherwise category, class and facts. */
+function classifyRangeDifference(status, { old, txs, nets, atRangeEdge, rangeEnd }) {
+    if (status === "match") return null;
+    const facts = { v2024Statuses: [...new Set(txs.flatMap((tx) => tx.statusHistory))].sort(),
+        v2024Types: [...new Set(txs.map((tx) => tx.transactionType || "UNKNOWN"))].sort(), v0Kinds: old ? Object.keys(old.kinds).sort() : [],
+        delta: moneyDelta(old?.net || {}, nets.asIs) };
+    const result = (category, cls, extra = {}) => ({ category, class: cls, ...extra, facts });
+    const maturityOf = (tx) => tx.deferral?.maturityDate?.getTime();
+    if (status === "match-linked-once") return result("linked-pair-counted-once", "explained");
+    if (status === "match-released-only" || status === "pending-deferred") {
+        // Without the window bounds the range end is unknown: whether the deferral should have matured is open.
+        if (rangeEnd === null) return result("deferred-pending-no-window-bounds", "needs-range");
+        const pastMaturity = txs.some((tx) => tx.transactionStatus === "DEFERRED" && maturityOf(tx) < rangeEnd);
+        return pastMaturity ? result("deferred-past-maturity", "unexplained") : result("deferred-pending-at-range-end", "explained");
+    }
+    if (status === "conflict") return result("conflicting-repeat", "unexplained");
+    if (atRangeEdge) return result("range-edge", "range-edge");
+    if (status === "v2024-only") {
+        const releasedAfter = rangeEnd !== null && txs.every((tx) => tx.transactionStatus === "DEFERRED_RELEASED" && maturityOf(tx) >= rangeEnd);
+        return releasedAfter ? result("released-after-range", "range-edge") : result("v2024-only-in-range", "unexplained");
+    }
+    if (status === "v0-only") return result("v0-only-in-range", "unexplained");
+    const type = facts.v2024Types.find((t) => matchesWithout(old.net, txs, (tx) => (tx.transactionType || "UNKNOWN") === t));
+    if (type) return result("v2024-type-not-in-v0", "unexplained", { transactionType: type });
+    const kind = v0KindWithout(old.kinds, nets.asIs);
+    if (kind) return result("v0-kind-not-in-v2024", "unexplained", { v0Kind: kind });
+    if (compareMoney(old.net, nets.asIs) === "currency-differs") return result("currency-mismatch", "unexplained");
+    if (signsDiffer(old.net, nets.asIs)) return result("sign-differs", "unexplained");
+    return result("unexplained", "unexplained");
+}
 
 const STATUS_RANK = { DEFERRED: 0, RELEASED: 1, DEFERRED_RELEASED: 1 };
 const dayDiff = (later, earlier) => Math.round((Date.parse(later) - Date.parse(earlier)) / 86_400_000);
@@ -837,10 +1061,22 @@ function reconcileRange(days) {
     let seenCount = 0;
     let duplicatesCollapsed = 0;
     const reportDates = days.map((day) => day.reportDate);
+    // With the window bounds (the script passes them) a date can be placed in its report day.
+    const bounded = days.length > 0 && days.every((day) => day.postedAfter && day.postedBefore);
+    const rangeEnd = bounded ? Date.parse(days[days.length - 1].postedBefore) : null;
+    const windowDayOf = (date) => {
+        if (!bounded) return undefined;
+        const time = date.getTime();
+        const day = days.find((d) => time >= Date.parse(d.postedAfter) && time < Date.parse(d.postedBefore));
+        if (day) return day.reportDate;
+        // postedBefore is exclusive and the writer's window ends at 23:59:59: the last second belongs to no window.
+        return time >= Date.parse(days[0].postedAfter) && time < rangeEnd ? "between-windows" : null;
+    };
     for (const day of days) {
         for (const [orderId, entry] of summarizeV0(day.v0Events || {}).orders) {
-            const order = v0Orders.get(orderId) || { net: {}, days: new Set() };
+            const order = v0Orders.get(orderId) || { net: {}, days: new Set(), kinds: {} };
             mergeInto(order.net, entry.net);
+            for (const [kind, net] of Object.entries(entry.kinds)) order.kinds[kind] = mergeInto(order.kinds[kind] || {}, net);
             order.days.add(day.reportDate);
             v0Orders.set(orderId, order);
         }
@@ -911,13 +1147,19 @@ function reconcileRange(days) {
         else if (collapsedChains && compareMoney(old.net, nets.linkedOnce) === "match") status = "match-linked-once";
         else status = "differs";
         const v2024OnlyInWindows = v2024Days.filter((day) => !v0Days.includes(day));
+        const atRangeEdge = !status.startsWith("match") && [...v0Days, ...v2024Days].some((day) => day === reportDates[0] || day === reportDates[reportDates.length - 1]);
+        const maturities = txs.map((tx) => tx.deferral?.maturityDate).filter((d) => d && !Number.isNaN(d.getTime()));
+        const maturityDay = maturities.length ? windowDayOf(maturities[0]) : null;
         orders.push({ orderId, status, v0Days, v2024Days,
             shiftDays: v0Days.length && v2024Days.length ? dayDiff(v0Days[0], v2024Days[0]) : null,
             v2024Statuses: [...new Set(txs.flatMap((tx) => tx.statusHistory))].sort(),
             v0Net: old ? roundMap(old.net) : null,
             v2024Net: { asIs: roundMap(nets.asIs), releasedOnly: roundMap(nets.releasedOnly), linkedOnce: roundMap(nets.linkedOnce) },
-            collapsedChains, v2024OnlyInWindows,
-            atRangeEdge: !status.startsWith("match") && [...v0Days, ...v2024Days].some((day) => day === reportDates[0] || day === reportDates[reportDates.length - 1]) });
+            collapsedChains, v2024OnlyInWindows, atRangeEdge,
+            // The window that holds the deferral's maturity date, against the first window v0 shows the order in.
+            maturity: !maturities.length ? "no-maturity-date" : maturityDay === undefined ? "no-window-bounds" : maturityDay === null ? "outside-range"
+                : maturityDay === "between-windows" ? "between-windows" : v0Days.length ? `v0-${dayDiff(v0Days[0], maturityDay)}-days-after-maturity-window` : "no-v0-event",
+            difference: classifyRangeDifference(status, { old, txs, nets, atRangeEdge, rangeEnd }) });
     }
 
     const resolved = orders.filter((order) => order.status.startsWith("match") && order.v2024OnlyInWindows.length);
@@ -930,7 +1172,10 @@ function reconcileRange(days) {
             orders: resolved.length,
             byStatusSet: resolved.reduce((acc, order) => tally(acc, order.v2024Statuses.join("+")), {}),
             byShiftDays: resolved.reduce((acc, order) => tally(acc, String(order.shiftDays)), {}),
+            // Does v0 show the money in the window where the deferral matured? ("v0-0-days-..." = the same window)
+            byMaturity: resolved.reduce((acc, order) => tally(acc, order.maturity), {}),
         },
+        differences: summarizeDifferences(orders.filter((order) => order.difference).map((order) => order.difference)),
         unresolvedAtRangeEdge: orders.filter((order) => order.atRangeEdge).length,
         transactions: { seen: seenCount, unique: unique.length, duplicatesCollapsed, conflicts: conflicts.size, withoutId: withoutId.length, assigned,
             conserved: seenCount === unique.length + duplicatesCollapsed && assigned === unique.length },
@@ -1016,5 +1261,5 @@ function createReadOnlySpReader({ http, credentials, authUrl = "https://api.amaz
 module.exports = {
     fetchTransactions, normalizeTransaction, flattenBreakdowns, summarizeV0, compareWindow, mergeV0Pages, exactTokens,
     redactReport, redactRange, createReadOnlySpReader, NON_ORDER_BUCKETS, sameCents, nonOrderMapProblems, parseAmount,
-    CANDIDATE_MAPPINGS, withCandidate, verifyAdsCandidate, reconcileRange, windowPosition, isCurrencyCode, readMoney, cents,
+    CANDIDATE_MAPPINGS, withCandidate, verifyAdsCandidate, reconcileRange, windowPosition, isCurrencyCode, readMoney, cents, V2024_ONLY_CATEGORIES,
 };

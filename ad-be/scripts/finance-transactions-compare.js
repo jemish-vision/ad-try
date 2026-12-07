@@ -27,9 +27,11 @@
  *   the unresolved ones counted by reason (no IDs). Output only; nothing is written.
  *
  * Diagnostics (output only, never change pass/fail): each day carries v2024OnlyDiagnostics (v2024-only orders by
- * status, type, posting window position, maturity date position and cause), nonOrder.adjustmentClassification, and
- * the report carries "range": order coverage over all days, counting a transaction once across windows
- * (see reconcileRange in the service and docs/migrations/FINANCE_V2024.md).
+ * status, type, posting window position, maturity date position and cause), orderDifferences (every non-matching
+ * order by category and class: explained, needs-range, unexplained), nonOrder.adjustmentClassification and, for a
+ * candidate, summary.candidatePairing (paired by invoice ID, without an invoice ID, unresolved). The report carries
+ * "range": order coverage over all days, counting a transaction once across windows, with each remaining
+ * difference classified (see reconcileRange in the service and docs/migrations/FINANCE_V2024.md).
  *
  * Exit code: 0 = every window passed, 2 = differences, empty or incomplete windows, 1 = error.
  */
@@ -169,7 +171,7 @@ async function main() {
             const adapter = adapted ? { stats: adapted.stats, unresolvedByReason: countBy(adapted.unresolved, "reason"),
                 deferredByReason: countBy(adapted.deferred, "deferralReason") } : undefined;
             days.push({ reportDate, postedAfter, postedBefore, ...result, ...(adapter ? { adapter } : {}) });
-            rawDays.push({ reportDate, v0Events, transactions });
+            rawDays.push({ reportDate, postedAfter, postedBefore, v0Events, transactions });
             const s = result.summary;
             console.log(`${reportDate}: ${s.passed ? "PASS" : s.empty ? "EMPTY" : "DIFFERENT"}  orders v0 ${s.v0Orders} / v2024 ${s.v2024Orders}`
                 + `  match ${s.match}  amount ${s.amountDiffers}  currency ${s.currencyDiffers}  deferred+released ${s.mixedDeferredReleased}`
@@ -185,6 +187,12 @@ async function main() {
                 + (s.candidateMappings.length ? `  candidates ${s.candidateMappings.join(",")}` : ""));
             const d = result.v2024OnlyDiagnostics;
             if (d.orders) console.log(`    v2024-only by status ${JSON.stringify(d.ordersByStatusSet)}  cause ${JSON.stringify(d.byCause)}  posted ${JSON.stringify(d.byPostedPosition)}`);
+            const od = result.orderDifferences;
+            if (od.orders) console.log(`    differences by class ${JSON.stringify(od.byClass)}  category ${JSON.stringify(od.byCategory)}${od.conserved ? "" : "  NOT CONSERVED"}`);
+            for (const [bucket, p] of Object.entries(s.candidatePairing || {})) {
+                console.log(`    candidate ${bucket}: paired by invoice ID ${p.byInvoiceId}, v2024 without invoice ID ${p.v2024WithoutInvoiceId},`
+                    + ` unresolved v0 ${p.unresolvedV0} / v2024 ${p.unresolvedV2024}${p.unresolvedTotalsMatch ? " (totals match, still unresolved: no shared identifier)" : ""}`);
+            }
             if (adapter) console.log(`    adapter: used ${adapter.stats.used}, deferred ${adapter.stats.deferred}, unresolved ${adapter.stats.unresolved} ${JSON.stringify(adapter.unresolvedByReason)}`);
         } catch (error) {
             const status = error?.response?.status;
@@ -200,10 +208,26 @@ async function main() {
     console.log(`\nRange (${r.windows} closed windows, output only): orders ${JSON.stringify(r.byStatus)}`
         + `  v2024-only resolved across windows ${r.v2024OnlyResolvedAcrossWindows.orders} ${JSON.stringify(r.v2024OnlyResolvedAcrossWindows.byShiftDays)} (by shift in days)`
         + `  unresolved at range edge ${r.unresolvedAtRangeEdge}  transactions ${JSON.stringify(r.transactions)}`);
+    console.log(`  maturity window vs first v0 window ${JSON.stringify(r.v2024OnlyResolvedAcrossWindows.byMaturity)}`);
+    console.log(`  remaining differences by class ${JSON.stringify(r.differences.byClass)}  category ${JSON.stringify(r.differences.byCategory)}`);
+    const pairing = {};
+    for (const day of days) {
+        for (const [bucket, p] of Object.entries(day.summary.candidatePairing || {})) {
+            const total = (pairing[bucket] ||= { byInvoiceId: 0, v2024WithoutInvoiceId: 0, unresolvedV0: 0, unresolvedV2024: 0, daysTotalsMatch: 0, daysWithUnresolved: 0 });
+            for (const key of ["byInvoiceId", "v2024WithoutInvoiceId", "unresolvedV0", "unresolvedV2024"]) total[key] += p[key];
+            if (p.unresolvedV0 || p.unresolvedV2024) { total.daysWithUnresolved++; if (p.unresolvedTotalsMatch) total.daysTotalsMatch++; }
+        }
+    }
+    for (const [bucket, p] of Object.entries(pairing)) {
+        console.log(`  candidate ${bucket} over the range: paired by invoice ID ${p.byInvoiceId}, v2024 without invoice ID ${p.v2024WithoutInvoiceId},`
+            + ` unresolved v0 ${p.unresolvedV0} / v2024 ${p.unresolvedV2024}; totals match on ${p.daysTotalsMatch} of ${p.daysWithUnresolved} day(s) with unresolved events,`
+            + " and those stay unresolved (amount and date are not an identifier)");
+    }
     if (flag("details")) {
         for (const day of shown.filter((d) => d.orders)) {
             for (const order of day.orders.filter((o) => o.status !== "match")) {
-                console.log(`    ${day.reportDate} ${order.orderId}  ${order.status}  v0 ${JSON.stringify(order.v0Net)}  v2024 ${JSON.stringify(order.v2024Net)}`);
+                console.log(`    ${day.reportDate} ${order.orderId}  ${order.status}  ${order.difference.class}:${order.difference.category}`
+                    + `  v0 ${JSON.stringify(order.v0Net)}  v2024 ${JSON.stringify(order.v2024Net)}`);
             }
             for (const claim of day.safetClaims.filter((c) => !c.foundInV2024 || !c.amountMatches)) {
                 console.log(`    ${day.reportDate} SAFE-T ${claim.claimId} ${claim.amount} ${claim.currencyCode}: ${claim.foundInV2024 ? "amount differs" : "not in v2024"}`);
