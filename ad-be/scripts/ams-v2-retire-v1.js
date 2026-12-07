@@ -45,10 +45,8 @@ run(async () => {
         const checkConfigAds = await getAccessToken(configId);
         for (const sub of archivable) {
             try {
-                if (sub.subscriptionId) {
-                    const result = await archiveAmsSubscription({ subscriptionId: sub.subscriptionId, profile, checkConfigAds });
-                    if (!result.success) throw new Error(typeof result.error === "string" ? result.error : JSON.stringify(result.error));
-                }
+                const result = await archiveAmsSubscription({ subscriptionId: sub.subscriptionId, profile, checkConfigAds });
+                if (!result.success) throw new Error(typeof result.error === "string" ? result.error : JSON.stringify(result.error));
                 await AmsSubscription.updateOne({ _id: sub._id, status: "ACTIVE" }, { $set: { status: "ARCHIVED", lastError: null } });
                 console.log(`  archived     ${sub.dataset}`);
             } catch (error) {
@@ -57,7 +55,7 @@ run(async () => {
                 process.exitCode = 1;
             }
         }
-        console.log("\nWhen every profile is retired, the V1 SQS worker and staged queue worker can be stopped (see the runbook).");
+        console.log("\nKeep V1 workers running for the remaining subscriptions, including the budget and management feeds. See the runbook.");
     } finally {
         await db.disconnect();
     }

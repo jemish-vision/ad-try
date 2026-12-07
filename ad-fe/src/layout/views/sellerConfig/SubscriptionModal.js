@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Toast from "../../../common/helper/toast/Toast";
 import { ApiManageSubscribeAMS } from "../../../api-wrapper/ApiAdsConfig";
+import { PAGE_ACTIONS, SYSTEM_PAGES } from "../../../common/constants";
+import { PermissionCheck } from "../../../helper/permission/PermissionCheck";
 import AmsV2StatusPanel from "./AmsV2StatusPanel";
 
 const DATASET_GROUPS = [
@@ -241,12 +243,11 @@ const SubscriptionModal = ({ show, onHide, rowData, refreshGrid }) => {
                             );
                         })}
 
-                        {/* AMS V2 (read-only) */}
-                        <div className="section-label" style={{ marginTop: 4 }}>{t("Amazon Marketing Stream V2")}</div>
                         <AmsV2StatusPanel
                             show={show}
                             configId={rowData?.configId?._id || rowData?.configId}
                             profileId={rowData?.profileId}
+                            canUpdateSettings={Boolean(PermissionCheck(SYSTEM_PAGES.SETTINGS, PAGE_ACTIONS.UPDATE))}
                         />
                     </div>
 

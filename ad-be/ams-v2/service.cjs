@@ -17,17 +17,24 @@ const { createRouter } = require("./routing.cjs");
 const { s3File } = require("./parquetSource.cjs");
 const { createOwnershipCache } = require("./ownershipCache.cjs");
 const { materializePartition } = require("./materialize.cjs");
+const { withProfileActivationLease, activateNext } = require("./activation.cjs");
 
 const FILE_LEASE_MS = 5 * 60_000;
 const PROJECT_EVERY_MS = 30_000;
 const SWEEP_EVERY_MS = 60_000;
 const MANAGEMENT_EVERY_MS = 60 * 60_000;
+const ACTIVATION_EVERY_MS = 10_000;
 const IDLE_MS = 5_000;
 
 const sleep = (ms, signal) => new Promise((resolve) => {
     if (signal?.aborted) return resolve();
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener?.("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+    const finish = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener("abort", finish, { once: true });
 });
 
 /**
@@ -58,12 +65,13 @@ function createService(deps) {
         ...(mappingFor ? { mappingFor } : {}),
     };
 
-    async function drainFiles(signal, limit = Infinity) {
+    async function drainFiles(signal, onProcessed) {
         let handled = 0;
-        while (!signal?.aborted && handled < limit) {
+        while (!signal?.aborted) {
             const result = await processNextTask(fileDeps);
             if (!result) break;
             handled += 1;
+            if (result.outcome === "DONE" && result.summary.partitions > 0) onProcessed?.();
         }
         return handled;
     }
@@ -74,12 +82,18 @@ function createService(deps) {
     async function afterPublish(partition, mapping) {
         if (config.mode !== "live" || !ownership || !models.Hourly) return;
         if (!(await ownership.profileHasV2(partition.configId, partition.profileId))) return;
-        const profile = await models.Profile.findOne({ configId: partition.configId, profileId: partition.profileId }).lean();
-        if (!profile) return;
-        // strict: if any owned row cannot be written in V1's format, nothing is written, the day
-        // stays pending with the error recorded, and reports keep their last complete state.
-        const result = await materializePartition({ models, ownership, profile, mapping }, partition, { strict: true });
-        log("info", `reports updated for ${partition.reportDate} profile ${partition.profileId}: ${result.written} V2 rows, ${result.removed} removed`);
+        const scope = { configId: partition.configId, profileId: partition.profileId };
+        const update = async () => {
+            await ownership.refresh();
+            if (!(await ownership.profileHasV2(partition.configId, partition.profileId))) return;
+            const profile = await models.Profile.findOne(scope).lean();
+            if (!profile) return;
+            // A busy lease leaves this generation pending for retry, without delaying publication.
+            const result = await materializePartition({ models, ownership, profile, mapping }, partition, { strict: true });
+            log("info", `reports updated for ${partition.reportDate} profile ${partition.profileId}: ${result.written} V2 rows, ${result.removed} removed`);
+        };
+        if (models.Activation) await withProfileActivationLease(models.Activation, scope, update, { clock });
+        else await update();
     }
 
     // Only live mode updates the report collection (and keeps reportsPending marks).
@@ -112,6 +126,11 @@ function createService(deps) {
         return pollAllowedProfiles(models, deps.fetchers(), { now: clock(), log, sinks });
     }
 
+    const canActivate = config.mode === "live" && config.autoActivateEnabled && models.Activation;
+    const activate = () => activateNext({ config, models, ownership, clock, log, mappingFor,
+        invalidate: deps.invalidate || require("./caches.cjs").invalidateProfileCaches, sleep: deps.activationSleep,
+    });
+
     /** One pass of everything, then return (local checks: node ams-v2/worker.js --once). */
     async function runOnce({ capture = true, files = true, project = true, management = false } = {}) {
         const summary = { captured: 0, files: 0, published: 0, abandoned: 0, management: null };
@@ -127,6 +146,7 @@ function createService(deps) {
         if (project) {
             summary.published = await projectAll();
             summary.reportsRetried = (await retryReports()).updated;
+            if (canActivate) summary.activation = await activate();
         }
         if (management) summary.management = await pollManagement();
         return summary;
@@ -135,6 +155,30 @@ function createService(deps) {
     /** Run until `signal` aborts. */
     async function start(signal, { capture = true, files = true, project = true, management = true } = {}) {
         const loops = [];
+        let wakeProjector = null;
+        let publicationPending = false;
+        const notifyProjector = () => {
+            publicationPending = true;
+            wakeProjector?.();
+        };
+        const sleepOrWake = (ms) => new Promise((resolve) => {
+            if (signal?.aborted) return resolve();
+            // A file can finish while the projector is still checking the previous batch.
+            if (publicationPending) {
+                publicationPending = false;
+                return resolve();
+            }
+            const finish = () => {
+                clearTimeout(timer);
+                signal?.removeEventListener("abort", finish);
+                wakeProjector = null;
+                publicationPending = false;
+                resolve();
+            };
+            const timer = setTimeout(finish, ms);
+            wakeProjector = finish;
+            signal?.addEventListener?.("abort", finish, { once: true });
+        });
         if (capture) {
             for (const realm of realms) loops.push(runCapture({ sqs: sqsFor(realm), models, realm, config, log, clock, signal }));
         }
@@ -143,7 +187,7 @@ function createService(deps) {
                 loops.push((async () => {
                     while (!signal.aborted) {
                         try {
-                            if (!(await drainFiles(signal))) await sleep(IDLE_MS, signal);
+                            if (!(await drainFiles(signal, project ? notifyProjector : undefined))) await sleep(IDLE_MS, signal);
                         } catch (error) {
                             log("error", `file worker error: ${error.message}`);
                             await sleep(IDLE_MS, signal);
@@ -152,17 +196,18 @@ function createService(deps) {
                 })());
             }
         }
-        const every = (ms, label, fn) => loops.push((async () => {
+        const every = (ms, label, fn, wait = (delay) => sleep(delay, signal)) => loops.push((async () => {
             while (!signal.aborted) {
                 try {
                     await fn();
                 } catch (error) {
                     log("error", `${label} error: ${error.message}`);
                 }
-                await sleep(ms, signal);
+                await wait(ms);
             }
         })());
-        if (project) every(PROJECT_EVERY_MS, "projector", async () => { await projectAll(signal); await retryReports(); });
+        if (project) every(PROJECT_EVERY_MS, "projector", async () => { await projectAll(signal); await retryReports(); }, sleepOrWake);
+        if (project && canActivate) every(ACTIVATION_EVERY_MS, "automatic activation", activate);
         every(SWEEP_EVERY_MS, "sweeper", async () => {
             const abandoned = await abandonStaleBuilds(models, clock());
             if (abandoned) log("warn", `retired ${abandoned} stalled generation build(s)`);

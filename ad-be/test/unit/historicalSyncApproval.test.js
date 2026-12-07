@@ -371,3 +371,130 @@ test('admin claims each request once, imports both account types and leaves fail
     await execute({ body: { syncIds: [ids[0]] } }, replay);
     assert.equal(replay.code, 404);
 });
+
+test('listing crons run once as snapshots across the full range and heartbeat updates progress', async () => {
+    const id = 'dddddddddddddddddddddddd';
+    const rows = [
+        { _id: id, profileId: 9, configId, groupId: 'CAMPAIGNS', type: 'ads', selectedSyncDays: 90, requestStatus: 'PENDING' },
+    ];
+    const dispatches = [];
+    const progressUpdates = [];
+    let finish;
+    const finished = new Promise(resolve => { finish = resolve; });
+    const batchStart = organization.indexOf('async function executeHistoricalSyncBatch(');
+    const batchEnd = organization.indexOf('\nexports.updateOrganizationBySuperAdmin', batchStart);
+    const firstStart = organization.indexOf('const asyncReportCrons');
+    const firstEnd = organization.indexOf('\nconst runReportCronByName', firstStart);
+    const execute = vm.runInNewContext(organization.slice(firstStart, firstEnd) + '\n' +
+        organization.slice(batchStart, batchEnd) + '\nexports.executeProfileSyncCron', {
+        exports: {}, CRON_JOBS: jobs,
+        ...queue,
+        runHistoricalSyncQueue: (work, options) => queue.runHistoricalSyncQueue(work, { ...options, maxAttempts: 1 }),
+        mongoose: objectIds,
+        writeAuditEvent: async () => {},
+        synchronizeDetailsSchema: {
+            findOneAndUpdate: (filter, update) => ({ lean: async () => {
+                const row = rows.find(r => r._id === filter._id && filter.requestStatus.$in.includes(r.requestStatus));
+                return row && Object.assign(row, update.$set);
+            } }),
+            updateOne: async (filter, update) => { progressUpdates.push([filter._id, update.$set.updatedAt]); },
+            findByIdAndUpdate: async (syncId, update) => Object.assign(rows.find(r => r._id === syncId), update.$set)
+        },
+        profileSchema: {
+            findOne: () => ({ lean: async () => ({ timezone: 'UTC' }) }),
+            updateOne: async () => {}
+        },
+        clearProfileCache: () => {}, clearActivePlanProfilesCache: () => {}, write_logs: () => {},
+        moment: () => require('moment-timezone').utc('2026-11-16'),
+        historicalReportFilter, reportDetailsSchema: { find: () => ({ lean: async () => [
+            { name: jobs.CAMPAIGN_LISTING },
+            { name: jobs.PRODUCT_ADS_LISTING },
+            { name: jobs.CAMPAIGN_REPORT },
+        ] }) },
+        runHistoricalCronChunk: async (settings, phase) => {
+            dispatches.push([settings.reportName, settings.startDate, settings.endDate, phase]);
+            return { status: 'COMPLETED' };
+        },
+        cron_logs: ({ message }) => { if (message.includes('Sync batch completed')) finish(); }
+    });
+    const res = reply();
+    await execute({ body: { syncIds: [id] } }, res);
+    assert.equal(res.code, 200);
+    await finished;
+    assert.equal(rows[0].requestStatus, 'COMPLETED');
+    assert.deepEqual(dispatches, [
+        [jobs.CAMPAIGN_LISTING, '2026-08-18', '2026-11-15', undefined],
+        [jobs.PRODUCT_ADS_LISTING, '2026-08-18', '2026-11-15', undefined],
+        [jobs.CAMPAIGN_REPORT, '2026-08-18', '2026-09-16', 'submit'],
+        [jobs.CAMPAIGN_REPORT, '2026-09-17', '2026-10-16', 'submit'],
+        [jobs.CAMPAIGN_REPORT, '2026-10-17', '2026-11-15', 'submit'],
+    ]);
+    assert.equal(progressUpdates.length, 1);
+    assert.equal(progressUpdates[0][0], id);
+});
+
+test('cronListCampaignsFromAmazon tolerates transient status history errors without leaving cronjobid PENDING', async () => {
+    const campaignSource = read('controllers/campaign.controller');
+    const fn = campaignSource.slice(
+        campaignSource.indexOf('exports.cronListCampaignsFromAmazon ='),
+        campaignSource.indexOf('async function processSPCampaigs('),
+    );
+    const updates = [];
+    const logs = [];
+    const context = {
+        exports: {}, global: {}, process: { env: { AMS_V2_CHANGE_HISTORY_ENABLED: 'true' } }, Number, String, Date, Promise, moment,
+        limit: fnArg => fnArg(),
+        cron_logs: entry => logs.push(entry),
+        getAllowedSyncProfiles: async () => [{ profileId: 123, configId: String(configId) }],
+        profileSchema: { find: () => ({ lean: async () => [{ _id: configId, configId, profileId: 123, name: 'CK', timezone: 'UTC' }] }) },
+        getAccessToken: async () => ({ adsAccessToken: 'tok' }),
+        processSPCampaigs: async () => {},
+        processSBCampaigs: async () => {},
+        processSDCampaigs: async () => {},
+        syncProfileCampaignStatusHistory: async () => { throw new Error('Amazon is currently busy processing data for this profile.'); },
+        syncProfileEntityChangeHistory: async () => ({ unmapped: 2 }),
+        cronJobHistorySchema: {
+            findByIdAndUpdate: async (id, update) => updates.push([id, update]),
+            findOneAndUpdate: () => ({ lean: async () => ({}) }),
+        },
+    };
+    vm.runInNewContext(fn, context);
+    await context.exports.cronListCampaignsFromAmazon({ configId, profileId: 123, cronjobid: 'hist-1', dates: ['2026-12-01'] });
+    assert.deepEqual(updates.map(([id, u]) => [id, { ...u }]), [['hist-1', { status: 'COMPLETED' }]]);
+    assert.ok(logs.some(entry => entry.log_type === 'warn' && entry.message.includes('Amazon is currently busy')));
+    assert.ok(logs.some(entry => entry.log_type === 'warn' && entry.message.includes('2 unmapped event')));
+});
+
+test('historical sync queue activates background-worker context for amazonAxios rate-limit waits', async () => {
+    const executionContext = require('../../api-server/helper/executionContext');
+    const amazonAxiosSource = read('helper/amazonAxios');
+    const fnStart = amazonAxiosSource.indexOf('function isBackgroundWorkerExecution(');
+    const fnEnd = amazonAxiosSource.indexOf('\namazonAxios.interceptors', fnStart);
+    const isBackgroundWorkerExecution = vm.runInNewContext(
+        `${amazonAxiosSource.slice(fnStart, fnEnd)}\nisBackgroundWorkerExecution`,
+        {
+            isBackgroundWorkerContextActive: executionContext.isBackgroundWorkerContextActive,
+            process: { env: {}, argv: ['node', 'app.js'] },
+        },
+    );
+
+    assert.equal(executionContext.isBackgroundWorkerContextActive(), false);
+    assert.equal(isBackgroundWorkerExecution({}), false);
+
+    let observedInTask = null;
+    await queue.runHistoricalSyncQueue([{ id: 'bg-check', isReport: false }], {
+        execute: async () => {
+            await Promise.resolve();
+            observedInTask = {
+                active: executionContext.isBackgroundWorkerContextActive(),
+                detected: isBackgroundWorkerExecution({}),
+                explicitFalse: isBackgroundWorkerExecution({ meta: { isBackgroundWorker: false } }),
+            };
+            return { status: 'COMPLETED' };
+        },
+        fail: async () => {},
+    });
+
+    assert.deepEqual(observedInTask, { active: true, detected: true, explicitFalse: false });
+    assert.equal(executionContext.isBackgroundWorkerContextActive(), false);
+});

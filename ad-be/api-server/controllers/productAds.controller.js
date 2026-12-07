@@ -1592,7 +1592,7 @@ async function sdGenerateReport(
   if (!existing) {
     let createResp;
     try {
-      createResp = await phaseRetry(() => amazonAxios({
+      const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
         method: "POST",
         url: `${getAccount.amazonUrl}/reporting/reports`,
         headers: {
@@ -1603,7 +1603,7 @@ async function sdGenerateReport(
         },
         data: {
           name: "",
-          startDate,
+          startDate: reqStartDate,
           endDate,
           configuration: {
             adProduct: "SPONSORED_DISPLAY",
@@ -1628,6 +1628,10 @@ async function sdGenerateReport(
         },
         meta: { configId, tokenKey: "adsAccessToken" },
       }));
+      createResp = historicalPhase?.postWithRetention
+        ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+        : await submitPost(startDate);
+      if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
     } catch (err) {
       cron_logs({
         message: `[Product Ads Report SD] Report creation failed for profile ${profileId}: ${err?.response?.data?.message || err.message}`,

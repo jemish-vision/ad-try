@@ -108,6 +108,7 @@ test("V1's budget-usage handler leaves budget state to V2 but keeps the usage fi
     const v1 = await run(false);
     assert.equal(v1.observed.length, 1);
     assert.equal(v1.updates[0].u.$set["budgetTracking.isOutOfBudget"], false);
+    assert.equal(v1.updates[0].q.$and.length, 2, "rolling back retains both timestamp checks");
 });
 
 // ---------------------------------------------------------------- V2 polling feeds the app's records
@@ -120,39 +121,42 @@ function world() {
     return { SP, observed, store };
 }
 
-const fetchers = (servingStatus) => ({
+const fetchers = (servingStatus, usage) => ({
     SP: async () => [{ campaignId: 111, state: "ENABLED", budget: { budget: 20, budgetType: "DAILY" }, extendedData: { servingStatus } }],
     SB: async () => [],
     SD: async () => [],
+    ...(usage && { budgetUsage: async () => ({ observations: [{ campaignId: "111", budget: 20, ...usage }], rejected: 0 }) }),
 });
 
 test("once budget tracking is on V2, polls feed status history and the day's budget tracking", async () => {
     const { SP, observed, store } = world();
     const sinks = createAppSinks({ ownership: onV2(false, { management: true }), campaignModels: { SP }, observe: async (row) => observed.push(row) });
     const t1 = new Date("2026-12-01T10:00:00Z");
-    const result = await pollProfile(store, fetchers("CAMPAIGN_OUT_OF_BUDGET"), PROFILE, { now: t1, sinks });
+    const result = await pollProfile(store, fetchers("CAMPAIGN_OUT_OF_BUDGET", { percentage: 100.06, at: t1 }), PROFILE, { now: t1, sinks });
     assert.equal(result.applied, 1);
     assert.deepEqual(observed.map((o) => `${o.dimension}=${o.value}`), ["STATE=ENABLED", "DELIVERY=CAMPAIGN_OUT_OF_BUDGET", "IN_BUDGET=OUT_OF_BUDGET"]);
     assert.ok(observed.every((o) => o.adType === "SP" && o.campaignId === "111" && o.timestamp === t1));
-    assert.deepEqual(SP.docs[0].budgetTracking, { lastUsagePercentage: 100, isOutOfBudget: true, lastUpdated: t1 });
+    assert.deepEqual(SP.docs[0].budgetTracking, { lastUsagePercentage: 100.06, estimatedSpend: 20.01, usageUpdatedAt: t1, isOutOfBudget: true, lastUpdated: t1 });
 
     const t2 = new Date("2026-12-01T12:00:00Z");
-    await pollProfile(store, fetchers("CAMPAIGN_STATUS_ENABLED"), PROFILE, { now: t2, sinks });
-    assert.deepEqual(SP.docs[0].budgetTracking, { lastUsagePercentage: null, isOutOfBudget: false, lastUpdated: t2 });
+    await pollProfile(store, fetchers("CAMPAIGN_STATUS_ENABLED", { percentage: 99.28, at: t2 }), PROFILE, { now: t2, sinks });
+    assert.deepEqual(SP.docs[0].budgetTracking, { lastUsagePercentage: 99.28, estimatedSpend: 19.86, usageUpdatedAt: t2, isOutOfBudget: false, lastUpdated: t2 });
 
     // An older poll result arriving late does not overwrite a newer one.
-    await pollProfile(store, fetchers("CAMPAIGN_OUT_OF_BUDGET"), PROFILE, { now: t1, sinks });
+    await pollProfile(store, fetchers("CAMPAIGN_OUT_OF_BUDGET", { percentage: 100.06, at: t1 }), PROFILE, { now: t1, sinks });
     assert.equal(SP.docs[0].budgetTracking.isOutOfBudget, false);
+    assert.equal(SP.docs[0].budgetTracking.lastUsagePercentage, 99.28);
 });
 
 test("while budget tracking is still V1, polls only record their own observations", async () => {
     const { SP, observed, store } = world();
     const sinks = createAppSinks({ ownership: onV2(false), campaignModels: { SP }, observe: async (row) => observed.push(row) });
-    const result = await pollProfile(store, fetchers("CAMPAIGN_OUT_OF_BUDGET"), PROFILE, { now: new Date("2026-12-01T10:00:00Z"), sinks });
+    const now = new Date("2026-12-01T10:00:00Z");
+    const result = await pollProfile(store, fetchers("CAMPAIGN_OUT_OF_BUDGET", { percentage: 100.06, at: now }), PROFILE, { now, sinks });
     assert.equal(result.applied, 0);
     assert.equal(observed.length, 0);
     assert.deepEqual(SP.docs[0].budgetTracking, { lastUsagePercentage: 40 });
-    assert.equal(store.Observation.docs.length, 1);
+    assert.equal(store.Observation.docs.length, 2);
 });
 
 test("every V1 hourly writer is wired to route hours owned by V2 to V1's side collection", () => {

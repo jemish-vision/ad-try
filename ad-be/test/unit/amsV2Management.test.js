@@ -1,15 +1,32 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
 const mongoose = require("mongoose");
 
 const models = require("../../ams-v2/models.cjs");
 const { declaredIndexes } = require("../../ams-v2/indexPlan.cjs");
-const { campaignState, pollProfile, pollAllowedProfiles } = require("../../ams-v2/management.cjs");
+const { campaignState, pollProfile, pollAllowedProfiles, waitForRedisReady } = require("../../ams-v2/management.cjs");
 const { createFakeModel } = require("../helpers/fakeMongoModel");
 
 const uniqueOf = (model) => declaredIndexes(model).filter((i) => i.options.unique).map((i) => Object.keys(i.key));
 const CONFIG = new mongoose.Types.ObjectId();
 const PROFILE = { configId: CONFIG, profileId: 10, amazonUrl: "https://advertising-api-eu.amazon.com" };
+
+test("the first management poll waits for Redis readiness and surfaces connection failure", async () => {
+    const client = new EventEmitter();
+    const ready = waitForRedisReady(client);
+    assert.equal(client.listenerCount("ready"), 1);
+    client.isReady = true;
+    client.emit("ready");
+    await ready;
+    await waitForRedisReady(client);
+    assert.equal(client.listenerCount("ready"), 0);
+
+    const failed = new EventEmitter();
+    const waiting = waitForRedisReady(failed);
+    failed.emit("error", new Error("unreachable"));
+    await assert.rejects(waiting, /Redis was not ready/);
+});
 
 function makeStore() {
     return {
@@ -56,6 +73,32 @@ test("one ad product failing does not stop the others and is reported", async ()
     assert.deepEqual(result.failedProducts, ["SB"]);
     assert.match(result.errors[0], /HTTP 429/);
     assert.equal(store.Observation.docs.length, 2);
+});
+
+test("budget polling keeps Amazon's source time, exact usage, and campaign status on partial failures", async () => {
+    const store = makeStore();
+    const fetch = fetchers({ sp: [{ campaignId: 1, state: "ENABLED" }, { campaignId: 2, state: "PAUSED" }] });
+    let at = new Date("2026-12-01T00:00:00Z");
+    let percentage = 100.06;
+    fetch.budgetUsage = async (profile, product, ids) => {
+        assert.deepEqual([profile, product, ids], [PROFILE, "SP", ["1"]]);
+        return { observations: [{ campaignId: "1", percentage, budget: 150, at }], rejected: 0 };
+    };
+    const poll = async hour => pollProfile(store, fetch, PROFILE, { now: new Date(`2026-12-01T0${hour}:00:00Z`) });
+    assert.equal((await poll(1)).changed, 3);
+    assert.equal((await poll(2)).changed, 0, "a repeat of the same provider sample is a no-op");
+    at = new Date("2026-12-01T02:30:00Z");
+    assert.equal((await poll(3)).changed, 1, "a new sample preserves the updated provider time");
+    at = new Date("2026-12-01T02:00:00Z");
+    percentage = 99.28;
+    assert.equal((await poll(4)).changed, 0, "an older percentage cannot replace a newer sample");
+    const budgets = store.Observation.docs.filter(row => row.entityType === "BUDGET");
+    assert.equal(budgets.length, 2);
+    assert.equal(budgets[1].state.budgetUsagePercentage, 100.06);
+    assert.equal(budgets[1].sourceUpdatedAt.toISOString(), "2026-12-01T02:30:00.000Z");
+    fetch.budgetUsage = async () => ({ observations: [], rejected: 1 });
+    assert.deepEqual((await poll(5)).errors, ["SP budget usage missing for 1 campaigns"]);
+    assert.equal(store.Observation.docs.filter(row => row.entityType === "CAMPAIGN").length, 2);
 });
 
 test("only allowed profiles are polled, and each mapping records when or why polling failed", async () => {

@@ -1,10 +1,12 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const { getEventListeners } = require("node:events");
 const mongoose = require("mongoose");
 
 const models = require("../../ams-v2/models.cjs");
 const { declaredIndexes } = require("../../ams-v2/indexPlan.cjs");
 const { createService } = require("../../ams-v2/service.cjs");
+const { upsertTasks } = require("../../ams-v2/inbox.cjs");
 const { readPublishedRows } = require("../../ams-v2/generations.cjs");
 const { compareDay } = require("../../ams-v2/compare.cjs");
 const { proposeMapping } = require("../../ams-v2/mapping.cjs");
@@ -139,6 +141,50 @@ test("end to end: SQS notification -> S3 file -> facts -> published report rows 
     assert.deepEqual({ captured: second.captured, files: second.files, published: second.published }, { captured: 1, files: 0, published: 0 });
     assert.equal(s.FileTask.docs.length, 1);
     assert.equal(s.Fact.docs.length, 2);
+});
+
+test("the running projector wakes during a backlog and releases its abort listener", async () => {
+    const body = await deliveredFile([{ version: 5n, advertiserAccountId: ACCOUNT, adProduct: "SPONSORED_PRODUCTS",
+        timeWindowStart: new Date("2026-11-30T10:00:00Z"), campaignId: 111n, targetId: 1n, impressions: 100n, clicks: 7n, cost: 123456789n }]);
+    const open = () => memoryFile(body.buffer.slice(body.byteOffset, body.byteOffset + body.length));
+    const mapping = { ...proposeMapping("ads-performance-v1", (await openParquet(open())).columns), confirmed: true };
+    const s = store();
+    await upsertTasks(s, REALM, [KEY, KEY.replace("part-0", "part-1")].map(key => ({ key, bucket: BUCKET })));
+    const controller = new AbortController();
+    const firstFile = Promise.withResolvers();
+    const secondFile = Promise.withResolvers();
+    const published = Promise.withResolvers();
+    let opened = 0;
+    const service = createService({
+        config: CONFIG_SETTINGS, models: s, owner: "backlog-test", mappingFor: () => mapping,
+        openFile: async () => {
+            opened += 1;
+            await (opened === 1 ? firstFile.promise : secondFile.promise);
+            return open();
+        },
+        log(level, message) {
+            if (message.startsWith("published ")) published.resolve(getEventListeners(controller.signal, "abort").length);
+        },
+    });
+    const running = service.start(controller.signal, { capture: false, management: false });
+    let timeout;
+    try {
+        await new Promise(resolve => setImmediate(resolve));
+        firstFile.resolve();
+        const listeners = await Promise.race([
+            published.promise,
+            new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("Projector did not wake during backlog")), 1500); }),
+        ]);
+        assert.equal(opened, 2);
+        assert.equal(listeners, 1, "only the sweeper wait has an abort listener while publishing");
+    } finally {
+        clearTimeout(timeout);
+        controller.abort();
+        firstFile.resolve();
+        secondFile.resolve();
+        await running;
+    }
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
 });
 
 test("the shadow comparison reports differences and missing hours", () => {

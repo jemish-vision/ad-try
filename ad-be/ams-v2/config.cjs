@@ -176,8 +176,12 @@ function loadAmsV2Config({ env = process.env, requireComplete = false } = {}) {
     const visibilitySeconds = integer(env, "AMS_V2_VISIBILITY_SECONDS", 300, 30, 43200, problems);
     const automationEnabled = flag(env, "AMS_V2_AUTOMATION_ENABLED", false, problems);
     const customerAlertsEnabled = flag(env, "AMS_V2_CUSTOMER_ALERTS_ENABLED", false, problems);
+    const autoActivateEnabled = flag(env, "AMS_V2_AUTO_ACTIVATE_ENABLED", false, problems);
     if (mode === "shadow" && (automationEnabled || customerAlertsEnabled)) {
         problems.push("AMS_V2_AUTOMATION_ENABLED and AMS_V2_CUSTOMER_ALERTS_ENABLED must be false while AMS_V2_MODE=shadow");
+    }
+    if (autoActivateEnabled && (!enabled || mode !== "live")) {
+        problems.push("AMS_V2_AUTO_ACTIVATE_ENABLED requires AMS_V2_ENABLED=true and AMS_V2_MODE=live");
     }
 
     const accessKeyId = text(env, "AMS_V2_AWS_ACCESS_KEY_ID");
@@ -207,6 +211,7 @@ function loadAmsV2Config({ env = process.env, requireComplete = false } = {}) {
         visibilitySeconds,
         automationEnabled,
         customerAlertsEnabled,
+        autoActivateEnabled,
     };
     // Keep the secret out of JSON.stringify, logs and error messages.
     Object.defineProperty(config, "credentials", { value: credentials, enumerable: false });
@@ -226,7 +231,8 @@ function describeAmsV2Config(config) {
     const keys = config.credentials ? `keys ${config.credentials.accessKeyId.slice(0, 4)}…` : "default AWS credentials";
     return `AMS V2 ${config.enabled ? "enabled" : "disabled"}, mode=${config.mode}, realms: ${realms}, `
         + `concurrency=${config.concurrency}, visibility=${config.visibilitySeconds}s, `
-        + `automation=${config.automationEnabled ? "on" : "off"}, customer alerts=${config.customerAlertsEnabled ? "on" : "off"}, ${keys}`;
+        + `automation=${config.automationEnabled ? "on" : "off"}, customer alerts=${config.customerAlertsEnabled ? "on" : "off"}, `
+        + `automatic activation=${config.autoActivateEnabled ? "on" : "off"}, ${keys}`;
 }
 
 module.exports = {

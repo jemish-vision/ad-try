@@ -4,6 +4,7 @@
 module.exports = {
     amsV2AccountMapping: require("../api-server/models/amsV2AccountMapping.model"),
     amsV2Subscription: require("../api-server/models/amsV2Subscription.model"),
+    amsV2Activation: require("../api-server/models/amsV2Activation.model"),
     amsV2Notification: require("../api-server/models/amsV2Notification.model"),
     amsV2FileTask: require("../api-server/models/amsV2FileTask.model"),
     amsV2Fact: require("../api-server/models/amsV2Fact.model"),

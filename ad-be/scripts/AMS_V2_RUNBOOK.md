@@ -8,6 +8,44 @@ Every step and command to run AMS V2, from a fresh start: first **locally in sha
 - Scripts that change something are **dry runs unless you add `--apply`**.
 - Never run the V1 SQS worker (`ams-worker/index.js`) on your local machine: it would take messages from the live V1 queues.
 
+## Bulk production cutover and new-profile activation
+
+Deploy the V1 fixes, install the usual production dependencies, and run the AWS preflight before starting the V2 service. Run the index migration again for the new activation records:
+
+```bash
+node scripts/ams-v2-preflight.js --check-v1-denied --read-sample
+node scripts/ams-v2-migrate.js
+node scripts/ams-v2-migrate.js --apply
+```
+
+In your production backend, use `AMS_V2_ENABLED=true` and `AMS_V2_MODE=live`. The V2 worker can run with `--no-management` while V1 owns Budget Usage and Campaign, Ad Group, and Target Change History.
+
+### Existing profiles
+
+Run one preview for all active profiles. First verify traffic and conversions for the V2 profiles in scope. The command checks published coverage and report compatibility. The boundary must be a whole UTC hour. Review any blocked profiles and the scope of the rollout, then repeat with `--apply`.
+
+```bash
+node scripts/ams-v2-bulk-rollout.js --from <UTC_HOUR>
+node scripts/ams-v2-bulk-rollout.js --from <UTC_HOUR> --apply
+```
+
+To also connect active profiles with a live V1 Traffic or Conversion subscription, enable `AMS_V2_AUTO_ACTIVATE_ENABLED=true` in the backend and V2 worker environments. Ensure the worker has loaded that setting. Then run:
+
+```bash
+node scripts/ams-v2-bulk-rollout.js --from <UTC_HOUR> --connect-missing
+node scripts/ams-v2-bulk-rollout.js --from <UTC_HOUR> --connect-missing --apply
+```
+
+The preview reads local records only. On apply, the command verifies missing account mappings through Amazon Ads and creates or adopts the performance subscription. Ready profiles switch at the supplied boundary. Profiles marked `activation-queued` keep V1 while the worker waits for usable data, then switch at a verified recent hour. Unknown subscription outcomes require reconciliation, and manually cancelled activations require review. The command keeps V1 capture unless you separately request retirement. A deferred activation itself never archives V1 subscriptions.
+
+Repeat the command with the same boundary to resume or process profiles that become ready later. Exit code 2 means some profiles or subscriptions need attention. Read the individual results because eligible profiles may already have switched. The default keeps the V1 performance subscriptions active during the rollback window. If you explicitly choose to stop V1 performance capture on cutover day, preview and then apply with `--retire-v1-performance-now`. The command archives only the V1 traffic and conversion subscriptions that pass checks for their own ad product. Budget Usage and all three Change History feeds stay on V1. If you later roll back, hours after performance capture stopped may require independent recovery.
+
+### New profiles
+
+Set `AMS_V2_AUTO_ACTIVATE_ENABLED=true` in the API and AMS V2 worker environments, then restart those services. This option is off by default. In **Manage Subscriptions**, save **Budget Usage**, **Campaigns**, **Ad Groups**, and **Targets** on V1. Click **Connect V2**. The API records an activation request and the worker applies the performance switch when usable hourly data passes its coverage checks. The modal shows waiting, switching, or a reason to investigate. Previously connected profiles retain their current report source until an explicit activation or the bulk rollout processes them.
+
+Keep `AMS_V2_AUTOMATION_ENABLED=false` and `AMS_V2_CUSTOMER_ALERTS_ENABLED=false` until their workflows are verified. Set each to `true` independently after its production validation, and restart the services that run it. These flags are separate from ingestion and report source ownership.
+
 ## 0. Order of work
 
 | Step | Who | Where | Section |
@@ -180,7 +218,7 @@ Expected: `Tests: 5 passed`.
 Done by the AWS operator, in the same AWS account as the V1 queues:
 
 1. **Three CloudFormation stacks** from Amazon's V2 template (`StreamV2_S3_CF_Template.yaml`): NA in `us-east-1`, EU in `eu-west-1`, FE in `us-west-2`. Copy each stack's **Outputs** into the `.env` block (A6).
-2. **V2 IAM user** with only: `s3:GetObject` on the three data buckets' objects; `s3:ListBucket` and `s3:GetBucketLocation` on the buckets; `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes` on the three queues; `sqs:GetQueueAttributes` on the three dead-letter queues; `kms:Decrypt` on the six KMS keys. Its keys go into `AMS_V2_AWS_*`.
+2. **V2 IAM user** with only: `s3:GetObject` and `s3:GetObjectVersion` on the configured V2 data buckets' objects (the worker reads a pinned version); `s3:ListBucket` and `s3:GetBucketLocation` on the buckets; `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes` on the configured V2 queues; `sqs:GetQueueAttributes` on their dead-letter queues; `kms:Decrypt` on the V2 data and queue keys. Its keys go into `AMS_V2_AWS_*`.
 3. **KMS key policies** must contain the account root statement (`arn:aws:iam::<account>:root`), otherwise no IAM user can decrypt.
 
 ### B1. Preflight (read-only)
@@ -822,7 +860,7 @@ node scripts/ams-v2-switch.js to-v2 --config <CONFIG_ID> --profile <PROFILE_ID> 
 node scripts/ams-v2-switch.js to-v2 --config <CONFIG_ID> --profile <PROFILE_ID> --from <NOW_HOUR> --contract management --apply
 ```
 
-From then on V2 polling owns the in/out-of-budget state and the campaign-state history for that profile. V1's budget-usage messages still record the budget usage percentage and estimated spend (V2 polling has no percentage), never over a newer V2 update. Check with the K7 query on the live database after the next polling run (`journalctl` shows `management poll profile <id>: …`).
+From then on V2 polling owns the in/out-of-budget state and campaign-state history for that profile. Both feeds can provide the budget usage percentage and estimated spend during coexistence. The application checks the usage timestamp before overwriting a sample. Check with the K7 query after the next polling run (`journalctl` shows `management poll profile <id>: …`).
 
 ### L5. Roll back (any time)
 
@@ -883,18 +921,24 @@ node scripts/ams-v2-subscriptions.js archive --realm <REALM> --id <local record 
 
 Only the V1 **traffic and conversion** feeds (`sp/sb/sd-traffic`, `sp/sb/sd-conversion`) have a V2 replacement in this release. These V1 feeds are **always kept**, and the script never archives them:
 
-- `budget-usage`: V2 polling gives in/out-of-budget, but the budget usage percentage (near-limit alerts, recommendations, chatbot budget insights) still comes from V1.
+- `budget-usage`: V2 polling reads in/out-of-budget and Amazon's campaign usage percentage for SP, SB and SD. Keep V1 for event coverage. In TOPLOT's sampled Amazon history, 5 of 33 completed out-of-budget intervals lasted less than the one-hour polling interval. The shortest lasted about six minutes. History can recover a past transition, while timely alerts require a separate latency check.
+
+For fresh History API events, compare the original event time (`createdAt`) with the first successful import time (`ingestedAt`). This measures end-to-end delay, including the poll interval. Exclude backfills and records imported before this field was added. Compare campaign-days with the V1 stream as well. In a TOPLOT coexistence test, V1 recorded two out-of-budget transitions and two recoveries for a Sponsored Display campaign on December 1–2, 2026. Querying Amazon's History API directly for that campaign and date range returned zero events. Keep the V1 budget feed active while verifying a replacement for these gaps.
 - `campaigns`, `adgroups`, `targets` (and the `ads-campaign-management-*` names): V2 polling reads campaign state and budget status only; these V1 feeds also bring ad group and target updates and the campaign/ad group/target change records.
+
+The existing Amazon Ads History API integration imports campaign status and budget-availability events. The extended importer runs after Campaign Listing when `AMS_V2_CHANGE_HISTORY_ENABLED=true`. Leave this setting off on live while validating locally. It imports supported campaign budget, name, bidding-strategy and placement changes, ad-group status, default-bid and name changes, and keyword and product-target status and bid changes. It also imports creation events when Amazon includes them in the response. Amazon rejected `CREATED` as an explicit filter during testing, so creation-event completeness still needs validation. A TOPLOT sample imported 100 placement changes and 15 ad-group creations with zero duplicates on replay. Compare coverage and duplicate behavior across V1 and the History API during coexistence before retiring these feeds.
+
+Target history pairs an API bid echo with one existing action when the campaign, ad group, target and old and new bids agree within 60 seconds. An intervening bid change prevents pairing. The original action and both raw records remain available.
 
 ### O1. One profile at a time
 
-Only after the profile's reports (SP, SB, SD) have been on V2 for at least 14 days without problems:
+Only after the profile's reports (SP, SB, SD) have been on V2 for at least 14 days without problems. The command checks the ownership window and requires the Amazon subscription ID for each feed it can archive:
 
 ```bash
 node scripts/ams-v2-retire-v1.js --config <CONFIG_ID> --profile <PROFILE_ID>
 ```
 
-Expected: `can archive <dataset>` for the traffic and conversion feeds of ad products whose reports read V2, and `keep <dataset>: <reason>` for the rest (e.g. `SB performance is still read from V1 (run to-v2 first)`, `the budget usage percentage has no V2 replacement yet: keep this V1 feed`). Then:
+Expected: `can archive <dataset>` for eligible traffic and conversion feeds whose reports read V2, and `keep <dataset>: <reason>` for the remaining feeds. Then:
 
 ```bash
 node scripts/ams-v2-retire-v1.js --config <CONFIG_ID> --profile <PROFILE_ID> --apply
@@ -906,7 +950,7 @@ It archives those V1 subscriptions at Amazon (V1 history in the database stays).
 
 Keep the V1 SQS worker (`ams-worker/index.js`), the AMS queue worker and the V1 queues running: they still carry `budget-usage` and the campaign, ad group and target feeds for every profile. Do not stop V1 in this release.
 
-Amazon switches V1 off on **June 30, 2027**. Before then, a later release must replace the V1 budget usage percentage and the campaign/ad group/target feeds with V2 data; only after that can V1 be stopped.
+Amazon switches V1 off on **June 30, 2027**. Before then, validate budget polling as the replacement for V1 usage events and replace the remaining campaign/ad group/target history feeds.
 
 ---
 

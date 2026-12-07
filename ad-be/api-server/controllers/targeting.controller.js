@@ -1,6 +1,7 @@
 const { runHistoricalAdsReportPhase } = require("../services/historicalAdsReportPhase.service");
 const { buildTargetingMetricsPipeline, resolveSPAutoTargetBids } = require("../helper/targetingMetricsPipeline");
 const { applyBidHistoryAcos } = require("../helper/historyBidAcos");
+const { suppressTargetingHistoryEchoes } = require("../helper/targetingHistoryEchoes");
 const { buildFilteredTargetingPipeline, canFilterWithoutCampaignJoin, buildArchivedCampaignPipeline } = require("../helper/filteredTargetingPipeline");
 const { getConditionRows, captureManualSelection, prepareSnapshotBulkUpdates, updateSnapshotHistory } = require("../helpers/ruleConditionSnapshotHelper");
 const { validateCampaignAssignment } = require("../helper/ruleCampaignAssignment");
@@ -625,7 +626,7 @@ async function sbGenerateReport(
   if (!existing) {
         let createResp;
         try {
-            createResp = await phaseRetry(() => amazonAxios({
+            const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
                 method: "POST",
                 url: `${getAccount.amazonUrl}/reporting/reports`,
                 headers: {
@@ -636,7 +637,7 @@ async function sbGenerateReport(
                 },
                 data: {
                     name: "",
-                    startDate,
+                    startDate: reqStartDate,
                     endDate,
                     configuration: {
                         adProduct: "SPONSORED_BRANDS",
@@ -670,6 +671,10 @@ async function sbGenerateReport(
                 },
                 meta: { configId, tokenKey: "adsAccessToken" },
             }));
+            createResp = historicalPhase?.postWithRetention
+                ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+                : await submitPost(startDate);
+            if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
         } catch (err) {
             cron_logs({
                 message: `[Targeting Report SB] Report creation failed for profile ${profileId}: ${getAxiosErrorMessage(err)}`,
@@ -828,7 +833,7 @@ async function sdGenerateReport(
   if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
 
   if (!existing) {
-            const createResp = await phaseRetry(() => amazonAxios({
+            const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
                 method: "POST",
                 url: `${getAccount.amazonUrl}/reporting/reports`,
                 headers: {
@@ -839,7 +844,7 @@ async function sdGenerateReport(
                 },
                 data: {
                     name: "",
-                    startDate,
+                    startDate: reqStartDate,
                     endDate,
                     configuration: {
                         adProduct: "SPONSORED_DISPLAY",
@@ -866,6 +871,10 @@ async function sdGenerateReport(
                 },
                 meta: { configId, tokenKey: "adsAccessToken" },
             }));
+            const createResp = historicalPhase?.postWithRetention
+                ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+                : await submitPost(startDate);
+            if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
 
             if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
 
@@ -9334,7 +9343,7 @@ exports.getTargetingHistory = async (req, res) => {
             adGroupMap.set(String(ag.adGroupId), ag.name);
         }
 
-        const historyList = [];
+        let historyList = [];
 
         // Add entries from targetingHistory
         for (const doc of (historyDocs || [])) {
@@ -9524,6 +9533,7 @@ exports.getTargetingHistory = async (req, res) => {
             });
         }
 
+        historyList = suppressTargetingHistoryEchoes(historyList);
         // Sort chronologically ascending to compute transitions and calculate metrics
         historyList.sort(
             (a, b) => new Date(a.lastChangeDate).getTime() - new Date(b.lastChangeDate).getTime()

@@ -8,7 +8,7 @@
  *   - the dead-letter queue is reachable (and reports any messages waiting in it);
  *   - the data bucket can be listed.
  * Optional:
- *   --read-sample      read the first bytes of one delivered file (proves S3 + KMS decrypt)
+ *   --read-sample      read the first bytes of a delivered file the same way the worker does
  *   --check-v1-denied  confirm the V2 keys cannot reach the V1 queues
  *
  * It never receives, deletes or writes messages or files, so the live reader is unaffected.
@@ -19,8 +19,9 @@
 
 require("dotenv").config();
 const { SQSClient, GetQueueAttributesCommand } = require("@aws-sdk/client-sqs");
-const { S3Client, ListObjectsV2Command, GetObjectCommand } = require("@aws-sdk/client-s3");
+const { S3Client, ListObjectsV2Command } = require("@aws-sdk/client-s3");
 const { loadAmsV2Config, awsClientOptions, describeAmsV2Config, REALMS } = require("../ams-v2/config.cjs");
+const { s3File } = require("../ams-v2/parquetSource.cjs");
 
 const readSample = process.argv.includes("--read-sample");
 const checkV1Denied = process.argv.includes("--check-v1-denied");
@@ -94,13 +95,13 @@ async function checkBucket(realm, s3) {
         return;
     }
     try {
-        const object = await s3.send(new GetObjectCommand({ Bucket: realm.bucketName, Key: firstKey, Range: "bytes=0-3" }));
-        const bytes = Buffer.from(await object.Body.transformToByteArray());
+        const file = await s3File({ s3, bucket: realm.bucketName, key: firstKey });
+        const bytes = Buffer.from(await file.slice(0, Math.min(4, file.byteLength)));
         const magic = bytes.toString("latin1");
         if (magic === "PAR1") pass(`${label} read and decrypted a delivered file (Parquet header found)`);
         else warn(`${label} read and decrypted a delivered file, but it does not start with a Parquet header ("${magic}")`);
     } catch (error) {
-        fail(`${label} cannot read a delivered file (S3 read or KMS decrypt denied?): ${reason(error)}`);
+        fail(`${label} cannot read a delivered file with the worker's S3 reader: ${reason(error)}`);
     }
 }
 

@@ -83,7 +83,13 @@ describe("Daily Health Monitor: Data Continuity & Daily Digest", () => {
     assert.ok(resCrit.summary.includes("35 cron/sync jobs failed in last 24h"));
   });
 
-  test("runDailyMonitor executes all 5 checks and dispatches digest email", async () => {
+  test("runDailyMonitor executes the five base checks and dispatches a digest when V2 is disabled", async (t) => {
+    const previous = process.env.AMS_V2_ENABLED;
+    process.env.AMS_V2_ENABLED = "false";
+    t.after(() => {
+      if (previous === undefined) delete process.env.AMS_V2_ENABLED;
+      else process.env.AMS_V2_ENABLED = previous;
+    });
     const redis = createFakeRedis();
     const roles = ["rules-worker", "sync-worker", "sp-api-worker", "queue-producer"];
     for (const role of roles) {

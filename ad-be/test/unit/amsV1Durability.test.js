@@ -340,6 +340,50 @@ test("staging failure leaves the message unacknowledged; the retry stages it onc
 
 // ---------------------------------------------------------------- staged queue (controller)
 
+test("the staged queue dispatches all supported V1 feeds and acknowledges only completed work", async () => {
+  const routes = {
+    updateCampaignBudgetUsage: ["budget-usage"],
+    updateKeywordsHourlyData: ["sp-traffic", "sb-traffic", "sd-traffic"],
+    updateConversionData: ["sp-conversion", "sb-conversion", "sd-conversion"],
+    updateCampaignManagementData: ["campaigns", "ads-campaign-management-campaigns"],
+    updateAdgroupManagementData: ["adgroups", "ads-campaign-management-adgroups"],
+    updateTargetManagementData: ["targets", "ads-campaign-management-targets"],
+  };
+  const profile = { configId: "cfg1", profileId: 123, marketplaceStringId: "m1", advertiserId: "a1" };
+  const messages = createFakeModel("sqsMessages");
+  const failedFeed = "ads-campaign-management-targets";
+  const routed = new Map();
+  const missing = new Map();
+  const handlers = Object.fromEntries(Object.entries(routes).map(([name, datasets]) => {
+    for (const dataset of datasets) {
+      missing.set(dataset, name);
+      messages.docs.push({
+        _id: dataset, status: "PENDING", retryCount: 0, createdAt: new Date(1),
+        body: { dataset_id: dataset, marketplace_id: "m1", advertiser_id: "a1" },
+      });
+    }
+    return [name, async (body, actualProfile) => {
+      assert.strictEqual(actualProfile, profile);
+      routed.set(body.dataset_id, name);
+      if (body.dataset_id === failedFeed && !routed.has("retried")) throw Error("Target history write unavailable");
+    }];
+  }));
+  const { processAMSQueue } = loadController(["processAMSQueue"], controllerContext(makeModels(), {
+    ...handlers, SQSMessageSchema: messages,
+    profileSchema: { find: () => ({ lean: async () => [profile] }) },
+    retryWithBackoff: fn => fn(), amsLimit: fn => fn(),
+  }));
+  await processAMSQueue();
+  assert.deepEqual(routed, missing);
+  assert.equal(messages.docs.length, 1);
+  assert.equal(messages.docs[0]._id, failedFeed);
+  assert.equal(messages.docs[0].retryCount, 1);
+  messages.docs[0].nextRetryAt = new Date(0);
+  routed.set("retried", true);
+  await processAMSQueue();
+  assert.equal(messages.docs.length, 0);
+});
+
 test("processAMSQueue quarantines unsupported datasets and, after 3 tries, unmatched profiles", async () => {
   const rows = [
     { _id: "msg-unsupported", status: "PENDING", retryCount: 0, createdAt: new Date(1), body: { marketplace_id: "m1", advertiser_id: "a1", dataset_id: "unknown-feed" } },

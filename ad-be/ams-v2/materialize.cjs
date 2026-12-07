@@ -81,6 +81,7 @@ function toV1Row(row, { partition, profile, mapping, generationId }) {
         units: toNumber(metrics.units),
         currency: row.currency || undefined,
         source: SOURCE,
+        isHourlyAggregated: true,
         v2GenerationId: generationId,
     };
     if (set.currency === undefined) delete set.currency;

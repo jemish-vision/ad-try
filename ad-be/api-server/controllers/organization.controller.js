@@ -41,6 +41,7 @@ const { writeAuditEvent } = require("../helpers/auditHelper");
 const { write_logs } = require("../../winston/utility/logger");
 
 const { historicalDateRange, splitSyncDateRange, brandAnalyticsWeeks, runHistoricalSyncQueue } = require("../services/historicalSyncQueue.service");
+const { runWithBackgroundWorkerContext } = require("../helper/executionContext");
 
 const asyncReportCrons = new Set([
   CRON_JOBS.CAMPAIGN_REPORT, CRON_JOBS.AD_GROUP_REPORT, CRON_JOBS.TARGETING_REPORT,
@@ -51,6 +52,8 @@ const asyncReportCrons = new Set([
 ]);
 
 const snapshotCrons = new Set([
+  CRON_JOBS.CAMPAIGN_LISTING, CRON_JOBS.AD_GROUPS_LISTING, CRON_JOBS.PRODUCT_ADS_LISTING,
+  CRON_JOBS.TARGETING_LISTING, CRON_JOBS.KEYWORD_LISTING,
   CRON_JOBS.PRODUCTS_LISTING, CRON_JOBS.SYNC_INVENTORY,
   CRON_JOBS.SHIPMENT_QUEUE_REPORT, CRON_JOBS.APLUS_CONTENT_SYNC,
 ]);
@@ -664,7 +667,9 @@ exports.getAllOrganizationsForSuperAdmin = async (req, res) => {
 };
 
 async function executeHistoricalSyncBatch(syncRecords, req, operationIdFor) {
-  const jobs = [];
+  const runInWorker = typeof runWithBackgroundWorkerContext === "function" ? runWithBackgroundWorkerContext : fn => fn();
+  return runInWorker(async () => {
+    const jobs = [];
   const errors = new Map();
   for (const rec of syncRecords) {
     const requestId = String(rec._id);
@@ -708,8 +713,22 @@ async function executeHistoricalSyncBatch(syncRecords, req, operationIdFor) {
     }
   }
 
+  const lastProgressTouch = new Map();
+  const touchSyncProgress = async (job) => {
+    const syncId = job?.syncRequestId;
+    if (!syncId || typeof synchronizeDetailsSchema.updateOne !== "function") return;
+    const nowMs = Date.now();
+    if (nowMs - (lastProgressTouch.get(syncId) || 0) < 5 * 60 * 1000) return;
+    lastProgressTouch.set(syncId, nowMs);
+    await synchronizeDetailsSchema.updateOne(
+      { _id: syncId, requestStatus: "IN_PROGRESS" },
+      { $set: { updatedAt: new Date(nowMs) } },
+    ).catch(() => {});
+  };
+
   const results = await runHistoricalSyncQueue(jobs, {
     execute: runHistoricalCronChunk,
+    onProgress: touchSyncProgress,
     fail: async (job, error) => {
       if (job.historyId) {
         await cronJobHistorySchema.updateOne(
@@ -755,6 +774,7 @@ async function executeHistoricalSyncBatch(syncRecords, req, operationIdFor) {
     }
   }
   cron_logs({ message: `[ExecuteProfileSyncCron] Sync batch completed for ${syncRecords.length} record(s)`, log_type: "info" });
+  });
 }
 
 exports.executeProfileSyncCron = async (req, res) => {

@@ -213,6 +213,9 @@ test("V2 rows convert to V1's format; ids are stored as V1 stores them and non-n
     const row = { startTime: "23:00", adProduct: "SB", dimensions: { campaignId: "9", adGroupId: null, targetId: "5", placement: null }, metrics: {} };
     const { filter, set } = toV1Row(row, { partition: PARTITION, profile: { marketplaceStringId: "M" }, mapping: {}, generationId: null });
     assert.deepEqual([filter.campaignId, filter.adGroupId, filter.keywordId, filter.type, set.endTime, set.clicks], [9, null, 5, "SB", "00:00", 0]);
+    const halfHour = toV1Row({ ...row, startTime: "23:30" }, { partition: PARTITION, profile: {}, mapping: {} });
+    assert.equal(halfHour.set.endTime, "00:30");
+    assert.equal(halfHour.set.isHourlyAggregated, true);
     const big = toV1Row({ ...row, dimensions: { ...row.dimensions, campaignId: "99999999999999999999" } }, { partition: PARTITION, profile: {}, mapping: {} });
     assert.equal(big.filter.campaignId, Number("99999999999999999999"), "same number V1's writer stores");
     assert.throws(() => toV1Row({ ...row, dimensions: { ...row.dimensions, campaignId: "abc" } }, { partition: PARTITION, profile: {}, mapping: {} }), /cannot be stored/);
@@ -224,6 +227,25 @@ test("days without a published V2 generation are reported before switching", asy
     publish(world.models, [["10:00", 1]]);
     assert.deepEqual(datesFrom(new Date("2026-11-29T22:00:00Z"), "UTC", new Date("2026-12-01T05:00:00Z")), ["2026-11-29", "2026-11-30", "2026-12-01"]);
     assert.deepEqual(await missingCoverage(world.models, PARTITION, ["2026-11-29", DATE, "2026-12-01"]), ["2026-11-29", "2026-12-01"]);
+});
+
+test("a fresh profile cannot switch performance when it has no published V2 hours", async () => {
+    const world = makeWorld();
+    await assert.rejects(run(world, { boundary: new Date(`${DATE}T11:00:00Z`), source: "V2" }), /No published V2 hourly rows/);
+    assert.equal(world.models.SourceOwnership.docs.length, 0);
+});
+
+test("a profile with no V1 rows reverts ownership if its only V2 rows disappear during the wait", async () => {
+    const world = makeWorld();
+    publish(world.models, [["11:00", 8]]);
+    await assert.rejects(switchSource({
+        ...world, mapping: { report: {} },
+        sleep: async () => { publish(world.models, [], 2); },
+    }, {
+        configId: CONFIG, profileId: 7, adProducts: ["SP"], source: "V2",
+        boundary: new Date(`${DATE}T11:00:00Z`), now: new Date(`${DATE}T23:00:00Z`),
+    }), /No published V2 hourly rows.*switch was undone/);
+    assert.equal(await world.ownership.ownerOf({ configId: CONFIG, profileId: 7, adProduct: "SP", at: new Date(`${DATE}T12:00:00Z`) }), "V1");
 });
 
 test("only the caches built from AMS hourly or budget data are cleared for the switched profile", async () => {
@@ -453,6 +475,48 @@ test("the switch writes the generation it checked; a newer one is left to the wo
     assert.equal(result.days[0].newerGenerationPending, true);
     assert.equal(models.Hourly.docs[0].clicks, 7, "rows of the checked generation");
     assert.equal(models.Publication.docs[0].reportsPending, true, "the worker writes generation 2 next");
+});
+
+test("a strict cutover restores V1 if a recent V1 hour arrives during the writer wait", async () => {
+    const world = makeWorld();
+    const { models } = world;
+    models.Hourly.docs.push(v1Row("11:00", 6));
+    publish(models, [["11:00", 7]]);
+    let waited = false;
+    await assert.rejects(switchSource({
+        ...world,
+        sleep: async () => {
+            if (waited) return;
+            waited = true;
+            models.Shadow.docs.push(v1Row("12:00", 8));
+        },
+    }, {
+        configId: CONFIG, profileId: 7, adProducts: ["SP"], source: "V2", requireCompleteCoverage: true,
+        boundary: new Date("2026-11-30T11:00:00Z"), now: new Date("2026-11-30T13:00:00Z"),
+    }), /V2 coverage is missing for 1 hour\(s\)[\s\S]*switch was undone/);
+    assert.deepEqual(models.Hourly.docs.map(row => [row.startTime, row.clicks]), [["11:00", 6], ["12:00", 8]]);
+    assert.equal(models.Shadow.docs.length, 0);
+    assert.deepEqual(models.SourceOwnership.docs[0].intervals, []);
+});
+
+test("a switch that loses its operation lease during the wait leaves report rows for recovery", async () => {
+    const world = makeWorld();
+    const { models } = world;
+    models.Hourly.docs.push(v1Row("11:00", 6));
+    publish(models, [["11:00", 7]]);
+    let expired = false;
+    await assert.rejects(switchSource({
+        ...world,
+        sleep: async () => { expired = true; },
+        assertActivationLease: async () => {
+            if (expired) throw new Error("Profile lease expired");
+        },
+    }, {
+        configId: CONFIG, profileId: 7, adProducts: ["SP"], source: "V2",
+        boundary: new Date("2026-11-30T11:00:00Z"), now: new Date("2026-11-30T13:00:00Z"),
+    }), /Profile lease expired/);
+    assert.deepEqual(models.Hourly.docs.map(row => [row.startTime, row.clicks]), [["11:00", 6]]);
+    assert.equal(models.Shadow.docs.length, 0);
 });
 
 test("live worker: a generation with an unusable row writes nothing and stays pending with the error", async () => {

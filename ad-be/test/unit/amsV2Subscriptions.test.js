@@ -3,7 +3,8 @@ const assert = require("node:assert/strict");
 const mongoose = require("mongoose");
 
 const subs = require("../../ams-v2/subscriptions.cjs");
-const { mapAccount, setAllowed } = require("../../ams-v2/accounts.cjs");
+const { connectProfile } = require("../../ams-v2/connect.cjs");
+const { mapAccount, setAllowed, resolveConnectMapping } = require("../../ams-v2/accounts.cjs");
 const { createAdsApi, ENDPOINTS } = require("../../ams-v2/adsApi.cjs");
 const { createFakeModel } = require("../helpers/fakeMongoModel");
 
@@ -30,7 +31,7 @@ function fakeApi(responses) {
     return {
         calls,
         async createSubscriptions(realm, configId, body) { calls.push({ op: "create", configId, body }); return next(); },
-        async querySubscriptions(realm, configId) { calls.push({ op: "query", configId }); return next(); },
+        async querySubscriptions(realm, configId, body) { calls.push({ op: "query", configId, body }); return next(); },
         async deleteSubscriptions(realm, configId, body) { calls.push({ op: "delete", configId, body }); return next(); },
     };
     function next() {
@@ -39,6 +40,146 @@ function fakeApi(responses) {
         return response;
     }
 }
+
+const connectOptions = { realm: REALM, mapping: { advertiserAccountId: ACCOUNT }, configId: CONFIG, profileId: 1 };
+const emptyQuery = { status: 200, data: { streamSubscriptions: [] } };
+
+const profile = { profileId: 1, countryCode: "UK", marketplaceStringId: "MARKET-UK" };
+const globalAccount = {
+    advertiserAccountId: ACCOUNT, isGlobalAccount: true, status: { statusCode: "APPROVED" },
+    alternateIds: [{ profileId: "1", region: "EU", countryCode: "GB" }],
+};
+const accountPage = (advertiserAccounts, nextToken) => ({ status: 200, data: { advertiserAccounts, nextToken } });
+const discoverOptions = { realm: REALM, configId: CONFIG, profile, mappings: [] };
+
+test("one click verifies an exact match across pages, stores its marketplace, and subscribes once", async () => {
+    const store = makeStore();
+    store.AccountMapping.docs.length = 0;
+    const responses = [
+        accountPage([{ ...globalAccount, alternateIds: [{ dspAdvertiserId: "1" }] }], "page-2"),
+        accountPage([globalAccount]),
+    ];
+    const api = fakeApi([emptyQuery, { status: 207, data: { success: [{ streamSubscriptionId: "sub-new", status: "ACTIVE" }] } }]);
+    const requests = [];
+    api.queryAdvertiserAccounts = async (realm, configId, body) => {
+        requests.push([realm.realm, configId, body]);
+        return responses.shift();
+    };
+    const { status, mapping } = await resolveConnectMapping(store.AccountMapping, api, discoverOptions);
+    assert.equal(status, "VERIFIED");
+    assert.deepEqual(requests, [["EU", CONFIG, {}], ["EU", CONFIG, { nextToken: "page-2" }]]);
+    assert.equal(mapping.marketplaceId, profile.marketplaceStringId);
+    assert.equal(mapping.v2Allowed, true);
+    const result = await connectProfile(store, api, { ...connectOptions, mapping });
+    assert.equal(result.subscription.remoteSubscriptionId, "sub-new");
+    assert.equal((await resolveConnectMapping(store.AccountMapping, api, { ...discoverOptions, mappings: [mapping] })).status, "VERIFIED");
+    assert.equal((await connectProfile(store, api, { ...connectOptions, mapping })).status, "EXISTS");
+    assert.equal(requests.length, 2);
+    assert.equal(store.Subscription.docs.length, 1);
+});
+
+test("discovery leaves no mapping for ambiguous, mismatching, or inaccessible Amazon accounts", async () => {
+    for (const [response, expected] of [
+        [accountPage([globalAccount, { ...globalAccount, advertiserAccountId: "amzn1.ads-account.g.other" }]), "AMBIGUOUS_ACCOUNT"],
+        [accountPage([{ ...globalAccount, alternateIds: [{ profileId: "1", region: "NA", countryCode: "US" }] }]), "NO_MATCH"],
+        [accountPage([{ ...globalAccount, status: { statusCode: "ARCHIVED" } }]), "NO_MATCH"],
+        [accountPage([{ ...globalAccount, isGlobalAccount: false }]), "NO_MATCH"],
+        [{ status: 403 }, "ADS_ACCESS_REQUIRED"],
+    ]) {
+        const store = makeStore();
+        store.AccountMapping.docs.length = 0;
+        const api = { queryAdvertiserAccounts: async () => response };
+        assert.equal((await resolveConnectMapping(store.AccountMapping, api, discoverOptions)).status, expected);
+        assert.equal(store.AccountMapping.docs.length, 0);
+    }
+});
+
+test("one click preserves an administrator block found before or during discovery", async () => {
+    const { AccountMapping } = makeStore({ allowed: false });
+    const blocked = AccountMapping.docs[0];
+    const api = { queryAdvertiserAccounts: async () => assert.fail("a known block should stop before discovery") };
+    assert.equal((await resolveConnectMapping(AccountMapping, api, { ...discoverOptions, mappings: [blocked] })).status, "MAPPING_REVIEW");
+    AccountMapping.docs.length = 0;
+    api.queryAdvertiserAccounts = async () => {
+        AccountMapping.docs.push({ ...blocked, status: "REVOKED" });
+        return accountPage([globalAccount]);
+    };
+    assert.equal((await resolveConnectMapping(AccountMapping, api, discoverOptions)).status, "MAPPING_REVIEW");
+    assert.equal(AccountMapping.docs.length, 1);
+    assert.equal(AccountMapping.docs[0].status, "REVOKED");
+    assert.equal(AccountMapping.docs[0].v2Allowed, false);
+});
+
+test("Connect V2 uses the scoped account and a repeat click does not call Amazon", async () => {
+    const store = makeStore();
+    const api = fakeApi([emptyQuery, { status: 207, data: { success: [{ streamSubscriptionId: "sub-new", status: "ACTIVE" }] } }]);
+    const result = await connectProfile(store, api, connectOptions);
+    assert.equal(result.status, "CREATED");
+    assert.deepEqual(api.calls[0], { op: "query", configId: CONFIG, body: { accessRequestedAccounts: [{ advertiserAccountId: ACCOUNT }] } });
+    assert.equal((await connectProfile(store, api, connectOptions)).status, "EXISTS");
+    assert.deepEqual(api.calls.map((call) => call.op), ["query", "create"]);
+});
+
+test("Connect V2 adopts an active remote match from a later query page", async () => {
+    const remote = { streamSubscriptionId: "sub-existing", status: "ACTIVE", ...subs.createRequestBody({
+        advertiserAccountId: ACCOUNT, realm: REALM,
+    }).streamSubscriptions[0] };
+    const api = fakeApi([
+        { status: 200, data: { streamSubscriptions: [remote].map((item) => ({ ...item, advertiserAccountId: "other-account" })), nextToken: "page-2" } },
+        { status: 200, data: { streamSubscriptions: [remote] } },
+    ]);
+    const result = await connectProfile(makeStore(), api, connectOptions);
+    assert.equal(result.status, "ADOPTED");
+    assert.equal(result.subscription.remoteSubscriptionId, "sub-existing");
+    assert.equal(result.subscription.remoteStatus, "ACTIVE");
+    assert.equal(api.calls[1].body.nextToken, "page-2");
+    assert.deepEqual(api.calls.map((call) => call.op), ["query", "query"]);
+});
+
+test("Connect V2 does not create after an incomplete query or with another profile's mapping", async () => {
+    const failedQuery = fakeApi([{ status: 401, data: {} }]);
+    await assert.rejects(connectProfile(makeStore(), failedQuery, connectOptions), /HTTP 401/);
+    assert.equal(failedQuery.calls.length, 1);
+
+    const wrongProfile = fakeApi([emptyQuery]);
+    await assert.rejects(connectProfile(makeStore(), wrongProfile, { ...connectOptions, profileId: 2 }), /no ACTIVE, V2-allowed mapping/);
+    assert.equal(wrongProfile.calls.length, 1);
+});
+
+test("Connect V2 does not retry an ambiguous create", async () => {
+    const store = makeStore();
+    const api = fakeApi([emptyQuery, new Error("timeout")]);
+    assert.equal((await connectProfile(store, api, connectOptions)).status, "UNKNOWN");
+    const second = await connectProfile(store, api, connectOptions);
+    assert.equal(second.subscription.localState, "CREATE_UNKNOWN");
+    assert.deepEqual(api.calls.map((call) => call.op), ["query", "create"]);
+});
+
+test("simultaneous Connect V2 requests only create one subscription", async () => {
+    const store = makeStore();
+    const api = fakeApi([
+        emptyQuery, emptyQuery,
+        { status: 207, data: { success: [{ streamSubscriptionId: "sub-new", status: "ACTIVE" }] } },
+    ]);
+    const results = await Promise.all([
+        connectProfile(store, api, connectOptions), connectProfile(store, api, connectOptions),
+    ]);
+    assert.deepEqual(results.map((result) => result.status).sort(), ["CREATED", "EXISTS"]);
+    assert.equal(store.Subscription.docs.length, 1);
+    assert.equal(api.calls.filter((call) => call.op === "create").length, 1);
+});
+
+test("Connect V2 asks for review instead of replacing a suspended remote subscription", async () => {
+    const remote = {
+        streamSubscriptionId: "sub-suspended", status: "SUSPENDED",
+        ...subs.createRequestBody({ advertiserAccountId: ACCOUNT, realm: REALM }).streamSubscriptions[0],
+    };
+    const store = makeStore();
+    const api = fakeApi([{ status: 200, data: { streamSubscriptions: [remote] } }]);
+    assert.equal((await connectProfile(store, api, connectOptions)).status, "NEEDS_REVIEW");
+    assert.deepEqual(api.calls.map((call) => call.op), ["query"]);
+    assert.equal(store.Subscription.docs.length, 0);
+});
 
 test("the create request carries the account in the body and the V2 bucket and queue", () => {
     assert.deepEqual(subs.createRequestBody({ advertiserAccountId: ACCOUNT, realm: REALM }), {
@@ -81,7 +222,14 @@ test("a timed-out create is recorded as unknown and blocks a blind retry until r
     const store = makeStore();
     const api = fakeApi([
         new Error("socket hang up"),
-        { status: 200, data: { streamSubscriptions: [{ streamSubscriptionId: "sub-9", status: "ACTIVE", advertiserAccountId: ACCOUNT, configuration: { dataset: { datasetId: "ads-performance-v1" } } }] } },
+        { status: 200, data: { nextToken: "second-page", streamSubscriptions: [{ streamSubscriptionId: "wrong-queue", status: "ACTIVE",
+            configuration: { dataset: { datasetId: "ads-performance-v1" } },
+            destination: { s3Destination: { bucketArn: REALM.bucketArn, notification: { queueArn: "other-queue" } } },
+        }] } },
+        { status: 200, data: { streamSubscriptions: [{ streamSubscriptionId: "sub-9", status: "ACTIVE",
+            configuration: { dataset: { datasetId: "ads-performance-v1" } },
+            destination: { s3Destination: { bucketArn: REALM.bucketArn, notification: { queueArn: REALM.queueArn } } },
+        }] } },
     ]);
     const result = await subs.createSubscription(store, api, { realm: REALM, advertiserAccountId: ACCOUNT });
     assert.equal(result.status, "UNKNOWN");
@@ -90,6 +238,10 @@ test("a timed-out create is recorded as unknown and blocks a blind retry until r
 
     const report = await subs.reconcile(store, api, { realm: REALM });
     assert.equal(report[0].found, true);
+    assert.deepEqual(api.calls.slice(1).map(call => call.body), [
+        { accessRequestedAccounts: [{ advertiserAccountId: ACCOUNT }] },
+        { accessRequestedAccounts: [{ advertiserAccountId: ACCOUNT }], nextToken: "second-page" },
+    ]);
     assert.equal(store.Subscription.docs[0].localState, "ACTIVE");
     assert.equal(store.Subscription.docs[0].remoteSubscriptionId, "sub-9");
 });
@@ -113,9 +265,15 @@ test("reconcile marks subscriptions Amazon archived, and only reports ones it do
         { _id: new mongoose.Types.ObjectId(), realm: "EU", advertiserAccountId: ACCOUNT, datasetId: "ads-performance-v1", destination: { bucketArn: REALM.bucketArn }, remoteSubscriptionId: "sub-1", localState: "ACTIVE", isCurrent: true, grantConfigId: CONFIG },
         { _id: new mongoose.Types.ObjectId(), realm: "EU", advertiserAccountId: "amzn1.ads-account.g.other", datasetId: "ads-performance-v1", destination: { bucketArn: REALM.bucketArn }, remoteSubscriptionId: "sub-7", localState: "ACTIVE", isCurrent: true, grantConfigId: CONFIG },
     );
-    const api = fakeApi([{ status: 200, data: { items: [{ streamSubscriptionId: "sub-1", status: "ARCHIVED" }] } }]);
+    const api = fakeApi([
+        { status: 200, data: { items: [{ streamSubscriptionId: "sub-1", status: "ARCHIVED" }] } },
+        emptyQuery,
+    ]);
     const report = await subs.reconcile(store, api, { realm: REALM });
     assert.deepEqual(report.map((r) => r.found), [true, false]);
+    assert.deepEqual(api.calls.map(call => call.body.accessRequestedAccounts), [
+        [{ advertiserAccountId: ACCOUNT }], [{ advertiserAccountId: "amzn1.ads-account.g.other" }],
+    ]);
     assert.equal(store.Subscription.docs[0].localState, "ARCHIVED");
     assert.equal(store.Subscription.docs[1].localState, "ACTIVE", "not listed is reported, not changed");
 });

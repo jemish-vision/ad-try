@@ -234,7 +234,7 @@ async function readTimeReport(input, filter) {
 
       const forms = formsByDate.get(reportDate) || new Set();
       for (const form of (row.forms || [])) {
-        forms.add(form);
+        if (form) forms.add(form);
       }
       formsByDate.set(reportDate, forms);
       if (forms.size > 1) {
@@ -275,6 +275,7 @@ async function readTimeReport(input, filter) {
       keywordId: 1,
       placement: 1,
       marketplaceId: 1,
+      source: 1,
       isHourlyAggregated: 1,
       spends: 1,
       sales: 1,
@@ -306,7 +307,7 @@ async function readTimeReport(input, filter) {
   // Reject overlapping raw/consolidated rows before normalizing their values.
   for (const row of rows) {
     const forms = formsByDate.get(row.reportDate) || new Set();
-    forms.add(row.isHourlyAggregated === true ? 'consolidated' : 'raw');
+    if (row.source !== 'AMS_V2') forms.add(row.isHourlyAggregated === true ? 'consolidated' : 'raw');
     formsByDate.set(row.reportDate, forms);
     // Consolidation inserts hour totals before deleting their underlying raw rows.
     if (forms.size > 1) {

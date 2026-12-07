@@ -65,6 +65,12 @@ const ApiGetAmsV2Status = (data) => {
     .catch((res) => res?.response?.data || res?.data || { isSuccess: false });
 };
 
+const ApiConnectAmsV2 = (data) => {
+  return axios.post(`${apiConfig}amsV2Connect`, data, { headers: { ...headers, 'x-skip-loader': true }, skipLoader: true })
+    .then((res) => res.data)
+    .catch((res) => res?.response?.data || res?.data || { isSuccess: false });
+};
+
 const ApiStartDataSync = (data) => {
   return axios.post(`${apiConfig}syncLast30Days`, data, { headers })
     .then((res) => res.data)
@@ -164,7 +170,7 @@ export {
   ApiConfigList, ApiSellerConfigList, ApiAmazonAuthConfig,
   ApiDisconnectAmazonConfig, ApiAmazonSPAuthConfig, ApiAmazonSPRefreshToken,
   ApiDisconnectSPAmazonConfig, ApiManageSubscribeAMS,
-  ApiGetAmsV2Status, ApiStartDataSync,
+  ApiGetAmsV2Status, ApiConnectAmsV2, ApiStartDataSync,
   ApiGetAllMarketplaces,
   ApiGetRuleSettings,
   ApiSaveRuleSettings,

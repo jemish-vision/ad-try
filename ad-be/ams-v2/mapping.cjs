@@ -18,22 +18,23 @@ const path = require("node:path");
 
 const DATASET_DIR = path.join(__dirname, "datasets");
 const NUMERIC = new Set(["INT32", "INT64", "FLOAT", "DOUBLE"]);
+const DELIVERY_METADATA = new Set(["streamSubscription.id", "streamDataset.id"]);
 
 const FIELD_CANDIDATES = {
     version: ["streambatchversion", "batchversion", "streamversion", "recordversion", "version"],
     advertiserAccountId: ["advertiseraccountid", "globaladvertiseraccountid", "globalaccountid", "accountid", "advertiserid"],
     hourStart: ["timewindowstart", "hourstart", "hourstarttime", "starttime", "datehour", "eventhour", "eventtime", "timestamp"],
-    date: ["reportdate", "date", "day", "eventdate"],
-    adProduct: ["adproduct", "advertisingproduct", "advertisingproducttype", "adprogram", "adtype", "program"],
+    date: ["reportdate", "date", "datevalue", "day", "eventdate"],
+    adProduct: ["adproduct", "adproductvalue", "advertisingproduct", "advertisingproducttype", "adprogram", "adtype", "program"],
     marketplace: ["marketplaceid", "marketplace"],
-    currency: ["currencycode", "currency"],
+    currency: ["currencycode", "currency", "budgetcurrencyvalue"],
 };
 
 const REPORT_CANDIDATES = {
     campaignId: ["campaignid"],
     adGroupId: ["adgroupid"],
     targetId: ["targetid", "keywordid", "targetingid", "targetingclauseid"],
-    placement: ["placement", "placementclassification", "placementtype", "placementname"],
+    placement: ["placement", "placementclassification", "placementclassificationvalue", "placementtype", "placementname"],
     impressions: ["impressions"],
     clicks: ["clicks"],
     cost: ["cost", "spend", "totalcost"],
@@ -59,11 +60,14 @@ class SchemaError extends Error {
 const normalize = (name) => String(name).toLowerCase().replace(/[^a-z0-9]/g, "");
 const typeOf = (column) => `${column.physicalType}${column.logicalType ? `/${column.logicalType}` : ""}`;
 
-function findColumn(columns, candidates, exclude = new Set()) {
+function findColumn(columns, candidates, exclude = new Set(), allowSuffix = true) {
     const byName = new Map(columns.filter((c) => !exclude.has(c.name)).map((c) => [normalize(c.name), c.name]));
-    for (const candidate of candidates) if (byName.has(candidate)) return byName.get(candidate);
-    // e.g. "streamBatch.version" normalizes to "streambatchversion"; also accept a suffix match.
     for (const candidate of candidates) {
+        if (byName.has(candidate)) return byName.get(candidate);
+        if (byName.has("metric" + candidate)) return byName.get("metric" + candidate);
+    }
+    // e.g. "streamBatch.version" normalizes to "streambatchversion"; also accept a suffix match.
+    for (const candidate of allowSuffix ? candidates : []) {
         for (const [normalized, name] of byName) if (normalized.endsWith(candidate) && candidate.length >= 6) return name;
     }
     return null;
@@ -81,10 +85,22 @@ function proposeMapping(datasetId, columns) {
         fields[field] = findColumn(columns, candidates, used);
         if (fields[field]) used.add(fields[field]);
     }
-    const metrics = columns.filter((c) => c.name !== fields.version && isMetricColumn(c)).map((c) => c.name);
-    const dimensions = columns.filter((c) => c.name !== fields.version && !metrics.includes(c.name)).map((c) => c.name);
+    const names = new Set(columns.map((column) => column.name));
+    if (names.has("hour.value")) fields.hour = "hour.value";
+    if (names.has("timeZone.value")) fields.timeZone = "timeZone.value";
+    if (names.has("advertiserAccountAlternateProfileId.value")) fields.profileId = "advertiserAccountAlternateProfileId.value";
+
+    const nestedMetrics = columns.some((column) => column.name.startsWith("metric."));
+    const metadata = columns.filter((c) => DELIVERY_METADATA.has(c.name)).map((c) => c.name);
+    const metrics = columns.filter((c) => c.name !== fields.version && isMetricColumn(c)
+        && (!nestedMetrics || c.name.startsWith("metric."))).map((c) => c.name);
+    const dimensions = columns.filter((c) => c.name !== fields.version && !metrics.includes(c.name)
+        && !DELIVERY_METADATA.has(c.name)).map((c) => c.name);
     const report = {};
-    for (const [field, candidates] of Object.entries(REPORT_CANDIDATES)) report[field] = findColumn(columns, candidates);
+    for (const [field, candidates] of Object.entries(REPORT_CANDIDATES)) {
+        const metric = ["impressions", "clicks", "cost", "sales", "purchases", "units"].includes(field);
+        report[field] = findColumn(columns, candidates, new Set(), !nestedMetrics || !metric);
+    }
     return {
         datasetId,
         confirmed: false,
@@ -94,6 +110,7 @@ function proposeMapping(datasetId, columns) {
         hourStartIsUtc: true,
         dimensions,
         metrics,
+        ...(metadata.length ? { metadata } : {}),
         report,
         adProductValues: DEFAULT_AD_PRODUCT_VALUES,
     };
@@ -108,6 +125,9 @@ function checkSchema(mapping, columns) {
         if (!mapping.fields?.[field]) problems.push(`mapping has no ${field} column`);
     }
     if (!mapping.fields?.hourStart && !mapping.fields?.date) problems.push("mapping has neither an hourStart nor a date column");
+    if (mapping.fields?.hour && (!mapping.fields.date || !mapping.fields.timeZone)) {
+        problems.push("a split hour needs both date and timeZone columns");
+    }
     if (mapping.fields?.version && (mapping.dimensions || []).includes(mapping.fields.version)) {
         problems.push("the version column must not be a dimension");
     }
@@ -122,7 +142,11 @@ function checkSchema(mapping, columns) {
     if (added.length) problems.push(`file has columns the mapping does not know: ${added.join(", ")}`);
     if (missing.length) problems.push(`file is missing mapped columns: ${missing.join(", ")}`);
     if (changed.length) problems.push(`column types changed: ${changed.map((n) => `${n} ${expected[n]} -> ${actual[n]}`).join(", ")}`);
-    const classified = new Set([mapping.fields?.version, ...(mapping.dimensions || []), ...(mapping.metrics || [])]);
+    const metadata = mapping.metadata || [];
+    if (metadata.some((name) => !DELIVERY_METADATA.has(name) || mapping.dimensions?.includes(name) || mapping.metrics?.includes(name))) {
+        problems.push("delivery metadata contains a dimension, metric, or unrecognized column");
+    }
+    const classified = new Set([mapping.fields?.version, ...(mapping.dimensions || []), ...(mapping.metrics || []), ...metadata]);
     const unclassified = Object.keys(expected).filter((name) => !classified.has(name));
     if (unclassified.length) problems.push(`mapped columns are neither dimension nor metric: ${unclassified.join(", ")}`);
     return problems;

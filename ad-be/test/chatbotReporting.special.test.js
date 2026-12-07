@@ -643,6 +643,8 @@ test('hourly database aggregation preserves exact values and checks original ide
   assert.equal(report.rows[0].sales, 10);
   assert.equal(report.rows[0].clicks, 12);
   assert.equal(report.rows[1].sales, 120.0);
+  mockAggregated[0].forms = ['raw', null];
+  assert.equal((await setup().run({ db })).rows.length, 2, 'V2 hours can coexist with legacy raw hours on a cutover day');
   assert.equal(report.dataAsOf, '2026-10-01T10:00:00.000Z');
   assert.deepEqual(capturedPipeline[1].$group.count, { $sum: 1 });
   assert.ok(capturedPipeline[1].$group.invalid, 'original values are checked before sums hide them');

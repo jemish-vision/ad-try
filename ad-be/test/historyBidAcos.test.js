@@ -6,6 +6,7 @@ const vm = require("node:vm");
 const moment = require("moment-timezone");
 const mongoose = require("mongoose");
 const { applyBidHistoryAcos } = require("../api-server/helper/historyBidAcos");
+const { suppressTargetingHistoryEchoes } = require("../api-server/helper/targetingHistoryEchoes");
 
 const bid = (day, oldValue, newValue, extra = {}) => ({
     changeType: "Update Targeting Bid",
@@ -131,7 +132,10 @@ test("targeting endpoint keeps fixed ACoS available and returns the exact bid co
     const filename = path.join(__dirname, "../api-server/controllers/targeting.controller.js");
     const controller = fs.readFileSync(filename, "utf8");
     const source = controller.slice(controller.indexOf("exports.getTargetingHistory ="), controller.indexOf("\n/**\n * Reconciles and heals synthetic"));
-    const context = { exports: {}, moment, mongoose, applyBidHistoryAcos, write_logs: () => {}, getProfile: async () => ({ timezone: "UTC" }) };
+    const logs = [];
+    const context = { exports: {}, moment, mongoose: { ...mongoose, connection: { collection: () => ({ find: () => ({ toArray: async () => [] }) }) } },
+        applyBidHistoryAcos, suppressTargetingHistoryEchoes, write_logs: entry => logs.push(entry.message), getProfile: async () => ({ timezone: "UTC" }) };
+    context.AD_TYPE_COLLECTIONS = require("../api-server/helper/adTypeCollectionNames");
     const identity = { campaignId: "100", adGroupId: "200", targetId: "T-300", targeting: "close-match" };
     const history = [
         { ...identity, _id: "first", oldBid: 6.42, bid: 8.35, last_updated_date_time: "2026-10-08T12:00:00Z" },
@@ -146,7 +150,7 @@ test("targeting endpoint keeps fixed ACoS available and returns the exact bid co
     context.campaignChangeHistorySchema = { find: () => query([{
         _id: "second-echo", changeLevel: 100, targetId: "300", targeting: "close-match",
         changeType: "Update Targeting Bid", oldValue: "8.35", newValue: "9",
-        createdAt: new Date("2026-10-09T12:00:30Z"),
+        source: "AMAZON_API", createdAt: new Date("2026-10-09T11:59:55Z"),
     }]) };
     context.ruleActionExecutionSchema = { find: () => query([]) };
     vm.runInNewContext(source, context, { filename });
@@ -155,12 +159,13 @@ test("targeting endpoint keeps fixed ACoS available and returns the exact bid co
         let response;
         await context.exports.getTargetingHistory({
             body: { targetId: "T-300", campaignId: 100, profileId: 1, oldAcosMode },
-        }, { status(code) { assert.equal(code, 200); return this; }, send(body) { response = body; } });
+        }, { status(code) { assert.equal(code, 200, logs.at(-1)); return this; }, send(body) { response = body; } });
         return response.data;
     };
     const comparisons = await call("bid-to-bid");
     assert.equal(comparisons.length, 2);
     const [second, first] = comparisons;
+    assert.equal(second._id, "second", "keep the existing history entry across the minute boundary");
     assert.equal(second.oldAcos, 20);
     assert.equal(second.bidAcosFrom, "2026-10-08");
     assert.equal(second.bidAcosTo, "2026-10-09");

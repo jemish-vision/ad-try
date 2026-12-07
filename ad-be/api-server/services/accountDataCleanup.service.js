@@ -245,6 +245,7 @@ exports.cronDeleteExpiredAccountsData = async () => {
             { model: require("../models/amsV2ManagementObservation.model"), name: "amsv2managementobservations" },
             { model: require("../models/amsV2V1ShadowHourly.model"), name: "amsv2v1shadowhourlies" },
             { model: require("../models/amsV2AccountMapping.model"), name: "amsv2accountmappings" },
+            { model: require("../models/amsV2Activation.model"), name: "amsv2activations" },
           ];
 
           // Delete Ads data

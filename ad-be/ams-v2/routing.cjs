@@ -37,10 +37,11 @@ function createRouter({ AccountMapping, Profile }, { ttlMs = DEFAULT_TTL_MS, clo
     }
 
     /** @returns {Array<{configId, profileId, timezone}>} */
-    async function resolve(advertiserAccountId, marketplaceId = null) {
+    async function resolve(advertiserAccountId, marketplaceId = null, alternateProfileId = null) {
         if (!table || clock() - loadedAt > ttlMs) await load();
         const candidates = (table.get(String(advertiserAccountId)) || [])
-            .filter((m) => !m.marketplaceId || !marketplaceId || m.marketplaceId === String(marketplaceId));
+            .filter((m) => (!alternateProfileId || String(m.profileId) === String(alternateProfileId))
+                && (!m.marketplaceId || !marketplaceId || m.marketplaceId === String(marketplaceId)));
         const byConfig = new Map();
         for (const candidate of candidates) {
             const key = String(candidate.configId);

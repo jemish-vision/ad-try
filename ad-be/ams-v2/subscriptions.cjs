@@ -61,8 +61,8 @@ function readCreateResponse({ status, data }) {
     return { outcome: "UNKNOWN", error: `HTTP ${status} without a subscription id: ${JSON.stringify(data)}` };
 }
 
-async function allowedMapping(AccountMapping, advertiserAccountId, realm) {
-    const mapping = await AccountMapping.findOne({ advertiserAccountId, realm: realm.realm, status: "ACTIVE", v2Allowed: true }).lean();
+async function allowedMapping(AccountMapping, advertiserAccountId, realm, scope = {}) {
+    const mapping = await AccountMapping.findOne({ ...scope, advertiserAccountId, realm: realm.realm, status: "ACTIVE", v2Allowed: true }).lean();
     if (!mapping) {
         throw new Error(`Account ${advertiserAccountId} has no ACTIVE, V2-allowed mapping in ${realm.realm}; run scripts/ams-v2-accounts.js map ... --allow first`);
     }
@@ -73,8 +73,8 @@ async function allowedMapping(AccountMapping, advertiserAccountId, realm) {
  * Create the subscription (or return the existing current one).
  * @returns {{ status: "EXISTS"|"CREATED"|"FAILED"|"UNKNOWN", subscription, request? , response? }}
  */
-async function createSubscription({ Subscription, AccountMapping }, api, { realm, advertiserAccountId, datasetId = DEFAULT_DATASET, requestedBy = null, now = new Date() }) {
-    const mapping = await allowedMapping(AccountMapping, advertiserAccountId, realm);
+async function createSubscription({ Subscription, AccountMapping }, api, { realm, advertiserAccountId, datasetId = DEFAULT_DATASET, requestedBy = null, now = new Date(), scope }) {
+    const mapping = await allowedMapping(AccountMapping, advertiserAccountId, realm, scope);
     const identity = { realm: realm.realm, advertiserAccountId, datasetId, "destination.bucketArn": realm.bucketArn, isCurrent: true };
     const existing = await Subscription.findOne(identity).lean();
     if (existing) {
@@ -133,6 +133,7 @@ function remoteItems(data) {
                 status: typeof node.status === "string" ? node.status : null,
                 datasetId: findDeep(node, (k, v) => k === "datasetId" && typeof v === "string")?.value || null,
                 bucketArn: findDeep(node, (k, v) => k === "bucketArn" && typeof v === "string")?.value || null,
+                queueArn: findDeep(node, (k, v) => k === "queueArn" && typeof v === "string")?.value || null,
                 advertiserAccountId: findDeep(node, (k, v) => k === "advertiserAccountId" && typeof v === "string")?.value || null,
             });
             return;
@@ -143,32 +144,63 @@ function remoteItems(data) {
     return items;
 }
 
+function querySubscriptionPage(api, realm, configId, advertiserAccountId, nextToken) {
+    return api.querySubscriptions(realm, configId, {
+        accessRequestedAccounts: [{ advertiserAccountId }],
+        ...(nextToken ? { nextToken } : {}),
+    });
+}
+
+async function listForAccount(api, realm, grant, advertiserAccountId) {
+    const remote = [];
+    const seenTokens = new Set();
+    let nextToken;
+    do {
+        const { status, data } = await querySubscriptionPage(api, realm, grant, advertiserAccountId, nextToken);
+        if (status !== 200) return { error: `HTTP ${status}: ${JSON.stringify(data)}` };
+        remote.push(...remoteItems(data));
+        nextToken = data?.nextToken;
+        if (nextToken && (typeof nextToken !== "string" || seenTokens.has(nextToken) || seenTokens.size >= 100)) {
+            return { error: "Amazon subscription query could not finish pagination." };
+        }
+        seenTokens.add(nextToken);
+    } while (nextToken);
+    return { remote };
+}
+
 /**
- * Match local records with what Amazon lists for their authorization; update status and resolve
+ * Match local records with what Amazon lists for their authorization and account; update status and resolve
  * CREATE_UNKNOWN. Records Amazon does not list are reported, not changed: a query with another
  * authorization can legitimately return nothing.
  */
 async function reconcile({ Subscription }, api, { realm, now = new Date() }) {
     const local = await Subscription.find({ realm: realm.realm, isCurrent: true }).lean();
-    const byGrant = new Map();
-    for (const record of local) byGrant.set(String(record.grantConfigId), [...(byGrant.get(String(record.grantConfigId)) || []), record]);
+    const byAccountAndGrant = new Map();
+    for (const record of local) {
+        const key = JSON.stringify([String(record.grantConfigId), record.advertiserAccountId]);
+        if (!byAccountAndGrant.has(key)) byAccountAndGrant.set(key, []);
+        byAccountAndGrant.get(key).push(record);
+    }
     const report = [];
-    for (const [grant, records] of byGrant) {
-        const response = await api.querySubscriptions(realm, grant, {});
-        if (response.status >= 300) {
-            report.push({ grant, error: `HTTP ${response.status}: ${JSON.stringify(response.data)}` });
+    for (const records of byAccountAndGrant.values()) {
+        const { grantConfigId, advertiserAccountId } = records[0];
+        const grant = String(grantConfigId);
+        const { remote, error } = await listForAccount(api, realm, grant, advertiserAccountId);
+        if (error) {
+            report.push({ grant, advertiserAccountId, error });
             continue;
         }
-        const remote = remoteItems(response.data);
         for (const record of records) {
-            const match = remote.find((item) => (record.remoteSubscriptionId && item.remoteSubscriptionId === record.remoteSubscriptionId)
-                || (!record.remoteSubscriptionId && item.advertiserAccountId === record.advertiserAccountId
-                    && (!item.datasetId || item.datasetId === record.datasetId)
-                    && (!item.bucketArn || item.bucketArn === record.destination.bucketArn)));
-            if (!match) {
-                report.push({ id: String(record._id), advertiserAccountId: record.advertiserAccountId, localState: record.localState, found: false });
+            const matches = remote.filter(item => (!item.advertiserAccountId || item.advertiserAccountId === advertiserAccountId)
+                && (record.remoteSubscriptionId ? item.remoteSubscriptionId === record.remoteSubscriptionId
+                    : item.status === "ACTIVE" && item.datasetId === record.datasetId
+                    && item.bucketArn === record.destination.bucketArn && item.queueArn === record.destination.queueArn));
+            if (matches.length !== 1) {
+                report.push({ id: String(record._id), advertiserAccountId, localState: record.localState, found: false,
+                    ...(matches.length > 1 ? { error: "Multiple Amazon subscriptions match this record." } : {}) });
                 continue;
             }
+            const [match] = matches;
             const archived = /ARCHIVED|DELETED/i.test(match.status || "");
             await Subscription.updateOne({ _id: record._id }, {
                 $set: {
@@ -190,9 +222,9 @@ async function reconcile({ Subscription }, api, { realm, now = new Date() }) {
  * shadow run) in this database, without calling Amazon. Use when moving the V2 worker to the live
  * server, so live does not create a second subscription.
  */
-async function adoptSubscription({ Subscription, AccountMapping }, { realm, advertiserAccountId, remoteSubscriptionId, datasetId = DEFAULT_DATASET, now = new Date() }) {
+async function adoptSubscription({ Subscription, AccountMapping }, { realm, advertiserAccountId, remoteSubscriptionId, remoteStatus = null, datasetId = DEFAULT_DATASET, now = new Date(), scope }) {
     if (!remoteSubscriptionId) throw new Error("--remote-id (Amazon's streamSubscriptionId) is required");
-    const mapping = await allowedMapping(AccountMapping, advertiserAccountId, realm);
+    const mapping = await allowedMapping(AccountMapping, advertiserAccountId, realm, scope);
     const identity = { realm: realm.realm, advertiserAccountId, datasetId, "destination.bucketArn": realm.bucketArn, isCurrent: true };
     const existing = await Subscription.findOne(identity).lean();
     if (existing) {
@@ -205,6 +237,7 @@ async function adoptSubscription({ Subscription, AccountMapping }, { realm, adve
         datasetId,
         destination: { bucketArn: realm.bucketArn, queueArn: realm.queueArn },
         remoteSubscriptionId,
+        remoteStatus,
         localState: "ACTIVE",
         isCurrent: true,
         grantConfigId: mapping.grantConfigId,
@@ -251,4 +284,4 @@ async function archiveSubscription({ Subscription }, api, { realm, id, now = new
     return { status: result.outcome, response };
 }
 
-module.exports = { DEFAULT_DATASET, createRequestBody, readCreateResponse, readDeleteResponse, createSubscription, adoptSubscription, reconcile, archiveSubscription, remoteItems };
+module.exports = { DEFAULT_DATASET, createRequestBody, readCreateResponse, readDeleteResponse, createSubscription, adoptSubscription, reconcile, archiveSubscription, remoteItems, querySubscriptionPage };

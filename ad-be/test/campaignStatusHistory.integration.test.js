@@ -78,7 +78,8 @@ test("real budget processor records 97->100->99->100 without changing PAUSED", a
   const source=fs.readFileSync(require.resolve("../api-server/controllers/campaign.controller"),"utf8");
   const fn=source.slice(source.indexOf("async function updateCampaignBudgetUsage("),source.indexOf("async function updateKeywordsHourlyData("));
   const updates=[]; const schema={updateMany:async(q,u)=>updates.push({q,u})};
-  const e=entity("IN_BUDGET"); const context={Number,Date,moment,normalizeCampaignAdType:require("../api-server/services/campaignStatusHistory.service").normalizeCampaignAdType,observeCampaignStatus:p=>recorder.observe(p),eventDate:require("../api-server/services/campaignStatusHistory.service").eventDate,campaignsSchema:schema,sbCampaignsSchema:schema,sdCampaignsSchema:schema};
+  const e=entity("IN_BUDGET"); const context={Number,Date,moment,normalizeCampaignAdType:require("../api-server/services/campaignStatusHistory.service").normalizeCampaignAdType,observeCampaignStatus:p=>recorder.observe(p),eventDate:require("../api-server/services/campaignStatusHistory.service").eventDate,campaignsSchema:schema,sbCampaignsSchema:schema,sdCampaignsSchema:schema,
+  require: name => { assert.equal(name, "../services/amsV2Guard.service"); return { managementOwnedByV2: async () => false }; }};
   vm.runInNewContext(fn+";globalThis.run=updateCampaignBudgetUsage;",context);
   for(const [index,usage] of [97,100,99,100].entries()) await context.run({budget:100,budget_usage_percentage:usage,budget_scope_id:e.campaignId,advertising_product_type:"sp",usage_updated_timestamp:at(index)},{configId,profileId:123,timezone:"UTC"});
   assert.equal((await rows(e)).length,3); assert.ok(updates.every(({u})=>!("status" in u.$set)));
@@ -88,12 +89,13 @@ test("real budget processor records 97->100->99->100 without changing PAUSED", a
 
 test("actual campaign-management processor records rapid changes before message deduplication", async () => {
  const source=fs.readFileSync(require.resolve("../api-server/controllers/campaign.controller"),"utf8");
- const fn=source.slice(source.indexOf("async function updateCampaignManagementData("),source.indexOf("async function updateAdgroupManagementData("));
+ const fn=source.slice(source.indexOf("async function saveBidDataOnce("),source.indexOf("async function updateAdgroupManagementData("));
  const e=entity();let previous=null;let markerCalls=0;
  class BidData { constructor(row){this.row=row;} async save(){previous=this.row;} static findOne(){return{sort(){return this;},lean:async()=>previous};} }
  class Marker {async save(){markerCalls++;}}
  const context={Number,Date,String,Array,JSON,console,normalizeCampaignAdType:require("../api-server/services/campaignStatusHistory.service").normalizeCampaignAdType,observeCampaignStatus:p=>recorder.observe(p),eventDate:require("../api-server/services/campaignStatusHistory.service").eventDate,
- bidDataSchema:BidData,processedSQSMessageSchema:Marker,campaignChangeHistorySchema:{findOne:()=>({lean:async()=>null})},ams_write_logs:()=>{}};
+ bidDataSchema:BidData,processedSQSMessageSchema:Marker,campaignChangeHistorySchema:{findOne:()=>({lean:async()=>null})},ams_write_logs:()=>{},
+ createHash:require("node:crypto").createHash,mongoose,isDuplicateKeyError:error=>error.code===11000};
  vm.runInNewContext(fn+";globalThis.run=updateCampaignManagementData;",context);
  for(const [i,state]of ["ENABLED","PAUSED","ENABLED","PAUSED"].entries())await context.run({campaign_id:String(e.campaignId),dataset_id:"ads-campaign-management-campaigns",state,
  last_updated_date_time:at(i).toISOString(),idempotency_id:"id-"+i},{configId,profileId:123});
@@ -104,7 +106,7 @@ test("a rejected campaign update in HTTP 207 performs no local status or audit w
  const source=fs.readFileSync(require.resolve("../api-server/controllers/campaign.controller"),"utf8");
  const fn=source.slice(source.indexOf("exports.updateCampaignStatus ="),source.indexOf("// Sync Historical Status"));
  const writes=[];const schema={findOne:()=>({sort(){return this},lean:async()=>({status:"ENABLED"})}),updateMany:async()=>writes.push("status")};
- const context={exports:{},normalizeCampaignAdType:require("../api-server/services/campaignStatusHistory.service").normalizeCampaignAdType,getAccessToken:async()=>({adsAccessToken:"mock",adsClientId:"mock"}),getProfile:async()=>({amazonUrl:"https://example.invalid",timezone:"UTC"}),
+ const context={exports:{},randomUUID:require("node:crypto").randomUUID,insertOperationHistory:async()=>writes.push("history"),normalizeCampaignAdType:require("../api-server/services/campaignStatusHistory.service").normalizeCampaignAdType,getAccessToken:async()=>({adsAccessToken:"mock",adsClientId:"mock"}),getProfile:async()=>({amazonUrl:"https://example.invalid",timezone:"UTC"}),
  campaignsSchema:schema,sbCampaignsSchema:schema,sdCampaignsSchema:schema,campaignChangeHistorySchema:{create:async()=>writes.push("history")},
  amazonAxios:async()=>({status:207,data:{campaigns:{success:[],error:[{campaignId:55,code:"INVALID_ARGUMENT"}]}}}),retryWithBackoff:fn=>fn(),moment,write_logs:()=>{}};
  vm.runInNewContext(fn,context);const res={status(){return this},send(body){this.body=body;return this}};
@@ -117,7 +119,7 @@ test("scheduled Campaign Listing invokes automatic status import after all produ
  const source=fs.readFileSync(require.resolve("../api-server/controllers/campaign.controller"),"utf8");
  const fn=source.slice(source.indexOf("exports.cronListCampaignsFromAmazon ="),source.indexOf("async function processSPCampaigs("));
  const order=[];const profile={_id:configId,configId,profileId:123,name:"fixture",timezone:"UTC"};
- const context={exports:{},global:{},Number,String,Date,Promise,moment,limit:fn=>fn(),cron_logs:()=>{},
+ const context={exports:{},global:{},process:{env:{}},Number,String,Date,Promise,moment,limit:fn=>fn(),cron_logs:()=>{},
  getAllowedSyncProfiles:async()=>[{profileId:123,configId:String(configId)}],profileSchema:{find:()=>({lean:async()=>[profile]})},
  getAccessToken:async()=>({adsAccessToken:"mock"}),processSPCampaigs:async()=>order.push("SP"),processSBCampaigs:async()=>order.push("SB"),processSDCampaigs:async()=>order.push("SD"),
  syncProfileCampaignStatusHistory:async()=>order.push("history"),cronJobHistorySchema:{findOneAndUpdate:()=>({lean:async()=>({})})}};
@@ -128,13 +130,13 @@ test("successful manual updates record history only after entity-level Amazon su
  const source=fs.readFileSync(require.resolve("../api-server/controllers/campaign.controller"),"utf8");
  const fn=source.slice(source.indexOf("exports.updateCampaignStatus ="),source.indexOf("// Sync Historical Status"));
  const writes=[];let requested;const schema={findOne:()=>({sort(){return this},lean:async()=>({status:"ENABLED"})}),updateMany:async()=>writes.push("status")};
- const context={exports:{},normalizeCampaignAdType:require("../api-server/services/campaignStatusHistory.service").normalizeCampaignAdType,
+ const context={exports:{},randomUUID:require("node:crypto").randomUUID,insertOperationHistory:async(_model,docs)=>writes.push(...docs),normalizeCampaignAdType:require("../api-server/services/campaignStatusHistory.service").normalizeCampaignAdType,
  getAccessToken:async()=>({adsAccessToken:"mock",adsClientId:"mock"}),getProfile:async()=>({amazonUrl:"https://example.invalid",timezone:"UTC"}),
  campaignsSchema:schema,sbCampaignsSchema:schema,sdCampaignsSchema:schema,campaignChangeHistorySchema:{create:async row=>writes.push(row)},
  amazonAxios:async p=>{requested=p;return{status:207,data:{campaigns:{success:[{campaignId:55}],error:[]}}}},retryWithBackoff:fn=>fn(),moment,write_logs:()=>{}};
  vm.runInNewContext(fn,context);const res={status(){return this},send(body){this.body=body;return this}};
  await context.exports.updateCampaignStatus({config:{configId},user:{_id:configId},headers:{adtype:"SB"},body:{profileId:123,campaignId:55,status:"PAUSED"}},res);
- assert.equal(res.body.isSuccess,true);assert.ok(requested.url.endsWith("/sb/v4/campaigns"));assert.equal(writes[1].type,"SB");assert.equal(writes[1].statusHistoryEvent,true);
+ assert.equal(res.body.isSuccess,true);assert.ok(requested.url.endsWith("/sb/v4/campaigns"));assert.equal(writes[0].type,"SB");assert.equal(writes[0].statusHistoryEvent,true);assert.equal(writes[1],"status");
 });
 
 
@@ -155,6 +157,7 @@ test("budget notifications use the existing derived status resolver, not mutated
  const fn=source.slice(source.indexOf("exports.budgetMonitor ="),source.indexOf("const sleep =",source.indexOf("exports.budgetMonitor =")));
  let lastMatch;class Cron {async save(){}}
  const context={exports:{},moment,Promise,cron_logs:()=>{},limit:fn=>fn(),getActivePlanProfiles:async()=>[{configId,profileId:123,timezone:"UTC"}],
+ require:name=>{assert.equal(name,"../services/amsV2Guard.service");return{alertsBlockedByV2:async()=>false};},
  getRuleDate:()=>({fromDate:"2026-10-23",toDate:"2026-10-30"}),campaignPipeline:async()=>[],resolveMatchingCampaignIdsByStatus:async()=>({matchingCampaignIds:[55]}),
  campaignsSchema:{aggregate:p=>{lastMatch=p.at(-1).$match;return{allowDiskUse:async()=>[]}}},cronJobHistorySchema:Cron};
  vm.runInNewContext(fn,context);await context.exports.budgetMonitor();assert.deepEqual(Array.from(lastMatch.campaignId.$in),[55]);

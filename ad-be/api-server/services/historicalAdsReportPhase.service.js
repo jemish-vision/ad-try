@@ -9,9 +9,41 @@ const { linkReportHistory } = require('./reportHistoryCompletion.service');
 
 const PENDING = new Set(['PENDING', 'IN_PROGRESS', 'PROCESSING', 'STAGED', 'IMPORTING', 'VERIFYING', 'WRITE_FAILED']);
 const TERMINAL = new Set(['FAILED', 'FAILURE', 'CANCELLED', 'CANCELED', 'FATAL', 'EXPIRED']);
+const SETTLED = new Set(['COMPLETED', 'SKIPPED_RETENTION']);
 const validDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value || '') && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
 const STAGED = new Set(['STAGED', 'IMPORTING', 'VERIFYING', 'WRITE_FAILED']);
 const latest = identity => reportsSchema.findOne(identity).sort({ createdAt: -1, _id: -1 }).lean();
+
+const extractRetentionStartDate = error => {
+  const status = error?.response?.status;
+  if (status && status !== 400) return { isRetention: false };
+  const detail = [
+    error?.response?.data?.detail,
+    error?.response?.data?.message,
+    error?.message,
+  ].filter(Boolean).join(' ');
+  const match = detail.match(/data retention start date \((\d{4}-\d{2}-\d{2})\)/i);
+  if (match) return { isRetention: true, retentionStartDate: match[1] };
+  if (/retention/i.test(detail)) return { isRetention: true, retentionStartDate: null };
+  return { isRetention: false };
+};
+
+/**
+ * Retries a historical report POST clamped to Amazon's retention start date when
+ * a chunk straddles the cutoff, or signals SKIPPED_RETENTION when the entire chunk is older.
+ */
+async function postWithRetentionFallback(sendRequest, startDate, endDate) {
+  try {
+    return await sendRequest(startDate);
+  } catch (error) {
+    const { isRetention, retentionStartDate } = extractRetentionStartDate(error);
+    if (!isRetention) throw error;
+    if (retentionStartDate && validDate(retentionStartDate) && retentionStartDate > startDate && retentionStartDate <= endDate) {
+      return await sendRequest(retentionStartDate);
+    }
+    return { skippedRetention: true, retentionStartDate };
+  }
+}
 
 
 async function withPollLease(reportId, work) {
@@ -48,6 +80,10 @@ async function runHistoricalAdsReportPhase(scope, { group, reportName, types, ge
     const credentials = await getAccessToken(configId);
     if (!credentials?.adsAccessToken) return saveHistory('FAILED', {}, 'Historical Ads credentials unavailable');
 
+    const existingHistory = reportPhase === 'poll' && cronjobid && typeof cronJobHistorySchema.findById === 'function'
+      ? await cronJobHistorySchema.findById(cronjobid).select('details.reportTypeStatuses').lean()
+      : null;
+
     const attempts = await Promise.allSettled(types.map(async type => {
       const identity = { configId, profileId: Number(profileId), startDate, endDate, reportName, reportTypeId: type.reportTypeId };
       let row;
@@ -55,7 +91,13 @@ async function runHistoricalAdsReportPhase(scope, { group, reportName, types, ge
       try {
         if (reportPhase === 'submit') {
           const request = await getOrCreateReportRequest(identity, async () => {
-            const result = await type.run(profile, credentials, { phase: 'submit', creationLocked: true });
+            const result = await type.run(profile, credentials, {
+              phase: 'submit',
+              creationLocked: true,
+              postWithRetention: (sendRequest, reqStart = startDate, reqEnd = endDate) =>
+                postWithRetentionFallback(sendRequest, reqStart, reqEnd),
+            });
+            if (result === 'SKIPPED_RETENTION') return { _skippedRetention: true };
             const created = await latest(identity);
             if (!created?.reportId || !PENDING.has(created.status) && created.status !== 'COMPLETED') {
               throw new Error(`Historical request was not accepted (${result || 'ERROR'})`);
@@ -63,10 +105,16 @@ async function runHistoricalAdsReportPhase(scope, { group, reportName, types, ge
             return created;
           });
           if (request.busy) return [type.reportTypeId, 'PENDING'];
+          if (request.report?._skippedRetention) return [type.reportTypeId, 'SKIPPED_RETENTION'];
           row = request.report;
         } else {
           row = await latest(identity);
-          if (!row?.reportId) return [type.reportTypeId, 'ERROR'];
+          if (!row?.reportId) {
+            if (existingHistory?.details?.reportTypeStatuses?.[type.reportTypeId] === 'SKIPPED_RETENTION') {
+              return [type.reportTypeId, 'SKIPPED_RETENTION'];
+            }
+            return [type.reportTypeId, 'ERROR'];
+          }
           const expectedReportId = row.reportId;
           const outcome = await withPollLease(expectedReportId, async () => {
             // A different caller may have imported/replaced the row while this lease was acquired.
@@ -110,11 +158,11 @@ async function runHistoricalAdsReportPhase(scope, { group, reportName, types, ge
     const statuses = Object.fromEntries(outcomes);
     const values = Object.values(statuses);
     // A failed sibling must never prevent pending siblings from being polled/imported.
-    const status = values.every(value => value === 'COMPLETED') ? 'COMPLETED'
+    const status = values.every(value => SETTLED.has(value)) ? 'COMPLETED'
       : values.some(value => PENDING.has(value)) ? 'PENDING' : 'FAILED';
     return saveHistory(status, statuses, status === 'FAILED' ? 'One or more historical Ads report types failed or were missing' : null);
   } catch (_) {
     return saveHistory('FAILED', {}, 'Historical Ads report phase failed');
   }
 }
-module.exports = { runHistoricalAdsReportPhase };
+module.exports = { runHistoricalAdsReportPhase, postWithRetentionFallback, extractRetentionStartDate };

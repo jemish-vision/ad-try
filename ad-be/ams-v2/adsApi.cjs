@@ -1,5 +1,7 @@
 "use strict";
 
+const { once } = require("node:events");
+
 /**
  * AMS V2: Amazon Ads API calls for Global Accounts and stream subscriptions.
  *
@@ -19,10 +21,21 @@ const ENDPOINTS = {
     queryAdvertiserAccounts: "/adsApi/v1/query/advertiserAccounts",
 };
 
+async function waitForRedisReady(redisClient) {
+    if (redisClient.isReady) return;
+    try {
+        await once(redisClient, "ready", { signal: AbortSignal.timeout(10_000) });
+    } catch (error) {
+        throw new Error("Redis was not ready for Amazon Ads authentication", { cause: error });
+    }
+}
+
 /** Default HTTP sender: the app's amazonAxios with the configuration's client id and token. */
 async function defaultSend({ configId, url, body }) {
     const amazonAxios = require("../api-server/helper/amazonAxios");
     const { getAccessToken } = require("../api-server/helper/common");
+    const { redisClient } = require("../api-server/services/redis.service");
+    await waitForRedisReady(redisClient);
     const ads = await getAccessToken(configId);
     if (!ads?.adsClientId) throw new Error(`Configuration ${configId} has no Amazon Ads authorization`);
     try {
@@ -31,6 +44,7 @@ async function defaultSend({ configId, url, body }) {
             url,
             headers: {
                 "Amazon-Advertising-API-ClientId": ads.adsClientId,
+                "Amazon-Ads-ClientId": ads.adsClientId,
                 Authorization: `Bearer ${ads.adsAccessToken}`,
                 "Content-Type": "application/json",
                 Accept: "application/json",
@@ -55,4 +69,4 @@ function createAdsApi({ send = defaultSend } = {}) {
     };
 }
 
-module.exports = { ENDPOINTS, createAdsApi };
+module.exports = { ENDPOINTS, createAdsApi, waitForRedisReady };

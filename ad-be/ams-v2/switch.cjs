@@ -106,13 +106,12 @@ async function missingCoverage(models, { configId, profileId }, dates, options =
 }
 
 /**
- * Published V2 hourly rows from the boundary that cannot be written in V1's report format (an id
- * that is not a number at all, a missing campaign). A switch would move V1's rows for those
- * hours aside and leave them without data, so switchSource refuses unless forced.
- * @returns string[] "YYYY-MM-DD SP 10:00: reason"
+ * Inspect whether the requested cutover window has any usable V2 performance rows and
+ * identify published rows that cannot be written in the report collection.
  */
-async function unconvertibleRows(models, { configId, profileId }, dates, { adProducts = AD_PRODUCTS, boundary, profile, mapping }) {
-    const found = [];
+async function inspectPublishedCoverage(models, { configId, profileId }, dates, { adProducts = AD_PRODUCTS, boundary, profile, mapping }) {
+    const bad = [];
+    let publishable = 0;
     for (const reportDate of dates) {
         const pointer = await models.Publication.findOne({ configId, profileId, reportDate }).lean();
         if (!pointer?.generationId) continue;
@@ -121,21 +120,23 @@ async function unconvertibleRows(models, { configId, profileId }, dates, { adPro
             if (boundary && hourInstant(reportDate, row.startTime, profile.timezone) < boundary) continue;
             try {
                 toV1Row(row, { partition: { configId, profileId, reportDate }, profile, mapping, generationId: pointer.generationId });
+                publishable++;
             } catch (error) {
-                found.push(`${reportDate} ${row.adProduct} ${row.startTime}: ${error.message}`);
+                bad.push(`${reportDate} ${row.adProduct} ${row.startTime}: ${error.message}`);
             }
         }
     }
-    return found;
+    return { bad, publishable };
 }
 
 /**
  * @param ctx { models: { SourceOwnership, Publication, ReportRow, Hourly, Shadow, SP, SB, SD, Profile },
- *              ownership (cache to refresh), mapping, invalidate(profile)?, sleep?, log? }
- * @param request { configId, profileId, adProducts, boundary, source: "V1"|"V2", updatedBy?, note?, waitMs?, now? }
+ *              ownership (cache to refresh), mapping, invalidate(profile)?, assertActivationLease?, sleep?, log? }
+ * @param request { configId, profileId, adProducts, boundary, source: "V1"|"V2", updatedBy?, note?, waitMs?, now?, requireCompleteCoverage? }
  */
 async function switchSource(ctx, request) {
-    const { models, ownership, mapping, invalidate = async () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = () => {} } = ctx;
+    const { models, ownership, mapping, invalidate = async () => {}, assertActivationLease = async () => {},
+        sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = () => {} } = ctx;
     const { configId, profileId, boundary, source, updatedBy = null, note = null, waitMs = WRITER_REFRESH_WAIT_MS, now = new Date(), contract = "performance" } = request;
     if (!["performance", "management"].includes(contract)) throw new Error("contract must be performance or management");
     const adProducts = request.adProducts || AD_PRODUCTS;
@@ -157,10 +158,18 @@ async function switchSource(ctx, request) {
     }
 
     if (toV2Reports) {
-        const bad = await unconvertibleRows(models, { configId, profileId }, dates, { adProducts, boundary, profile, mapping });
+        const { bad, publishable } = await inspectPublishedCoverage(models, { configId, profileId }, dates, { adProducts, boundary, profile, mapping });
         if (bad.length && !request.force) {
             throw new Error(`${bad.length} published V2 row(s) cannot be written in V1's report format, so their hours would show no data `
                 + `(${bad.slice(0, 5).join("; ")}${bad.length > 5 ? "; …" : ""}). Nothing was switched.`);
+        }
+        if (!publishable && !request.force) throw new Error("No published V2 hourly rows are available for the requested cutover. Nothing was switched.");
+        if (request.requireCompleteCoverage && !request.force) {
+            const { missing, recent } = await missingCoverage(models, { configId, profileId }, dates, {
+                adProducts, boundary, timezone: profile.timezone, now,
+            });
+            const gaps = missing.concat(recent);
+            if (gaps.length) throw new Error(`V2 coverage is missing for ${gaps.length} hour(s) with V1 data (${gaps.slice(0, 5).join("; ")}). Nothing was switched.`);
         }
     }
 
@@ -169,6 +178,7 @@ async function switchSource(ctx, request) {
     for (const adProduct of adProducts) {
         const scope = { configId, profileId, adProduct, metricContract: contract };
         const current = await loadOwnership(models.SourceOwnership, scope);
+        await assertActivationLease();
         const result = await setSourceFrom(models.SourceOwnership, scope, {
             boundary, source, expectedRevision: current?.revision || 0, updatedBy, note,
         });
@@ -177,6 +187,7 @@ async function switchSource(ctx, request) {
     }
     log("info", `ownership recorded (${source} from ${new Date(boundary).toISOString()}); waiting ${Math.round(waitMs / 1000)} s for every V1 writer to see it`);
     await sleep(waitMs);
+    await assertActivationLease();
     await ownership.refresh();
 
     if (contract === "management") {
@@ -188,10 +199,12 @@ async function switchSource(ctx, request) {
     const days = [];
     if (!toV2Reports) {
         for (const reportDate of dates) {
+            await assertActivationLease();
             const restored = await restoreV1Rows(step, { configId, profileId, reportDate });
             days.push({ reportDate, ...restored });
             log("info", `${reportDate}: ${JSON.stringify(days[days.length - 1])}`);
         }
+        await assertActivationLease();
         await invalidate(profile);
         return { recorded, days };
     }
@@ -204,23 +217,33 @@ async function switchSource(ctx, request) {
         plans.push({ partition, plan: await planPartition(step, partition) });
     }
     const bad = plans.flatMap(({ plan }) => plan.skippedRows);
-    const { missing } = await missingCoverage(models, { configId, profileId }, dates, {
+    const { missing, recent } = await missingCoverage(models, { configId, profileId }, dates, {
         adProducts, boundary, timezone: profile.timezone, now,
         plans: new Map(plans.map(({ partition, plan }) => [partition.reportDate, plan])),
     });
     const problems = [];
     if (bad.length) problems.push(`${bad.length} published V2 row(s) cannot be written in V1's report format (${bad.slice(0, 5).join("; ")})`);
-    if (missing.length) problems.push(`V2 coverage is missing for ${missing.length} hour(s) with V1 data (${missing.slice(0, 5).join("; ")})`);
+    const uncovered = request.requireCompleteCoverage ? missing.concat(recent) : missing;
+    if (uncovered.length) problems.push(`V2 coverage is missing for ${uncovered.length} hour(s) with V1 data (${uncovered.slice(0, 5).join("; ")})`);
+    const hasPublishedRows = plans.some(({ partition, plan }) => [...plan.merged.values()].some(({ filter }) =>
+        adProducts.includes(filter.type) && hourInstant(partition.reportDate, filter.startTime, profile.timezone) >= boundary));
+    if (!hasPublishedRows && !problems.length) problems.push("No published V2 hourly rows are available for the requested cutover");
     if (problems.length && !request.force) {
         // Undo: earlier ownership back, wait for the writers again, and put back any V1 rows the
         // writers or the V2 worker moved meanwhile.
         log("warn", `${problems.join(". ")}. Switching back.`);
         for (const p of previous) {
+            await assertActivationLease();
             await restoreIntervals(models.SourceOwnership, p.scope, { intervals: p.intervals, expectedRevision: p.revision, updatedBy, note: "undo: V2 report validation failed" });
         }
         await sleep(waitMs);
+        await assertActivationLease();
         await ownership.refresh();
-        for (const { partition } of plans) await restoreV1Rows(step, partition);
+        for (const { partition } of plans) {
+            await assertActivationLease();
+            await restoreV1Rows(step, partition);
+        }
+        await assertActivationLease();
         await invalidate(profile);
         throw new Error(`${problems.join(". ")}. The switch was undone: previous report ownership was restored.`);
     }
@@ -228,15 +251,18 @@ async function switchSource(ctx, request) {
     for (const { partition, plan } of plans) {
         // Writes exactly the generation that was checked. If a newer one was published meanwhile,
         // the day is marked so the V2 worker writes the newest one (with the same check).
+        await assertActivationLease();
         const result = await applyPlan(step, partition, plan);
         const pointer = await models.Publication.findOne(partition).select("generationId").lean();
         const newer = String(pointer?.generationId || "") !== String(plan.generationId || "");
+        await assertActivationLease();
         if (newer) await models.Publication.updateOne(partition, { $set: { reportsPending: true, reportsRetryAt: null } });
         days.push({ reportDate: partition.reportDate, movedAside: result.movedAside, written: result.written, removed: result.removed, skipped: result.skipped, ...(newer ? { newerGenerationPending: true } : {}) });
         log("info", `${partition.reportDate}: ${JSON.stringify(days[days.length - 1])}`);
     }
+    await assertActivationLease();
     await invalidate(profile);
     return { recorded, days };
 }
 
-module.exports = { switchSource, missingCoverage, unconvertibleRows, datesFrom, AD_PRODUCTS, WRITER_REFRESH_WAIT_MS, RECENT_GRACE_HOURS };
+module.exports = { switchSource, missingCoverage, inspectPublishedCoverage, datesFrom, AD_PRODUCTS, WRITER_REFRESH_WAIT_MS, RECENT_GRACE_HOURS };

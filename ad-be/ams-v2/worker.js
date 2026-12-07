@@ -50,6 +50,8 @@ async function main() {
         Generation: allModels.amsV2Generation,
         ReportRow: allModels.amsV2ReportRow,
         AccountMapping: allModels.amsV2AccountMapping,
+        Subscription: allModels.amsV2Subscription,
+        Activation: allModels.amsV2Activation,
         Observation: allModels.amsV2ManagementObservation,
         SourceOwnership: allModels.amsV2SourceOwnership,
         Profile: require("../api-server/models/profiles.model"),
@@ -83,7 +85,7 @@ async function main() {
         if (flag("once")) {
             const summary = await service.runOnce(parts);
             log("info", `one pass done: ${JSON.stringify(summary)}`);
-            return 0;
+            return summary.management?.failed ? 1 : 0;
         }
         const controller = new AbortController();
         const stop = (signal) => {

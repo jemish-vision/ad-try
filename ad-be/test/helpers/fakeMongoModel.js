@@ -63,6 +63,9 @@ function matches(doc, filter = {}) {
           case '$ne': return !eq(value, arg);
           case '$nin': return !arg.some((x) => eq(value, x));
           case '$exists': return (value !== undefined) === Boolean(arg);
+          case '$type':
+            if (arg === 'string') return typeof value === 'string';
+            throw new Error(`fake: unsupported type ${arg}`);
           default: throw new Error(`fake: unsupported operator ${op}`);
         }
       });
@@ -264,6 +267,7 @@ function createFakeModel(name, { unique = [], defaults = {}, aggregate: realAggr
       }
       const after = applyUpdate(clone(d), update);
       checkUnique(after, d);
+      for (const key of Object.keys(d)) if (!Object.hasOwn(after, key)) Reflect.deleteProperty(d, key);
       Object.assign(d, after, { updatedAt: new Date() });
       return { matchedCount: 1, modifiedCount: 1 };
     },

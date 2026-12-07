@@ -3,6 +3,10 @@ const { write_logs } = require("../../winston/utility/logger");
 const { wait } = require("./common");
 const { checkRateLimit, blockProfileTemporarily } = require("./rateLimiter");
 const { getValidAccessToken, forceRefreshOne } = require("../services/amazonAuth.service");
+const {
+    runWithBackgroundWorkerContext,
+    isBackgroundWorkerContextActive,
+} = require("./executionContext");
 
 const https = require("https");
 
@@ -24,6 +28,9 @@ const amazonAxios = axios.create({
 function isBackgroundWorkerExecution(config) {
     if (config?.meta?.isBackgroundWorker !== undefined) {
         return Boolean(config.meta.isBackgroundWorker);
+    }
+    if (isBackgroundWorkerContextActive()) {
+        return true;
     }
     if (process.env.IS_WORKER === "true") {
         return true;
@@ -259,5 +266,8 @@ amazonAxios.interceptors.response.use(
         return Promise.reject(error);
     }
 );
+
+amazonAxios.runWithBackgroundWorkerContext = runWithBackgroundWorkerContext;
+amazonAxios.isBackgroundWorkerExecution = isBackgroundWorkerExecution;
 
 module.exports = amazonAxios;

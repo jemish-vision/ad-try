@@ -72,7 +72,10 @@ function phaseFixture({ failures = new Set(), busyPoll = false } = {}) {
   const context = { module: { exports: {} }, setInterval, clearInterval, require(name) {
     if (name.includes('report.model')) return reports;
     if (name.includes('profiles.model')) return { findOne: filter => ({ lean: async () => filter.configId === configId && filter.profileId === profileId ? { configId, profileId, isActive: true } : null }) };
-    if (name.includes('cronJobHistory.model')) return { findByIdAndUpdate: async (_, update) => history.push(update.$set) };
+    if (name.includes('cronJobHistory.model')) return {
+      findById: () => ({ select: () => ({ lean: async () => history.length ? { details: { reportTypeStatuses: history.at(-1)['details.reportTypeStatuses'] } } : null }) }),
+      findByIdAndUpdate: async (_, update) => history.push(update.$set),
+    };
     if (name.includes('reportRequest.service')) return requestContext.module.exports;
     if (name.includes('reportStaging.service')) return leases;
     if (name.includes('reportBatchWriter')) return { processStagedReportBatches: async entities => { staged.push(entities); } };
@@ -156,4 +159,42 @@ test('poll never imports an old snapshot after the accepted report ID changes du
   const f = phaseFixture(); await f.run('submit'); f.calls.length = 0;
   f.onPollLease(key => { f.rows.find(row => key.endsWith(row.reportId)).reportId += '-replacement'; });
   assert.equal(await f.run('poll'), 'PENDING'); assert.deepEqual(f.calls, []);
+});
+test('retention 400 before chunk end skips only out-of-retention types and lets SP completion finish the chunk', async () => {
+  const f = phaseFixture();
+  const requests = [];
+  f.options.types = ['SP', 'SB', 'SD'].map(type => ({
+    reportTypeId: type,
+    entity: 'campaign',
+    run: async (_profile, _credentials, phase) => {
+      if (phase.phase === 'submit') {
+        const resp = await phase.postWithRetention(async reqStart => {
+          requests.push([type, reqStart]);
+          if (type === 'SB') {
+            const err = new Error('Request failed with status code 400');
+            err.response = { status: 400, data: { detail: 'startDate (2026-09-03) must be equal to or after report type data retention start date (2026-10-03)' } };
+            throw err;
+          }
+          if (type === 'SD' && reqStart === '2026-09-03') {
+            const err = new Error('Request failed with status code 400');
+            err.response = { status: 400, data: { detail: 'startDate (2026-09-03) must be equal to or after report type data retention start date (2026-09-28)' } };
+            throw err;
+          }
+          f.rows.push({ configId, profileId, startDate: '2026-09-03', endDate: '2026-10-02', reportName: 'CAMPAIGNS', reportTypeId: type, _id: type + '-1', reportId: 'amazon-' + type, status: 'PENDING' });
+          return { status: 200, data: { reportId: 'amazon-' + type, status: 'PENDING' } };
+        }, '2026-09-03', '2026-10-02');
+        return resp?.skippedRetention ? 'SKIPPED_RETENTION' : 'PENDING';
+      }
+      phase.report.status = 'COMPLETED';
+      return 'COMPLETED';
+    },
+  }));
+  const statusesFromSubmit = await f.run('submit', { startDate: '2026-09-03', endDate: '2026-10-02' });
+  assert.equal(statusesFromSubmit, 'PENDING');
+  assert.deepEqual(requests, [['SP', '2026-09-03'], ['SB', '2026-09-03'], ['SD', '2026-09-03'], ['SD', '2026-09-28']]);
+  assert.deepEqual({ ...f.history.at(-1)['details.reportTypeStatuses'] }, { SP: 'PENDING', SB: 'SKIPPED_RETENTION', SD: 'PENDING' });
+  assert.equal(f.rows.length, 2);
+  const pollOutcome = await f.run('poll', { startDate: '2026-09-03', endDate: '2026-10-02' });
+  assert.equal(pollOutcome, 'COMPLETED');
+  assert.deepEqual({ ...f.history.at(-1)['details.reportTypeStatuses'] }, { SP: 'COMPLETED', SB: 'SKIPPED_RETENTION', SD: 'COMPLETED' });
 });

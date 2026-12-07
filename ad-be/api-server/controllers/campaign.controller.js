@@ -135,7 +135,7 @@ const {
 const { logAudit, logAuditBatch } = require("../helpers/auditHelper");
 const { auditValues, readAuditValues } = require("../helpers/auditChanges");
 const { sanitizeQueryObject } = require("../helper/sanitizeQuery");
-const { syncAmazonCampaignStatusHistory, syncProfileCampaignStatusHistory } = require("../services/amazonHistory.service");
+const { syncAmazonCampaignStatusHistory, syncProfileCampaignStatusHistory, syncProfileEntityChangeHistory } = require("../services/amazonHistory.service");
 const { observeCampaignStatus, eventDate, normalizeCampaignAdType } = require("../services/campaignStatusHistory.service");
 
 RegExp.escape = function (string) {
@@ -2768,7 +2768,28 @@ exports.cronListCampaignsFromAmazon = async (pastSyncObj) => {
             dates,
           });
 
-          await syncProfileCampaignStatusHistory({ profile, checkConfigAds });
+          try {
+            await syncProfileCampaignStatusHistory({ profile, checkConfigAds });
+          } catch (historyErr) {
+            cron_logs({
+              message: `[Campaign Listing] Campaign status history sync warning for ${profile.name}: ${historyErr?.message || historyErr}`,
+              log_type: "warn",
+            });
+          }
+          if (process.env.AMS_V2_CHANGE_HISTORY_ENABLED === "true") {
+            try {
+              const history = await syncProfileEntityChangeHistory({ profile, checkConfigAds });
+              if (history?.unmapped) cron_logs({
+                message: `[Campaign Listing] Amazon entity history has ${history.unmapped} unmapped event(s) for profile ${profile.profileId}; checkpoint retained.`,
+                log_type: "warn",
+              });
+            } catch (historyErr) {
+              cron_logs({
+                message: `[Campaign Listing] Amazon entity history sync failed for profile ${profile.profileId}: ${historyErr.message}`,
+                log_type: "warn",
+              });
+            }
+          }
 
           if (cronjobid) {
             await cronJobHistorySchema.findByIdAndUpdate(
@@ -2800,6 +2821,13 @@ exports.cronListCampaignsFromAmazon = async (pastSyncObj) => {
 
     return cron_logs({ message: "Campaign listing successfully." });
   } catch (err) {
+    if (pastSyncObj?.cronjobid) {
+      await cronJobHistorySchema.findByIdAndUpdate(
+        pastSyncObj.cronjobid,
+        { status: "FAILED", error: err?.message || "Campaign listing failed" },
+        { new: true },
+      ).catch(() => {});
+    }
     return cron_logs({
       message: `Campaign listing err: ${err.message}`,
       log_type: "error",
@@ -3576,7 +3604,7 @@ async function sbGenerateReport(
       configId, profileId, startDate, endDate,
       reportName: "CAMPAIGNS", reportTypeId: "sbCampaigns",
     }, async () => {
-      const createResp = await phaseRetry(() =>
+      const submitPost = (reqStartDate) => phaseRetry(() =>
         amazonAxios({
           method: "POST",
           url: `${getAccount.amazonUrl}/reporting/reports`,
@@ -3587,7 +3615,7 @@ async function sbGenerateReport(
             "Content-Type": "application/vnd.createasyncreportrequest.v3+json",
           },
           data: {
-            startDate,
+            startDate: reqStartDate,
             endDate,
             configuration: {
               adProduct: "SPONSORED_BRANDS",
@@ -3612,6 +3640,10 @@ async function sbGenerateReport(
           meta: { configId, tokenKey: "adsAccessToken" },
         }),
       );
+      const createResp = historicalPhase?.postWithRetention
+        ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+        : await submitPost(startDate);
+      if (createResp?.skippedRetention) return { skippedRetention: true };
 
       return reportsSchema.create({
         profileId,
@@ -3633,6 +3665,7 @@ async function sbGenerateReport(
   }
 
   if (request.busy) return "PENDING";
+  if (request.report?.skippedRetention) return "SKIPPED_RETENTION";
   const existing = request.report;
   if (request.created || historicalPhase?.phase === "submit") return existing.status;
   if (existing.status === "COMPLETED") return "COMPLETED";
@@ -3797,7 +3830,7 @@ async function sdGenerateReport(
   if (!existing) {
     let createResp;
     try {
-      createResp = await phaseRetry(() =>
+      const submitPost = (reqStartDate) => phaseRetry(() =>
         amazonAxios({
           method: "POST",
           url: `${getAccount.amazonUrl}/reporting/reports`,
@@ -3808,7 +3841,7 @@ async function sdGenerateReport(
             "Content-Type": "application/vnd.createasyncreportrequest.v3+json",
           },
           data: {
-            startDate,
+            startDate: reqStartDate,
             endDate,
             configuration: {
               adProduct: "SPONSORED_DISPLAY",
@@ -3833,6 +3866,10 @@ async function sdGenerateReport(
           meta: { configId, tokenKey: "adsAccessToken" },
         }),
       );
+      createResp = historicalPhase?.postWithRetention
+        ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+        : await submitPost(startDate);
+      if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
     } catch (createErr) {
       cron_logs({
         message: `[Campaign Report SD] Report creation failed for profile ${profileId}: ${getAxiosErrorMessage(createErr)}`,
@@ -9370,19 +9407,20 @@ async function updateCampaignBudgetUsage(data, profile) {
   if (!Number.isFinite(usage) || usage < 0 || !Number.isFinite(budget) || budget <= 0) throw new Error("Invalid campaign budget-usage event");
   const adType = normalizeCampaignAdType(data.advertising_product_type);
   const schema = adType === "SB" ? sbCampaignsSchema : adType === "SD" ? sdCampaignsSchema : campaignsSchema;
+  const budgetTrackingScope = {
+    configId: profile.configId, profileId: Number(profile.profileId),
+    campaignId: Number(data.budget_scope_id), reportDate: moment(timestamp).tz(profile.timezone || "UTC").format("YYYY-MM-DD"),
+    $and: [
+      { $or: [{ "budgetTracking.lastUpdated": { $lte: timestamp } }, { "budgetTracking.lastUpdated": null }] },
+      { $or: [{ "budgetTracking.usageUpdatedAt": { $lte: timestamp } }, { "budgetTracking.usageUpdatedAt": null }] },
+    ],
+  };
   // AMS V2: once budget tracking for this profile is switched to V2 polling, V2 owns the
-  // in/out-of-budget state and its history. V2 polling has no usage percentage, so V1 still
-  // records the usage figures, never over a newer V2 update or a newer V1 message.
+  // in/out-of-budget state and its history. While both sources are active, V1 still records
+  // usage figures without overwriting a newer status or usage sample.
   const { managementOwnedByV2 } = require("../services/amsV2Guard.service");
   if (await managementOwnedByV2({ configId: profile.configId, profileId: profile.profileId, adProduct: adType, at: timestamp })) {
-    await schema.updateMany({
-      configId: profile.configId, profileId: Number(profile.profileId),
-      campaignId: Number(data.budget_scope_id), reportDate: moment(timestamp).tz(profile.timezone || "UTC").format("YYYY-MM-DD"),
-      $and: [
-        { $or: [{ "budgetTracking.lastUpdated": { $lte: timestamp } }, { "budgetTracking.lastUpdated": { $exists: false } }] },
-        { $or: [{ "budgetTracking.usageUpdatedAt": { $lte: timestamp } }, { "budgetTracking.usageUpdatedAt": { $exists: false } }] },
-      ],
-    }, {
+    await schema.updateMany(budgetTrackingScope, {
       $set: {
         "budgetTracking.estimatedSpend": Number((usage * budget / 100).toFixed(2)),
         "budgetTracking.lastUsagePercentage": usage, "budgetTracking.usageUpdatedAt": timestamp,
@@ -9398,14 +9436,11 @@ async function updateCampaignBudgetUsage(data, profile) {
   });
   // Budget availability is not Enabled/Paused or proof that ads are delivering.
   // Update tracking only; campaign configuration stays owned by campaign sync.
-  await schema.updateMany({
-    configId: profile.configId, profileId: Number(profile.profileId),
-    campaignId: Number(data.budget_scope_id), reportDate: moment(timestamp).tz(profile.timezone || "UTC").format("YYYY-MM-DD"),
-    $or: [{ "budgetTracking.lastUpdated": { $lte: timestamp } }, { "budgetTracking.lastUpdated": { $exists: false } }],
-  }, {
+  await schema.updateMany(budgetTrackingScope, {
     $set: {
       "budgetTracking.estimatedSpend": Number((usage * budget / 100).toFixed(2)),
       "budgetTracking.lastUsagePercentage": usage, "budgetTracking.lastUpdated": timestamp,
+      "budgetTracking.usageUpdatedAt": timestamp,
       "budgetTracking.isOutOfBudget": isOutOfBudget
     }
   });

@@ -4,8 +4,8 @@
  * AMS V2 decoder: flat Parquet rows -> fact records for factStore.applyFacts().
  *
  * Uses a confirmed dataset mapping (mapping.cjs). Each row is routed to its profiles; for each
- * profile the record gets that profile's report date and hour (the row's UTC hour converted to the
- * profile's timezone, as V1 does). Dimension values become exact strings; metrics exact decimal text.
+ * profile the record gets that profile's report date and hour from the row's time window.
+ * Dimension values become exact strings; metrics exact decimal text.
  */
 
 const moment = require("moment-timezone");
@@ -44,9 +44,18 @@ function toInstant(value, utc) {
     return null;
 }
 
+function splitHourInstant(date, rawHour, zone) {
+    if (rawHour === null || rawHour === undefined || !/^\d{1,2}$/.test(String(rawHour))) return null;
+    const hour = Number(rawHour);
+    if (hour > 23 || typeof zone !== "string" || !moment.tz.zone(zone)) return null;
+    const dateHour = `${date} ${String(hour).padStart(2, "0")}`;
+    const parsed = moment.tz(dateHour, "YYYY-MM-DD HH", true, zone);
+    return parsed.isValid() && parsed.format("YYYY-MM-DD HH") === dateHour ? parsed.toDate() : null;
+}
+
 /**
  * @param rows   flat rows from parquetSource.readRowGroup
- * @param ctx    { mapping, datasetId, route(accountId, marketplace) -> targets }
+ * @param ctx    { mapping, datasetId, route(accountId, marketplace, alternateProfileId) -> targets }
  * @returns {{ records, stats: { rows, unrouted, invalid, otherProducts, invalidSamples } }}
  */
 async function decodeRows(rows, { mapping, datasetId, route }) {
@@ -62,7 +71,7 @@ async function decodeRows(rows, { mapping, datasetId, route }) {
         const accountId = row[f.advertiserAccountId];
         if (accountId === null || accountId === undefined || accountId === "") { invalid("row without advertiser account"); continue; }
         const marketplace = f.marketplace ? row[f.marketplace] : null;
-        const targets = await route(String(accountId), marketplace === null || marketplace === undefined ? null : String(marketplace));
+        const targets = await route(String(accountId), marketplace == null ? null : String(marketplace), f.profileId ? row[f.profileId] : null);
         if (!targets.length) { stats.unrouted += 1; continue; }
 
         const version = versionText(row[f.version]);
@@ -76,7 +85,11 @@ async function decodeRows(rows, { mapping, datasetId, route }) {
         } else {
             const raw = row[f.date];
             dateOnly = raw instanceof Date ? raw.toISOString().slice(0, 10) : String(raw || "").slice(0, 10);
-            if (!/^\d{4}-\d{2}-\d{2}$/.test(dateOnly)) { invalid(`row with invalid ${f.date}`); continue; }
+            if (!moment.utc(dateOnly, "YYYY-MM-DD", true).isValid()) { invalid(`row with invalid ${f.date}`); continue; }
+            if (f.hour && row[f.hour] !== null && row[f.hour] !== undefined) {
+                instant = splitHourInstant(dateOnly, row[f.hour], row[f.timeZone]);
+                if (!instant) { invalid(`row with invalid ${f.date}, ${f.hour}, or ${f.timeZone}`); continue; }
+            }
         }
 
         let dimensions;

@@ -1,8 +1,19 @@
-const { test, describe, before, after } = require("node:test");
+const { test, describe, before, after, mock } = require("node:test");
 const assert = require("node:assert");
 require("dotenv").config();
 require("../../shared/connection");
 const mongoose = require("mongoose");
+const syncDetails = require("../../api-server/models/synchronizeDetails.model");
+const common = require("../../api-server/helper/common");
+
+const testConfigId = new mongoose.Types.ObjectId().toString();
+const testProfileId = Date.now();
+const fixtureProfile = { configId: testConfigId, profileId: testProfileId, name: "Biweekly integration fixture" };
+const eligibility = mock.method(common, "getActivePlanProfiles", async (profileId, _type, configId) => {
+  const matchesProfile = profileId === "ALL" || Number(profileId) === testProfileId;
+  const matchesConfig = !configId || String(configId) === testConfigId;
+  return matchesProfile && matchesConfig ? [fixtureProfile] : [];
+});
 
 const { resolveMigratedSchedule } = require("../../queue-service/scheduler/scheduleRegistry");
 const { generateJobId, formatTimeBlock } = require("../../queue-service/contracts/jobId");
@@ -14,20 +25,21 @@ const { runHourlySyncForProfile } = require("../../api-server/services/automatio
 const SyncRun = require("../../api-server/models/syncRun.model");
 
 describe("BiWeekly Report and ReportBatchWriter Queue Integration", () => {
-  let testConfigId = "694120f451f2bf9640c4b27f";
-  let testProfileId = 1451708219889308;
   const sampleOccurrence = new Date("2026-10-14T08:00:00.000Z");
+  const previousPrefix = process.env.BULLMQ_PREFIX;
 
   before(async () => {
+    process.env.BULLMQ_PREFIX = `advertiseiq:test:biweekly:${testConfigId}`;
     if (mongoose.connection.readyState !== 1) {
       await new Promise((resolve) => mongoose.connection.once("open", resolve));
     }
-    const { getActivePlanProfiles } = require("../../api-server/helper/common");
-    const profiles = await getActivePlanProfiles("ALL", "ads").catch(() => []);
-    if (profiles && profiles.length > 0) {
-      testConfigId = profiles[0].configId?.toString();
-      testProfileId = profiles[0].profileId;
-    }
+    await syncDetails.collection.insertOne({
+      configId: new mongoose.Types.ObjectId(testConfigId),
+      profileId: testProfileId,
+      groupId: "CAMPAIGNS",
+      type: "ads",
+      requestStatus: "COMPLETED",
+    });
   });
 
   after(async () => {
@@ -35,6 +47,7 @@ describe("BiWeekly Report and ReportBatchWriter Queue Integration", () => {
       configId: testConfigId,
       profileId: testProfileId,
     });
+    await syncDetails.deleteMany({ configId: testConfigId, profileId: testProfileId });
     const { closeQueues } = require("../../queue-service/queues/queues");
     await closeQueues().catch(() => {});
     const { redisClient } = require("../../api-server/services/redis.service");
@@ -43,6 +56,9 @@ describe("BiWeekly Report and ReportBatchWriter Queue Integration", () => {
     }
     const { closeMongoConnection } = require("../../shared/connection");
     await closeMongoConnection().catch(() => {});
+    eligibility.mock.restore();
+    if (previousPrefix === undefined) delete process.env.BULLMQ_PREFIX;
+    else process.env.BULLMQ_PREFIX = previousPrefix;
   });
 
   test("1. Schedule Registry resolves BiWeeklyReport, WeeklyReport, and ReportBatchWriter", () => {
@@ -214,7 +230,7 @@ describe("BiWeekly Report and ReportBatchWriter Queue Integration", () => {
       scheduledFor: sampleOccurrence,
     });
     assert.strictEqual(biweeklyRes.task, SYNC_TASKS.BIWEEKLY_REPORT);
-    assert.ok(biweeklyRes.enqueuedCount > 0);
+    assert.strictEqual(biweeklyRes.enqueuedCount, 1);
 
     // Clean up enqueued test jobs
     const expectedBiweeklyJobId = generateJobId({
@@ -224,6 +240,8 @@ describe("BiWeekly Report and ReportBatchWriter Queue Integration", () => {
       scheduledFor: sampleOccurrence,
     });
     const biweeklyJob = await hourlySyncQueue.getJob(expectedBiweeklyJobId);
-    if (biweeklyJob) await biweeklyJob.remove();
+    assert.ok(biweeklyJob, "Fixture profile's biweekly job must exist in BullMQ");
+    assert.strictEqual(biweeklyJob.data.profileId, testProfileId);
+    await biweeklyJob.remove();
   });
 });

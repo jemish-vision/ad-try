@@ -81,6 +81,8 @@ test("decimal helpers are exact", () => {
     assert.equal(decimal.bytesToBigInt(Uint8Array.from([0x01, 0x00])), 256n);
     assert.equal(decimal.numberToDecimalString(1.2e-7), "0.00000012");
     assert.equal(decimal.sumDecimals(["0.1", "0.2", null, "9999999999.99999999"]), "10000000000.29999999");
+    assert.equal(decimal.sumDecimals(["0E-8", mongoose.Types.Decimal128.fromString("1E-8"), "1.5"]), "1.50000001");
+    assert.equal(decimal.toDecimalText(mongoose.Types.Decimal128.fromString("1.23E+5")), "123000");
     assert.equal(decimal.sumDecimals([]), "0");
 });
 
@@ -140,6 +142,51 @@ test("files are only processed with a confirmed mapping that matches their colum
     assert.match(checkSchema(mapping, fewer).join(), /missing mapped columns: sales/);
     const retyped = opened.columns.map((c) => (c.name === "clicks" ? { ...c, physicalType: "DOUBLE" } : c));
     assert.match(checkSchema(mapping, retyped).join(), /column types changed: clicks INT64 -> DOUBLE/);
+});
+
+test("delivered performance columns keep the local hour in the key and map exact click metrics", async () => {
+    const row = {
+        "streamBatch.version": 179627035929937944n,
+        "streamSubscription.id": "subscription",
+        "streamDataset.id": "ads-performance-v1",
+        "advertiserAccount.id": ACCOUNT,
+        "advertiserAccountAlternateProfileId.value": "7",
+        "date.value": "2026-11-29",
+        "hour.value": 15n,
+        "timeZone.value": "Asia/Kolkata",
+        "adProduct.value": "Sponsored Products",
+        "adGroupTarget.id": "42",
+        "metric.addToCartFromClicks": 1n,
+        "metric.clicks": 10n,
+    };
+    const columns = Object.entries(row).map(([name, value]) => ({ name, physicalType: typeof value === "bigint" ? "INT64" : "BYTE_ARRAY" }));
+    const mapping = { ...proposeMapping("ads-performance-v1", columns), confirmed: true };
+    assert.deepEqual(checkSchema(mapping, columns), []);
+    assert.equal(mapping.report.clicks, "metric.clicks");
+    assert.equal(proposeMapping("ads-performance-v1", columns.filter((column) => column.name !== "metric.clicks")).report.clicks, null);
+    assert.equal(mapping.report.targetId, "adGroupTarget.id");
+    assert.ok(mapping.dimensions.includes("hour.value"));
+    assert.ok(!mapping.dimensions.includes("streamSubscription.id"));
+
+    const { records, stats } = await decodeRows([
+        row,
+        { ...row, "hour.value": 24n },
+        { ...row, "hour.value": null },
+    ], {
+        mapping,
+        datasetId: mapping.datasetId,
+        route: async (accountId, marketplace, alternateProfileId) => {
+            assert.deepEqual([accountId, marketplace, alternateProfileId], [ACCOUNT, null, "7"]);
+            return [{ profileId: 7, timezone: "Asia/Kolkata" }];
+        },
+    });
+    assert.equal(stats.invalid, 1);
+    assert.equal(records[0].version, "179627035929937944");
+    assert.equal(records[0].adProduct, "SP");
+    assert.equal(records[0].reportStartTime, "15:00");
+    assert.equal(records[0].metrics[mapping.report.clicks], "10");
+    assert.equal(records[1].reportDate, "2026-11-29");
+    assert.equal(records[1].reportHour, null);
 });
 
 // ---------------------------------------------------------------- routing and decoding

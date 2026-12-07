@@ -483,7 +483,7 @@ async function sbGenerateReport(
   if (!existing) {
     let createResp;
     try {
-      createResp = await phaseRetry(() => amazonAxios({
+      const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
         method: "POST",
         url: `${getAccount.amazonUrl}/reporting/reports`,
         headers: {
@@ -494,7 +494,7 @@ async function sbGenerateReport(
         },
         data: {
           name: "",
-          startDate: startDate,
+          startDate: reqStartDate,
           endDate: endDate,
           configuration: {
             adProduct: "SPONSORED_BRANDS",
@@ -522,6 +522,10 @@ async function sbGenerateReport(
         },
         meta: { configId, tokenKey: "adsAccessToken" },
       }));
+      createResp = historicalPhase?.postWithRetention
+        ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+        : await submitPost(startDate);
+      if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
     } catch (createErr) {
       cron_logs({
         message: `[Placement Report SB] Report creation failed for profile ${profileId}: ${getAxiosErrorMessage(createErr)}`,

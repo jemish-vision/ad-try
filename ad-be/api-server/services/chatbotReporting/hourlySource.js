@@ -149,9 +149,9 @@ function hourlyPipeline(filter, currencyCode, includeSales) {
         forms: {
           $addToSet: {
             $cond: [
-              { $eq: ['$row.isHourlyAggregated', true] },
-              'consolidated',
-              'raw'
+              { $eq: ['$row.source', 'AMS_V2'] },
+              null,
+              { $cond: [{ $eq: ['$row.isHourlyAggregated', true] }, 'consolidated', 'raw'] }
             ]
           }
         },

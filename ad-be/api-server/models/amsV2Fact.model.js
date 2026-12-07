@@ -44,6 +44,10 @@ amsV2FactSchema.index(
   { configId: 1, profileId: 1, datasetId: 1, reportDate: 1, reportHour: 1 },
   { name: "amsv2_fact_partition" },
 );
+amsV2FactSchema.index(
+  { configId: 1, profileId: 1, appliedAt: -1 },
+  { name: "amsv2_fact_latest_applied" },
+);
 amsV2FactSchema.index({ expireAt: 1 }, { expireAfterSeconds: 0, name: "amsv2_fact_ttl" });
 
 module.exports = mongoose.model("amsV2Fact", amsV2FactSchema);

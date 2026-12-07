@@ -51,6 +51,7 @@ const profileSchema = new mongoose.Schema(
       default: false,
     },
     campaignStatusHistorySyncedAt: { type: Map, of: Date },
+    amazonEntityHistorySyncedAt: { type: Date },
     isAdsSyncEnabled: {
       type: Boolean,
       default: false,

@@ -59,6 +59,7 @@ const campaignChangeHistorySchema = new mongoose.Schema(
       trim: true,
     },
     statusHistoryEvent: { type: Boolean },
+    ingestedAt: { type: Date },
     source: {
       type: String,
       trim: true,

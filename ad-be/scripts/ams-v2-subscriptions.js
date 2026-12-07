@@ -4,7 +4,7 @@
  * Usage:
  *   node scripts/ams-v2-subscriptions.js list
  *   node scripts/ams-v2-subscriptions.js create  --account amzn1.ads-account.g.XXX --realm EU [--dataset ads-performance-v1] [--apply]
- *   node scripts/ams-v2-subscriptions.js query   --realm EU --config <configId>      (Amazon's raw list)
+ *   node scripts/ams-v2-subscriptions.js query   --realm EU --config <configId> --account <advertiserAccountId> [--next-token <token>]
  *   node scripts/ams-v2-subscriptions.js reconcile --realm EU
  *   node scripts/ams-v2-subscriptions.js adopt   --account amzn1.ads-account.g.XXX --realm EU --remote-id <streamSubscriptionId>   (record an existing one; no Amazon call)
  *   node scripts/ams-v2-subscriptions.js archive --realm EU --id <local record id> [--apply]
@@ -61,8 +61,11 @@ run(async () => {
             console.log(`${result.status}: record ${result.subscription._id} for remote ${result.subscription.remoteSubscriptionId}`);
         } else if (cmd === "query") {
             const realm = realmOf();
-            const response = await api().querySubscriptions(realm, arg("config"), {});
+            const [configId, advertiserAccountId] = [arg("config"), arg("account")];
+            if (!configId || !advertiserAccountId) throw new Error("query requires --config and --account");
+            const response = await subs.querySubscriptionPage(api(), realm, configId, advertiserAccountId, arg("next-token"));
             console.log(`HTTP ${response.status}\n${show(response.data)}`);
+            if (response.status !== 200) process.exitCode = 1;
         } else if (cmd === "reconcile") {
             const report = await subs.reconcile(store, api(), { realm: realmOf() });
             console.log(show(report));

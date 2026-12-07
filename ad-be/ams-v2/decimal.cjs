@@ -41,11 +41,16 @@ function toDecimalText(value) {
     if (value === null || value === undefined) return null;
     if (typeof value === "bigint") return value.toString();
     if (typeof value === "number") return numberToDecimalString(value);
-    if (value instanceof mongoose.Types.Decimal128) return value.toString();
+    if (value instanceof mongoose.Types.Decimal128) value = value.toString();
     if (typeof value === "string") {
         const text = value.trim();
-        if (!/^-?\d+(\.\d+)?$/.test(text)) throw new Error(`Not a decimal number: "${value}"`);
-        return text;
+        if (/^-?\d+(\.\d+)?$/.test(text)) return text;
+        const scientific = /^(-?)(\d+)(?:\.(\d+))?e([+-]?\d{1,4})$/i.exec(text);
+        if (!scientific) throw new Error(`Not a decimal number: "${value}"`);
+        const [, sign, whole, fraction = "", exponent] = scientific;
+        const scale = fraction.length - Number(exponent);
+        const digits = BigInt(sign + whole + fraction);
+        return scale < 0 ? (digits * 10n ** BigInt(-scale)).toString() : fromUnscaled(digits, scale);
     }
     if (typeof value === "boolean") return value ? "1" : "0";
     throw new Error(`Unsupported metric value type ${typeof value}`);

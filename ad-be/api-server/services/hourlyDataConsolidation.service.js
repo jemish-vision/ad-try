@@ -4,6 +4,8 @@ const keywordsHourlyPerformanceSchema = require("../models/keywordsHourlyPerform
 const { cron_logs } = require("../../winston/cronAutomation/logger");
 const { write_logs: ams_write_logs } = require("../../winston/ams/logger");
 const { sendEmailHelper } = require("../helper/emailHelper");
+const { SOURCE: AMS_V2_SOURCE } = require("../../ams-v2/materialize.cjs");
+const legacySource = { source: { $ne: AMS_V2_SOURCE } };
 
 /**
  * Calculates start and end time strings for an hourly window.
@@ -34,7 +36,8 @@ async function consolidateDateHourly(reportDate, options = {}) {
 
   try {
     // 1. Check if there are any unaggregated raw records for this date
-    const rawFilter = { reportDate, isHourlyAggregated: { $ne: true } };
+    // V2 rows already represent a full hour, including local windows that start at :30.
+    const rawFilter = { reportDate, ...legacySource, isHourlyAggregated: { $ne: true } };
     const rawCount = await keywordsHourlyPerformanceSchema.countDocuments(rawFilter);
 
     if (rawCount === 0) {
@@ -75,6 +78,7 @@ async function consolidateDateHourly(reportDate, options = {}) {
     // totals. Keep both sets intact when a date cannot be rebuilt from raw rows alone.
     if (await keywordsHourlyPerformanceSchema.exists({
       reportDate,
+      ...legacySource,
       $or: [{ isHourlyAggregated: true }, { startTime: { $in: hourlyWindows.map(window => window.startTime) } }],
     })) {
       throw new Error(`Hourly or previously consolidated rows coexist with legacy data for ${reportDate}; legacy compaction was skipped.`);
@@ -83,10 +87,7 @@ async function consolidateDateHourly(reportDate, options = {}) {
     // 3. Aggregate all records for this date by (configId, profileId, marketplaceId, reportDate, campaignId, adGroupId, keywordId, placement, type, hour)
     const pipeline = [
       {
-        $match: {
-          reportDate,
-          isHourlyAggregated: { $ne: true },
-        },
+        $match: rawFilter,
       },
       {
         $group: {
@@ -185,6 +186,7 @@ async function consolidateDateHourly(reportDate, options = {}) {
     // Verify insertion count before deleting raw unaggregated records
     const insertedCount = await keywordsHourlyPerformanceSchema.countDocuments({
       reportDate,
+      ...legacySource,
       isHourlyAggregated: true,
     });
     if (insertedCount < hourlyCount) {
@@ -264,6 +266,7 @@ async function cronConsolidateHourlyData(options = {}) {
       // Find all distinct reportDate values older than cutoffDate having unaggregated records
       candidateDates = await keywordsHourlyPerformanceSchema.distinct("reportDate", {
         reportDate: { $lt: cutoffDate, $ne: null },
+        ...legacySource,
         isHourlyAggregated: { $ne: true },
       });
     }

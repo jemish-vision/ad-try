@@ -118,7 +118,7 @@ test("V1 datasets are archived only once their V2 replacement owns the data", ()
     const partial = planRetirement([own("SP", "performance", "V2")], subs, NOW);
     assert.deepEqual(partial.archivable.map((s) => s.dataset), ["sp-traffic", "sp-conversion"]);
     assert.deepEqual(partial.blocked.map((b) => b.dataset), ["sb-traffic", "budget-usage", "ads-campaign-management-campaigns", "adgroups", "ads-campaign-management-targets"]);
-    assert.match(partial.blocked[1].reason, /usage percentage has no V2 replacement/);
+    assert.match(partial.blocked[1].reason, /budget polling.*full V1 event coverage/);
 
     const all = planRetirement([
         own("SP", "performance", "V2"), own("SB", "performance", "V2"),
@@ -136,4 +136,25 @@ test("a rollback to V1 makes the dataset not archivable again", () => {
         { from: new Date("2026-11-20T00:00:00Z"), to: null, source: "V1" },
     ] };
     assert.equal(planRetirement([rolledBack], [sub("sp-traffic")], NOW).archivable.length, 0);
+});
+
+test("retirement requires the Amazon subscription ID even after V2 owns performance", () => {
+    const plan = planRetirement([own("SP", "performance", "V2")],
+        [{ ...sub("sp-traffic"), subscriptionId: null }], NOW);
+    assert.equal(plan.archivable.length, 0);
+    assert.match(plan.blocked[0].reason, /missing Amazon subscription ID/);
+});
+
+test("retirement preserves V1 throughout the rollback window, including a backdated cutover", () => {
+    const subscription = sub("sp-traffic");
+    const ownership = own("SP", "performance", "V2");
+    for (const recent of [
+        { ...ownership, updatedAt: new Date("2026-12-01T09:00:00Z") },
+        { ...ownership, intervals: [{ from: new Date("2026-11-30T09:00:00Z"), to: null, source: "V2" }] },
+    ]) {
+        const plan = planRetirement([recent], [subscription], NOW);
+        assert.deepEqual(plan.archivable, []);
+        assert.match(plan.blocked[0].reason, /14 days/);
+    }
+    assert.deepEqual(planRetirement([ownership], [subscription], NOW).archivable, [subscription]);
 });

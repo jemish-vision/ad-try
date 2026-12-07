@@ -21,8 +21,10 @@ const { loadAmsV2Config } = require("../ams-v2/config.cjs");
 const { loadMapping } = require("../ams-v2/mapping.cjs");
 const { createOwnershipCache } = require("../ams-v2/ownershipCache.cjs");
 const { loadOwnership, segments } = require("../ams-v2/sourceOwnership.cjs");
-const { switchSource, missingCoverage, unconvertibleRows, datesFrom, AD_PRODUCTS, WRITER_REFRESH_WAIT_MS } = require("../ams-v2/switch.cjs");
+const { switchSource, missingCoverage, inspectPublishedCoverage, datesFrom, AD_PRODUCTS, WRITER_REFRESH_WAIT_MS } = require("../ams-v2/switch.cjs");
 const { invalidateProfileCaches } = require("../ams-v2/caches.cjs");
+const { withProfileActivationLease, cancelActivation } = require("../ams-v2/activation.cjs");
+const { assertIndexesReady } = require("../ams-v2/indexPlan.cjs");
 const { arg, flag, command, run } = require("../ams-v2/cli.cjs");
 
 const cmd = command();
@@ -97,10 +99,15 @@ run(async () => {
                     console.log(`Hours with V1 data but no published V2 data (${missing.length}): ${show(missing)}`);
                     if (!flag("force")) throw new Error("Refusing to switch: those hours would show no data. Wait for V2 to publish them (check the worker and node scripts/ams-v2-status.js), or add --force");
                 }
-                const bad = await unconvertibleRows(models, { configId, profileId }, dates, { adProducts, boundary, profile, mapping });
+                const { bad, publishable } = await inspectPublishedCoverage(models, { configId, profileId }, dates, { adProducts, boundary, profile, mapping });
                 if (bad.length) {
                     console.log(`V2 rows that cannot be written in V1's report format (${bad.length}): ${show(bad)}`);
                     if (!flag("force")) throw new Error("Refusing to switch: those hours would show no data. Report the rows above before switching, or add --force");
+                }
+                if (!publishable) {
+                    const message = "No published V2 hourly rows are available for the requested cutover.";
+                    if (!flag("force")) throw new Error(message);
+                    console.log(message);
                 }
             }
         }
@@ -113,18 +120,29 @@ run(async () => {
             console.log(`Report rows on those days: ${v1Rows} V1 row(s) in reports, ${asideRows} in V1's side collection. Add --apply to switch.`);
             return;
         }
-        if (contract === "performance") await require("../ams-v2/materialize.cjs").assertV1TransferIndexes(models);
-        const result = await switchSource({
+        if (contract === "performance") {
+            await assertIndexesReady({ Activation: v2.amsV2Activation });
+            await require("../ams-v2/materialize.cjs").assertV1TransferIndexes(models);
+        }
+        const context = {
             models,
             ownership: createOwnershipCache(models.SourceOwnership, { ttlMs: 0 }),
             mapping: loadMapping("ads-performance-v1") || { report: {} },
             invalidate: (p) => invalidateProfileCaches(p),
             log,
-        }, {
+        };
+        const request = {
             configId, profileId, adProducts, boundary, source, contract, force: flag("force"),
             note: `${cmd} via scripts/ams-v2-switch.js`,
             waitMs: Number(arg("wait-seconds", String(WRITER_REFRESH_WAIT_MS / 1000))) * 1000,
-        });
+        };
+        const result = contract === "performance"
+            ? await withProfileActivationLease(v2.amsV2Activation, { configId, profileId }, async (assertActivationLease) => {
+                await assertActivationLease();
+                await cancelActivation(v2.amsV2Activation, { configId, profileId });
+                return switchSource({ ...context, assertActivationLease }, request);
+            })
+            : await switchSource(context, request);
         console.log(`Done. Ownership revisions: ${JSON.stringify(result.recorded)}`);
     } finally {
         await db.disconnect();

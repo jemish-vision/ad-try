@@ -7,7 +7,6 @@ const {
 const {
   isMigratedTask,
   shouldLegacyExecute,
-  MIGRATED_TASKS,
 } = require("../shared/automationMode");
 
 test("Scenario 5A: Verifies hybrid worker task separation (queue-service BullMQ vs worker-fast.js)", () => {
@@ -22,7 +21,10 @@ test("Scenario 5A: Verifies hybrid worker task separation (queue-service BullMQ 
     assert.equal(isMigratedTask("DaypartingRuleSchedules"), true);
     assert.equal(shouldLegacyExecute("TargetingRuleSchedules"), false);
     assert.equal(shouldLegacyExecute("BiWeeklyReport"), false);
-    assert.equal(MIGRATED_TASKS.size, 42);
+    for (const task of ["SyncPastData", "FCInventoryLedger", "FCStorageFee", "ASINSnapshot", "OutOfStockAds"]) {
+      assert.equal(isMigratedTask(task), true, task);
+      assert.equal(shouldLegacyExecute(task), false, task);
+    }
 
     // Fast lightweight crons must stay in worker-service/worker-fast.js
     assert.equal(isMigratedTask("CampaignMonitor"), false);

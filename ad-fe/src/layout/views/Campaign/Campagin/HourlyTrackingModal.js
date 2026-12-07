@@ -119,8 +119,6 @@ const HourlyLineChart = ({ hourlyData, selectedMetrics, currencyCode, isDark = f
                 spends: 0,
                 adsOrders: 0,
                 adsSales: 0,
-                orders: 0,
-                sales: 0,
             };
         });
         hourlyData.forEach((item) => {
@@ -129,22 +127,20 @@ const HourlyLineChart = ({ hourlyData, selectedMetrics, currencyCode, isDark = f
             raw[hr].impressions += item.impressions || 0;
             raw[hr].clicks += item.clicks || 0;
             raw[hr].spends += item.spends || 0;
-            raw[hr].adsOrders += item.adsOrders || 0;
-            raw[hr].adsSales += item.adsSales || 0;
-            raw[hr].orders += item.orders || 0;
-            raw[hr].sales += item.sales || 0;
+            raw[hr].adsOrders += item.adsOrders ?? item.orders ?? 0;
+            raw[hr].adsSales += item.adsSales ?? item.sales ?? 0;
         });
 
         const acc = {};
         hours.forEach((h) => {
             const r = raw[h];
-            const adsSalesVal = r.adsSales || r.sales || 0;
+            const adsSalesVal = r.adsSales;
             acc[h] = {
                 Impressions: r.impressions,
                 Clicks: r.clicks,
                 Spend: r.spends,
-                "Ads Orders": r.adsOrders || r.orders,
-                "Ads Sales": r.adsSales || r.sales,
+                "Ads Purchases": r.adsOrders,
+                "Ads Sales": r.adsSales,
                 CTR: r.impressions ? (r.clicks / r.impressions) * 100 : 0,
                 CPC: r.clicks ? r.spends / r.clicks : 0,
                 ACOS: adsSalesVal ? (r.spends / adsSalesVal) * 100 : 0,
@@ -155,16 +151,24 @@ const HourlyLineChart = ({ hourlyData, selectedMetrics, currencyCode, isDark = f
     }, [hourlyData]);
 
     const agg = aggByHour();
+    const observedHours = new Set(hourlyData.map((row) => row._id?.startTime?.slice(0, 2)));
 
     const PAD = { top: 24, right: 18, bottom: 44, left: 56 };
     const W = dims.w - PAD.left - PAD.right;
     const H = dims.h - PAD.top - PAD.bottom;
     const xStep = W / (hours.length - 1);
+    const segments = [];
+    hours.forEach((hour, index) => {
+        if (!observedHours.has(hour)) return;
+        if (!observedHours.has(hours[index - 1])) segments.push([]);
+        segments.at(-1).push({ hour, x: PAD.left + index * xStep });
+    });
+    const observed = segments.flat();
 
     const ranges = {};
     selectedMetrics.forEach((m) => {
-        const vals = hours.map((h) => agg[h][m]);
-        ranges[m] = { min: Math.min(...vals), max: Math.max(...vals) };
+        const vals = observed.map(({ hour }) => agg[hour][m]);
+        ranges[m] = vals.length ? { min: Math.min(...vals), max: Math.max(...vals) } : { min: 0, max: 0 };
     });
 
     const toY = (val, m) => {
@@ -173,13 +177,12 @@ const HourlyLineChart = ({ hourlyData, selectedMetrics, currencyCode, isDark = f
         return H - ((val - min) / (max - min)) * H;
     };
 
-    const buildPath = (m) =>
-        hours.map((h, i) => `${i === 0 ? "M" : "L"}${PAD.left + i * xStep},${PAD.top + toY(agg[h][m], m)}`).join(" ");
+    const segmentPath = (segment, metric) =>
+        segment.map(({ hour, x }, index) => `${index === 0 ? "M" : "L"}${x},${PAD.top + toY(agg[hour][metric], metric)}`).join(" ");
 
-    const buildArea = (m) => {
-        const pts = hours.map((h, i) => `${PAD.left + i * xStep},${PAD.top + toY(agg[h][m], m)}`).join(" L");
-        return `M${PAD.left},${PAD.top + H} L${pts} L${PAD.left + (hours.length - 1) * xStep},${PAD.top + H} Z`;
-    };
+    const buildPath = (m) => segments.map((segment) => segmentPath(segment, m)).join(" ");
+    const buildArea = (m) => segments.filter((segment) => segment.length > 1).map((segment) =>
+        `${segmentPath(segment, m)} L${segment.at(-1).x},${PAD.top + H} L${segment[0].x},${PAD.top + H} Z`).join(" ");
 
     const primaryMetric = selectedMetrics[0];
     const yTicks = primaryMetric
@@ -189,8 +192,8 @@ const HourlyLineChart = ({ hourlyData, selectedMetrics, currencyCode, isDark = f
             return { y: PAD.top + toY(val, primaryMetric), label: fmtShort(val, primaryMetric) };
         }) : [];
 
-    const bestHour = primaryMetric && hours.reduce((b, h) => (agg[h][primaryMetric] || 0) > (agg[b][primaryMetric] || 0) ? h : b);
-    const worstHour = primaryMetric && hours.reduce((w, h) => (agg[h][primaryMetric] || 0) < (agg[w][primaryMetric] || 0) ? h : w);
+    const bestHour = primaryMetric && observed.reduce((best, { hour }) => !best || agg[hour][primaryMetric] > agg[best][primaryMetric] ? hour : best, null);
+    const worstHour = primaryMetric && observed.reduce((worst, { hour }) => !worst || agg[hour][primaryMetric] < agg[worst][primaryMetric] ? hour : worst, null);
 
     const safeId = (m) => m.replace(/\s+/g, "-");
 
@@ -243,7 +246,7 @@ const HourlyLineChart = ({ hourlyData, selectedMetrics, currencyCode, isDark = f
                 onMouseMove={(e) => {
                     const rect = svgRef.current.getBoundingClientRect();
                     const idx = Math.round((e.clientX - rect.left - PAD.left) / xStep);
-                    if (idx >= 0 && idx < hours.length) setHovered(idx);
+                    setHovered(observedHours.has(hours[idx]) ? idx : null);
                 }}
                 onMouseLeave={() => setHovered(null)}
             >
@@ -274,6 +277,8 @@ const HourlyLineChart = ({ hourlyData, selectedMetrics, currencyCode, isDark = f
 
                 {selectedMetrics.map((m) => <path key={`area-${m}`} d={buildArea(m)} fill={`url(#grad-${safeId(m)})`} />)}
                 {selectedMetrics.map((m) => <path key={`line-${m}`} d={buildPath(m)} stroke={LINE_COLORS[m]} strokeWidth={2.5} fill="none" strokeLinecap="round" strokeLinejoin="round" />)}
+                {selectedMetrics.flatMap((metric) => segments.filter((segment) => segment.length === 1).map(([{ hour, x }]) =>
+                    <circle key={`${metric}-${hour}`} cx={x} cy={PAD.top + toY(agg[hour][metric], metric)} r={3} fill={LINE_COLORS[metric]} />))}
 
                 {hovered !== null && (
                     <>
@@ -732,21 +737,26 @@ const DaypartingInsights = ({ hourlyData, isDark = false }) => {
         return () => window.removeEventListener("resize", handleResize);
     }, []);
 
-    const agg = {};
-    hours.forEach((h) => (agg[h] = { Sales: 0, Orders: 0, Clicks: 0, Spend: 0 }));
+    const agg = new Map();
     hourlyData.forEach((item) => {
-        const hr = item._id.startTime.substring(0, 2);
-        if (!agg[hr]) return;
-        agg[hr].Sales += item.adsSales || item.sales || 0;
-        agg[hr].Orders += item.adsOrders || item.orders || 0;
-        agg[hr].Clicks += item.clicks || 0;
-        agg[hr].Spend += item.spends || 0;
+        const hr = item._id?.startTime?.slice(0, 2);
+        if (!hours.includes(hr)) return;
+        const sales = item.adsSales ?? item.sales ?? 0;
+        const orders = item.adsOrders ?? item.orders ?? 0;
+        const clicks = item.clicks ?? 0;
+        const spend = item.spends ?? 0;
+        if (!sales && !orders && !clicks && !spend) return;
+        const score = sales * 0.5 + orders * 30 + clicks * 0.5 - spend * 0.2;
+        agg.set(hr, (agg.get(hr) ?? 0) + score);
     });
 
-    const scored = hours.map((h) => ({ h, score: agg[h].Sales * 0.5 + agg[h].Orders * 30 + agg[h].Clicks * 0.5 - agg[h].Spend * 0.2, ...agg[h] }));
-    scored.sort((a, b) => b.score - a.score);
-    const top5 = scored.slice(0, 5).map((x) => x.h);
-    const bot5 = scored.slice(-5).map((x) => x.h);
+    const scored = [...agg].sort(([aHour, aScore], [bHour, bScore]) => bScore - aScore || aHour.localeCompare(bHour));
+    if (scored.length < 2 || scored[0][1] === scored.at(-1)[1]) {
+        return <p className="text-xs text-slate-500 dark:text-slate-400">{t("More hourly activity is needed for dayparting recommendations.")}</p>;
+    }
+    const groupSize = Math.min(5, Math.floor(scored.length / 2));
+    const bestHours = scored.slice(0, groupSize).map(([hour]) => hour);
+    const worstHours = scored.slice(-groupSize).map(([hour]) => hour);
 
     const rangeStr = (hrs) => {
         const sorted = [...hrs].sort();
@@ -769,14 +779,14 @@ const DaypartingInsights = ({ hourlyData, isDark = false }) => {
                 <div style={{ fontSize: 13, fontWeight: 700, color: isDark ? "#4ade80" : "#166534", marginBottom: 6, display: "flex", alignItems: "center", gap: 6 }}>
                     ↑ {t("Best hours — Increase bids")}
                 </div>
-                <div style={{ fontSize: 15, fontWeight: 600, color: isDark ? "#86efac" : "#15803d" }}>{rangeStr(top5)}</div>
+                <div style={{ fontSize: 15, fontWeight: 600, color: isDark ? "#86efac" : "#15803d" }}>{rangeStr(bestHours)}</div>
                 <div style={{ fontSize: 11, color: isDark ? "rgba(74,222,128,0.70)" : "#4ade80", marginTop: 4 }}>{t("Highest sales + order conversion")}</div>
             </div>
             <div style={{ background: isDark ? "rgba(239,68,68,0.10)" : "#fff1f2", border: isDark ? "1px solid rgba(239,68,68,0.25)" : "1px solid #fecdd3", borderRadius: 8, padding: "12px 16px" }}>
                 <div style={{ fontSize: 13, fontWeight: 700, color: isDark ? "#f87171" : "#9f1239", marginBottom: 6, display: "flex", alignItems: "center", gap: 6 }}>
                     ↓ {t("Worst hours — Pause / reduce bids")}
                 </div>
-                <div style={{ fontSize: 15, fontWeight: 600, color: isDark ? "#fca5a5" : "#be123c" }}>{rangeStr(bot5)}</div>
+                <div style={{ fontSize: 15, fontWeight: 600, color: isDark ? "#fca5a5" : "#be123c" }}>{rangeStr(worstHours)}</div>
                 <div style={{ fontSize: 11, color: isDark ? "rgba(251,113,133,0.70)" : "#fb7185", marginTop: 4 }}>{t("Low conversion, high wasted spend")}</div>
             </div>
         </div>
@@ -842,7 +852,7 @@ const HourlyTrackingModal = ({ showModal, setShowModal, campaignId, profileId: p
         "Ads Sales": hourlyData.reduce((s, r) => s + (r.adsSales || 0), 0),
         "Organic Sales": hourlyData.reduce((s, r) => s + (r.organicSales || 0), 0),
     };
-    const adsSalesTotal = totalStats["Ads Sales"] || totalStats.Sales || 0;
+    const adsSalesTotal = totalStats["Ads Sales"];
     totalStats.CTR = totalStats.Impressions ? (totalStats.Clicks / totalStats.Impressions) * 100 : 0;
     totalStats.ROAS = totalStats.Spend ? adsSalesTotal / totalStats.Spend : 0;
     totalStats.ACOS = adsSalesTotal ? (totalStats.Spend / adsSalesTotal) * 100 : 0;

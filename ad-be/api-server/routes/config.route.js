@@ -66,6 +66,7 @@ router.post("/amazonSPDisconnect", verifyToken, validateRoutePermission(SYSTEM_P
 router.post("/manageSubscribeAMS", verifyToken, validateRoutePermission(SYSTEM_PAGES.SETTINGS, PAGE_ACTIONS.UPDATE), manageSubscribeAMS);
 // AMS V2 status for one profile (read-only), shown in the subscription screen.
 router.post("/amsV2Status", verifyToken, validateRoutePermission(SYSTEM_PAGES.SETTINGS, PAGE_ACTIONS.VIEW_ONLY), require("../controllers/amsV2Status.controller").getAmsV2Status);
+router.post("/amsV2Connect", verifyToken, validateRoutePermission(SYSTEM_PAGES.SETTINGS, PAGE_ACTIONS.UPDATE), require("../controllers/amsV2Status.controller").connectAmsV2);
 
 router.post("/getRuleSettings", verifyToken, validateRoutePermission(SYSTEM_PAGES.SETTINGS, PAGE_ACTIONS.VIEW_ONLY), getRuleSettings);
 router.post("/saveRuleSettings", verifyToken, validateRoutePermission(SYSTEM_PAGES.SETTINGS, PAGE_ACTIONS.UPDATE), saveRuleSettings);

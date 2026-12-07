@@ -1,5 +1,6 @@
 const moment = require("moment-timezone");
 const { setTimeout: sleep } = require("node:timers/promises");
+const { runWithBackgroundWorkerContext } = require("../helper/executionContext");
 
 function historicalDateRange(days, now = moment.utc()) {
   if (!Number.isSafeInteger(days) || days < 1) {
@@ -46,69 +47,75 @@ const positiveInteger = (value, fallback) => {
 };
 
 async function runHistoricalSyncQueue(jobs, {
-  execute, fail, onError = () => {},
+  execute, fail, onError = () => {}, onProgress = () => {},
   maxAttempts = positiveInteger(process.env.MAX_AUTO_CRON_LIMIT, 3),
-  retryDelay = positiveInteger(process.env.RETRY_DELAY_MS ?? process.env.RETRY_DELAT_MS, 60000),
-  timeout = positiveInteger(process.env.HISTORICAL_SYNC_POLL_TIMEOUT_MS, 30 * 60 * 1000),
+  retryDelay = positiveInteger(process.env.HISTORICAL_SYNC_POLL_INTERVAL_MS ?? process.env.RETRY_DELAY_MS, 60000),
+  timeout = positiveInteger(process.env.HISTORICAL_SYNC_POLL_TIMEOUT_MS, 2 * 60 * 60 * 1000),
   wait = sleep,
   now = Date.now,
 }) {
-  const tasks = jobs.map(job => ({ job, attempts: 0, status: "PENDING", error: null }));
-  async function run(task, phase) {
-    if (phase !== "poll") task.attempts++;
-    task.error = null;
-    try {
-      const result = await execute(task.job, phase);
-      task.status = result?.status;
-      task.error = result?.error;
-      if (task.status !== "COMPLETED" && (task.status !== "PENDING" || !task.job.isReport)) {
+  return runWithBackgroundWorkerContext(async () => {
+    const tasks = jobs.map(job => ({ job, attempts: 0, status: "PENDING", error: null }));
+    async function run(task, phase) {
+      if (phase !== "poll") task.attempts++;
+      task.error = null;
+      try {
+        const result = await execute(task.job, phase);
+        task.status = result?.status;
+        task.error = result?.error;
+        if (task.status !== "COMPLETED" && (task.status !== "PENDING" || !task.job.isReport)) {
+          task.status = "FAILED";
+        }
+      } catch (error) {
         task.status = "FAILED";
+        task.error = error.message;
+        onError(task.job, error);
+      } finally {
+        try {
+          await onProgress(task.job, phase, task.status);
+        } catch (_) {}
       }
-    } catch (error) {
+    }
+
+    // Finish the sequential first pass before checking Amazon for any results.
+    for (const task of tasks) await run(task, task.job.isReport ? "submit" : undefined);
+
+    const deadline = now() + timeout;
+    const canRetry = task => task.status === "FAILED" && task.attempts < maxAttempts;
+    let round = 0;
+    while (now() < deadline && tasks.some(task => task.status === "PENDING" || canRetry(task))) {
+      const immediatePoll = round++ === 0 && tasks.some(task => task.status === "PENDING");
+      if (!immediatePoll) {
+        await wait(Math.min(retryDelay, Math.max(0, deadline - now())));
+      }
+      for (const task of tasks) {
+        if (now() >= deadline) break;
+        if (task.status === "PENDING") await run(task, "poll");
+      }
+      if (immediatePoll) continue;
+      for (const task of tasks) {
+        if (now() >= deadline) break;
+        if (canRetry(task)) {
+          await run(task, task.job.isReport ? "submit" : undefined);
+        }
+      }
+    }
+
+    for (const task of tasks) {
+      if (task.status === "COMPLETED") continue;
+      const error = task.status === "PENDING"
+        ? "Historical report polling timed out; previously submitted reports can be resumed"
+        : task.error || "Historical cron did not complete within its retry limit";
       task.status = "FAILED";
-      task.error = error.message;
-      onError(task.job, error);
-    }
-  }
-
-  // Finish the sequential first pass before checking Amazon for any results.
-  for (const task of tasks) await run(task, task.job.isReport ? "submit" : undefined);
-
-  const deadline = now() + timeout;
-  const canRetry = task => task.status === "FAILED" && task.attempts < maxAttempts;
-  let round = 0;
-  while (now() < deadline && tasks.some(task => task.status === "PENDING" || canRetry(task))) {
-    const immediatePoll = round++ === 0 && tasks.some(task => task.status === "PENDING");
-    if (!immediatePoll) {
-      await wait(Math.min(retryDelay, Math.max(0, deadline - now())));
-    }
-    for (const task of tasks) {
-      if (now() >= deadline) break;
-      if (task.status === "PENDING") await run(task, "poll");
-    }
-    if (immediatePoll) continue;
-    for (const task of tasks) {
-      if (now() >= deadline) break;
-      if (canRetry(task)) {
-        await run(task, task.job.isReport ? "submit" : undefined);
+      task.error = error;
+      try {
+        await fail(task.job, error);
+      } catch (error) {
+        onError(task.job, error);
       }
     }
-  }
-
-  for (const task of tasks) {
-    if (task.status === "COMPLETED") continue;
-    const error = task.status === "PENDING"
-      ? "Historical report polling timed out; previously submitted reports can be resumed"
-      : task.error || "Historical cron did not complete within its retry limit";
-    task.status = "FAILED";
-    task.error = error;
-    try {
-      await fail(task.job, error);
-    } catch (error) {
-      onError(task.job, error);
-    }
-  }
-  return tasks;
+    return tasks;
+  });
 }
 
 module.exports = { historicalDateRange, splitSyncDateRange, brandAnalyticsWeeks, runHistoricalSyncQueue };

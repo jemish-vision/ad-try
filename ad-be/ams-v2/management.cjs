@@ -4,10 +4,9 @@
  * AMS V2 management polling: campaign state and budget, observed through the Amazon Ads API.
  *
  * V2 performance files do not carry the V1 budget-usage or campaign-change messages, so this polls
- * the same campaign list endpoints the app already uses (SP v3, SB v4, SD). An observation is saved
- * only when an entity's state or budget differs from its latest observation. Observations say what
- * was seen at a time; they do not prove nothing changed in between. The last poll time and error
- * are recorded on the account mapping so gaps are visible.
+ * campaign lists and the campaign budget-usage APIs for SP, SB and SD. Campaign observations track
+ * changed state. Budget observations keep Amazon's source timestamp. Polling can miss changes
+ * between observations, and the account mapping records errors for visibility.
  *
  * Once a profile's budget tracking is switched to V2 (scripts/ams-v2-switch.js --contract
  * management), each poll also feeds what the app already reads, as V1's budget-usage and
@@ -17,12 +16,21 @@
  */
 
 const crypto = require("node:crypto");
+const { waitForRedisReady } = require("./adsApi.cjs");
 
 const DAY_MS = 86_400_000;
 const RETENTION_DAYS = 396;
 const hash = (value) => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const text = (value) => (value === null || value === undefined || value === "" ? null : String(value));
 const upper = (value) => (text(value) ? String(value).toUpperCase() : null);
+
+function budgetUsageState(item) {
+    const at = new Date(item.usageUpdatedTimestamp || NaN);
+    if (!item.campaignId || !Number.isFinite(at.getTime()) ||
+        !Number.isFinite(item.budgetUsagePercent) || item.budgetUsagePercent < 0 ||
+        !Number.isFinite(item.budget) || item.budget <= 0) return null;
+    return { campaignId: String(item.campaignId), percentage: item.budgetUsagePercent, budget: item.budget, at };
+}
 
 /** Normalise one campaign from the SP v3, SB v4 or SD list responses. */
 function campaignState(adProduct, item) {
@@ -41,7 +49,10 @@ function campaignState(adProduct, item) {
 function defaultFetchers() {
     const amazonAxios = require("../api-server/helper/amazonAxios");
     const { getAccessToken } = require("../api-server/helper/common");
+    const { redisClient } = require("../api-server/services/redis.service");
     const headers = async (profile, accept) => {
+        // Standalone AMS workers load Redis at the first poll, while it may still be connecting.
+        await waitForRedisReady(redisClient);
         const ads = await getAccessToken(profile.configId);
         if (!ads?.adsClientId) throw new Error(`Configuration ${profile.configId} has no Amazon Ads authorization`);
         return {
@@ -89,6 +100,31 @@ function defaultFetchers() {
             }
             return out;
         },
+        budgetUsage: async (profile, adProduct, campaignIds) => {
+            const product = adProduct.toLowerCase();
+            const accept = `application/vnd.${product}campaignbudgetusage.v1+json`;
+            const result = { observations: [], rejected: 0 };
+            for (let start = 0; start < campaignIds.length; start += 100) {
+                const batch = campaignIds.slice(start, start + 100);
+                const response = await amazonAxios({
+                    method: "POST",
+                    url: `${profile.amazonUrl}/${product}/campaigns/budget/usage`,
+                    headers: await headers(profile, accept),
+                    data: { campaignIds: batch },
+                    meta: meta(profile),
+                });
+                if (!Array.isArray(response.data?.success)) throw new Error("Invalid Amazon budget usage response");
+                const requested = new Set(batch);
+                const accepted = new Map();
+                for (const item of response.data.success) {
+                    const usage = budgetUsageState(item);
+                    if (usage && requested.has(usage.campaignId)) accepted.set(usage.campaignId, usage);
+                }
+                result.observations.push(...accepted.values());
+                result.rejected += batch.length - accepted.size;
+            }
+            return result;
+        },
     };
 }
 
@@ -117,11 +153,44 @@ function createAppSinks({ ownership, campaignModels, observe }) {
                 $or: [{ "budgetTracking.lastUpdated": { $lte: at } }, { "budgetTracking.lastUpdated": { $exists: false } }],
             };
             const model = campaignModels[adProduct];
-            await model.updateMany(filter, { $set: { "budgetTracking.isOutOfBudget": out, "budgetTracking.lastUpdated": at, ...(out ? { "budgetTracking.lastUsagePercentage": 100 } : {}) } });
-            // Readers also treat a usage of 100 % or more as out of budget: clear it when back in budget.
-            if (!out) await model.updateMany({ ...filter, "budgetTracking.lastUsagePercentage": { $gte: 100 } }, { $set: { "budgetTracking.lastUsagePercentage": null } });
+            await model.updateMany(filter, { $set: { "budgetTracking.isOutOfBudget": out, "budgetTracking.lastUpdated": at } });
+        },
+        async applyBudget(profile, adProduct, usage) {
+            const model = campaignModels[adProduct];
+            const reportDate = require("moment-timezone")(usage.at).tz(profile.timezone || "UTC").format("YYYY-MM-DD");
+            await model.updateMany({
+                configId: profile.configId, profileId: Number(profile.profileId),
+                campaignId: Number(usage.campaignId), reportDate,
+                $or: [
+                    { "budgetTracking.usageUpdatedAt": { $lte: usage.at } },
+                    { "budgetTracking.usageUpdatedAt": null, "budgetTracking.lastUpdated": { $lte: usage.at } },
+                    { "budgetTracking.usageUpdatedAt": null, "budgetTracking.lastUpdated": null },
+                ],
+            }, { $set: {
+                "budgetTracking.lastUsagePercentage": usage.percentage,
+                "budgetTracking.estimatedSpend": Number((usage.percentage * usage.budget / 100).toFixed(2)),
+                "budgetTracking.usageUpdatedAt": usage.at,
+            } });
         },
     };
+}
+
+async function saveObservation(Observation, { scope, adProduct, state, now, sourceUpdatedAt = null }) {
+    const stateHash = hash(state);
+    const latest = await Observation.findOne(scope).sort({ observedAt: -1 }).lean();
+    if (latest && latest.stateHash === stateHash && (!sourceUpdatedAt || +new Date(latest.sourceUpdatedAt) === +sourceUpdatedAt)) return 0;
+    if (sourceUpdatedAt && latest?.sourceUpdatedAt && new Date(latest.sourceUpdatedAt) > sourceUpdatedAt) return 0;
+    const observationKey = hash([scope.entityType, scope.entityId, stateHash, (sourceUpdatedAt || now).toISOString()]);
+    try {
+        await Observation.create({
+            ...scope, observationKey, adProduct, observedAt: now, sourceUpdatedAt,
+            provenance: "API_POLL", state, stateHash, expireAt: new Date(now.getTime() + RETENTION_DAYS * DAY_MS),
+        });
+        return 1;
+    } catch (error) {
+        if (error?.code !== 11000) throw error;
+        return 0;
+    }
 }
 
 /**
@@ -141,36 +210,36 @@ async function pollProfile({ Observation }, fetchers, profile, { now = new Date(
             continue;
         }
         const feedApp = sinks ? await sinks.managementOwned(profile, adProduct, now) : false;
+        const budgetCampaignIds = [...new Set(items.filter(item => item.campaignId != null && upper(item.state) === "ENABLED")
+            .map(item => String(item.campaignId)))];
+        if (fetchers.budgetUsage && budgetCampaignIds.length) {
+            let usage;
+            try {
+                usage = await fetchers.budgetUsage(profile, adProduct, budgetCampaignIds);
+            } catch (error) {
+                counts.errors.push(`${adProduct} budget usage: ${error.message}`);
+            }
+            if (usage?.rejected) counts.errors.push(`${adProduct} budget usage missing for ${usage.rejected} campaigns`);
+            for (const sample of usage?.observations || []) {
+                const scope = { configId: profile.configId, profileId: profile.profileId, entityType: "BUDGET", entityId: sample.campaignId };
+                const state = { budgetUsagePercentage: sample.percentage, budget: sample.budget };
+                counts.changed += await saveObservation(Observation, { scope, adProduct, state, now, sourceUpdatedAt: sample.at });
+                if (feedApp && await sinks.managementOwned(profile, adProduct, sample.at)) {
+                    await sinks.applyBudget(profile, adProduct, sample);
+                }
+            }
+        }
         for (const item of items) {
             if (item.campaignId === undefined || item.campaignId === null) continue;
             counts.seen += 1;
             const entityId = String(item.campaignId);
             const state = campaignState(adProduct, item);
-            const stateHash = hash(state);
             if (feedApp) {
                 await sinks.apply(profile, adProduct, entityId, state, now);
                 counts.applied += 1;
             }
             const scope = { configId: profile.configId, profileId: profile.profileId, entityType: "CAMPAIGN", entityId };
-            const latest = await Observation.findOne(scope).sort({ observedAt: -1 }).lean();
-            if (latest && latest.stateHash === stateHash) continue;
-            const observationKey = hash(["CAMPAIGN", entityId, stateHash, now.toISOString()]);
-            try {
-                await Observation.create({
-                    ...scope,
-                    observationKey,
-                    adProduct,
-                    observedAt: now,
-                    sourceUpdatedAt: null,
-                    provenance: "API_POLL",
-                    state,
-                    stateHash,
-                    expireAt: new Date(now.getTime() + RETENTION_DAYS * DAY_MS),
-                });
-                counts.changed += 1;
-            } catch (error) {
-                if (error?.code !== 11000) throw error; // same observation saved twice: harmless
-            }
+            counts.changed += await saveObservation(Observation, { scope, adProduct, state, now });
         }
     }
     return counts;
@@ -208,4 +277,4 @@ async function pollAllowedProfiles({ AccountMapping, Profile, Observation }, fet
     return summary;
 }
 
-module.exports = { campaignState, pollProfile, pollAllowedProfiles, defaultFetchers, createAppSinks };
+module.exports = { campaignState, pollProfile, pollAllowedProfiles, defaultFetchers, createAppSinks, waitForRedisReady };
