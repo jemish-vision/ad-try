@@ -37,6 +37,7 @@ const { linkReportHistory, finalizeReportHistory } = require("../services/report
 const { cron_logs } = require("../../winston/cronAutomation/logger");
 const { write_logs } = require("../../winston/adGroups/logger");
 const amazonAxios = require("../helper/amazonAxios");
+const unifiedReadSwitch = require("../helper/unifiedReadSwitch");
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
 const { retryWithBackoff } = require("../helper/retryHelper");
 
@@ -318,13 +319,19 @@ async function fetchSPAdGroupsPage({
 }) {
   const getAccount = await getProfile(configId, profileId);
 
+  // Unified read only when UNIFIED_ADS_READS lists SP.adGroups (default: legacy). See helper/unifiedReadSwitch.js.
+  const unifiedPage = unifiedReadSwitch.useUnifiedRead("SP.adGroups", "adGroups.controller fetchSPAdGroupsPage")
+    ? unifiedReadSwitch.pagerForSync({ slice: "SP.adGroups", amazonUrl: getAccount.amazonUrl, clientId: checkConfigAds.adsClientId,
+      accessToken: checkConfigAds.adsAccessToken, profileId, configId, chunkSize: Number(process.env.BATCH), mode: "token" })
+    : null;
+
   return async function getPage(nextToken) {
     const bodyData = {
       maxResults: Number(process.env.BATCH),
       ...(nextToken && { nextToken }),
     };
 
-    const response = await retryWithBackoff(() => amazonAxios({
+    const response = unifiedPage ? await unifiedReadSwitch.legacyResponse(unifiedPage, nextToken, "adGroups", "token") : await retryWithBackoff(() => amazonAxios({
       method: "POST",
       url: `${getAccount.amazonUrl}/sp/adGroups/list`,
       headers: {
@@ -370,13 +377,19 @@ async function fetchSBAdGroupsPage({
 }) {
   const getAccount = await getProfile(configId, profileId);
 
+  // Unified read only when UNIFIED_ADS_READS lists SB.adGroups (default: legacy). See helper/unifiedReadSwitch.js.
+  const unifiedPage = unifiedReadSwitch.useUnifiedRead("SB.adGroups", "adGroups.controller fetchSBAdGroupsPage")
+    ? unifiedReadSwitch.pagerForSync({ slice: "SB.adGroups", amazonUrl: getAccount.amazonUrl, clientId: checkConfigAds.adsClientId,
+      accessToken: checkConfigAds.adsAccessToken, profileId, configId, chunkSize: Number(process.env.BATCH), mode: "token" })
+    : null;
+
   return async function getPage(nextToken) {
     const bodyData = {
       maxResults: Number(process.env.BATCH),
       ...(nextToken && { nextToken }),
     };
 
-    const response = await retryWithBackoff(() => amazonAxios({
+    const response = unifiedPage ? await unifiedReadSwitch.legacyResponse(unifiedPage, nextToken, "adGroups", "token") : await retryWithBackoff(() => amazonAxios({
       method: "POST",
       url: `${getAccount.amazonUrl}/sb/v4/adGroups/list`,
       headers: {

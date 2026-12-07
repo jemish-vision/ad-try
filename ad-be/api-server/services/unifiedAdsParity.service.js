@@ -16,6 +16,26 @@ const predicates = (list) => (Array.isArray(list) && list.length
     ? list.map((e) => `${e.type}${blank(e.value) ? "" : `=${typeof e.value === "object" ? JSON.stringify(e.value) : e.value}`}`).join("|")
     : undefined);
 
+const sortedList = (list) => (Array.isArray(list) && list.length ? list.map((x) => String(x).trim()).sort().join("|") : undefined);
+// A non-string status (an object such as a Unified { deliveryStatus } block) is never equal to a legacy enum string.
+const scalar = (v) => (blank(v) ? undefined : typeof v === "object" ? `<${Array.isArray(v) ? "array" : "object"}>` : String(v));
+// The v4 SB spec types servingStatusDetails as string[]; the diagnostics consumer reads `[0].name`. Accept both.
+const detailNames = (list) => (Array.isArray(list) && list.length
+    ? list.map((d) => (typeof d === "string" ? d : d?.name || d?.reason || d?.code || "")).join("|")
+    : undefined);
+
+/**
+ * Consumers that must stay on the legacy read even when a slice's IDs and state agree, because Amazon's Unified
+ * response has no published equivalent for a field they read. Wiring code must check this before switching.
+ */
+const LEGACY_ONLY_CONSUMERS = Object.freeze({
+    "SB.ads": Object.freeze([
+        Object.freeze({ consumer: "adBlackoutDiagnostics", fields: ["servingStatus", "servingStatusDetails", "moderationStatus"],
+            reason: "Unified SB ads expose status.deliveryStatus/deliveryReasons and creative moderationStatus (SBModerationStatus); "
+                + "Amazon publishes no mapping to v4 extendedData.servingStatus/servingStatusDetails, which the diagnostics rules match on." }),
+    ]),
+});
+
 // Fields each consumer reads from the legacy item. Key = slice name.
 const SLICES = {
     portfolios: { key: "portfolioId", fields: {
@@ -48,8 +68,16 @@ const SLICES = {
         adGroupId: (i) => id(i.adGroupId), campaignId: (i) => id(i.campaignId), state: (i) => up(i.state), sku: (i) => i.sku, asin: (i) => i.asin } },
     "SD.ads": { key: "adId", fields: {
         adGroupId: (i) => id(i.adGroupId), campaignId: (i) => id(i.campaignId), state: (i) => up(i.state), sku: (i) => i.sku, asin: (i) => i.asin } },
-    "SB.ads": { key: "adId", fields: {
-        adGroupId: (i) => id(i.adGroupId), campaignId: (i) => id(i.campaignId), name: (i) => i.name, state: (i) => up(i.state) } },
+    // Ad Blackout Diagnostics (adBlackoutDiagnostics.service.js) reads creative ASINs, serving status, serving status
+    // details (rejection reason) and moderation status from each SB ad. All of them are compared here, so a Unified
+    // response that drops them cannot pass.
+    "SB.ads": { key: "adId", consumers: ["adBlackoutDiagnostics", "campaign.controller fetchFirstSBAd"], fields: {
+        adGroupId: (i) => id(i.adGroupId), campaignId: (i) => id(i.campaignId), name: (i) => i.name, state: (i) => up(i.state),
+        asins: (i) => sortedList(i.creative?.asins),
+        servingStatus: (i) => scalar(i.extendedData?.servingStatus ?? i.servingStatus),
+        servingStatusDetails: (i) => detailNames(i.extendedData?.servingStatusDetails ?? i.servingStatusDetails),
+        moderationStatus: (i) => scalar(i.extendedData?.moderationStatus ?? i.moderationStatus),
+        moderationReasons: (i) => detailNames(i.extendedData?.moderationReasons ?? i.moderationReasons) } },
     "SP.productTargets": { key: "targetId", fields: {
         adGroupId: (i) => id(i.adGroupId), campaignId: (i) => id(i.campaignId), state: (i) => up(i.state), bid: (i) => i.bid,
         expressionType: (i) => up(i.expressionType), expression: (i) => predicates(i.resolvedExpression?.length ? i.resolvedExpression : i.expression) } },
@@ -152,7 +180,7 @@ function compareSlice(slice, legacyItems, unifiedItems, { examples = 5 } = {}) {
 /** Replace IDs and names in a slice result with salted short hashes. Field values that are not identifiers are kept. */
 function redactSlice(result, salt) {
     const h = (v) => (blank(v) ? v : `#${crypto.createHash("sha256").update(`${salt}:${v}`).digest("hex").slice(0, 10)}`);
-    const sensitive = new Set(["name", "campaignId", "adGroupId", "portfolioId", "sku", "asin", "expression"]);
+    const sensitive = new Set(["name", "campaignId", "adGroupId", "portfolioId", "sku", "asin", "asins", "expression"]);
     return {
         ...result,
         examples: result.examples.map((e) => ({ id: h(e.id), field: e.field,
@@ -203,4 +231,4 @@ function createReadOnlyAdsReader({ http, credentials, authUrl = "https://api.ama
     };
 }
 
-module.exports = { SLICES, compareSlice, redactSlice, inProductTargetSlice, createReadOnlyAdsReader };
+module.exports = { SLICES, LEGACY_ONLY_CONSUMERS, compareSlice, redactSlice, inProductTargetSlice, createReadOnlyAdsReader };

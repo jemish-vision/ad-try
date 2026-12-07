@@ -56,6 +56,7 @@ const { product_write_logs } = require("../../winston/products/logger");
 const { cron_logs } = require("../../winston/cronAutomation/logger");
 
 const amazonAxios = require("../helper/amazonAxios");
+const unifiedReadSwitch = require("../helper/unifiedReadSwitch");
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
 const sellerConfigSchema = require("../models/sellerConfig.model");
 const catalogRankLimit = pLimit(2);
@@ -670,13 +671,19 @@ async function fetchSPProductAdsPage({
 }) {
   const getAccount = await getProfile(configId, profileId);
 
+  // Unified read only when UNIFIED_ADS_READS lists SP.ads (default: legacy). See helper/unifiedReadSwitch.js.
+  const unifiedPage = unifiedReadSwitch.useUnifiedRead("SP.ads", "productAds.controller fetchSPProductAdsPage")
+    ? unifiedReadSwitch.pagerForSync({ slice: "SP.ads", amazonUrl: getAccount.amazonUrl, clientId: checkConfigAds.adsClientId,
+      accessToken: checkConfigAds.adsAccessToken, profileId, configId, chunkSize: Number(process.env.BATCH), mode: "token" })
+    : null;
+
   return async function getPage(nextToken) {
     const bodyData = {
       maxResults: Number(process.env.BATCH),
       ...(nextToken && { nextToken }),
     };
 
-    const response = await retryWithBackoff(() => amazonAxios({
+    const response = unifiedPage ? await unifiedReadSwitch.legacyResponse(unifiedPage, nextToken, "productAds", "token") : await retryWithBackoff(() => amazonAxios({
       method: "POST",
       url: `${getAccount.amazonUrl}/sp/productAds/list`,
       headers: {
@@ -723,9 +730,15 @@ async function fetchSDProductAdsPage({
 }) {
   const getAccount = await getProfile(configId, profileId);
 
+  // Unified read only when UNIFIED_ADS_READS lists SD.ads (default: legacy). See helper/unifiedReadSwitch.js.
+  const unifiedPage = unifiedReadSwitch.useUnifiedRead("SD.ads", "productAds.controller fetchSDProductAdsPage")
+    ? unifiedReadSwitch.pagerForSync({ slice: "SD.ads", amazonUrl: getAccount.amazonUrl, clientId: checkConfigAds.adsClientId,
+      accessToken: checkConfigAds.adsAccessToken, profileId, configId, chunkSize: Number(process.env.BATCH), mode: "index" })
+    : null;
+
   return async function getPage(pageIndex) {
 
-    const response = await retryWithBackoff(() => amazonAxios({
+    const response = unifiedPage ? await unifiedReadSwitch.legacyResponse(unifiedPage, pageIndex, "productAds", "index") : await retryWithBackoff(() => amazonAxios({
       method: "GET",
       url: `${getAccount.amazonUrl}/sd/productAds?startIndex=${pageIndex * Number(process.env.BATCH)}&count=${Number(process.env.BATCH)}`,
       headers: {

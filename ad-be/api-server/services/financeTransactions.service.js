@@ -220,6 +220,23 @@ function exactTokens(value, out = new Set()) {
 const roundMap = (map) => Object.fromEntries(Object.entries(map).sort().map(([k, v]) => [k, round2(v)]));
 const RELEASED = new Set(["RELEASED", "DEFERRED_RELEASED"]);
 
+/**
+ * v0 money that is not tied to an order, and the v2024 transactions that must account for it.
+ * `v2024Types` lists the v2024 `transactionType` values for the bucket; `statuses` the transaction
+ * statuses that count. Amazon's 2024-06-19 spec documents only `Shipment` as a transaction type, so
+ * no non-order type is verified and every list starts empty: any v0 non-order money is then
+ * "unmapped" and the gate stays closed. Fill a list only from Amazon's documentation or a reviewed
+ * live sample, and pass it to compareWindow (or the script's --non-order-map).
+ */
+const NON_ORDER_BUCKETS = Object.freeze({
+    serviceFees: { v0Source: "ServiceFeeEventList without AmazonOrderId (FeeAmount)", v2024Types: [], statuses: ["RELEASED", "DEFERRED_RELEASED"] },
+    advertising: { v0Source: "ProductAdsPaymentEventList (transactionValue)", v2024Types: [], statuses: ["RELEASED", "DEFERRED_RELEASED"] },
+    adjustments: { v0Source: "AdjustmentEventList (AdjustmentAmount)", v2024Types: [], statuses: ["RELEASED", "DEFERRED_RELEASED"] },
+    safet: { v0Source: "SAFETReimbursementEventList (ReimbursedAmount)", v2024Types: [], statuses: ["RELEASED", "DEFERRED_RELEASED"] },
+});
+
+const nonZero = (map) => Object.fromEntries(Object.entries(map || {}).filter(([, v]) => Math.abs(round2(v)) > TOLERANCE));
+
 function compareMoney(oldNet, newNet) {
     const oldCodes = Object.keys(oldNet).sort();
     const newCodes = Object.keys(newNet).sort();
@@ -231,12 +248,13 @@ function compareMoney(oldNet, newNet) {
  * Compare one posted-date window. A window with no data on either side, or a transaction without
  * an amount, makes the comparison incomplete; it never counts as a pass.
  */
-function compareWindow(v0Events, rawTransactions) {
+function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCKETS } = {}) {
     const v0 = summarizeV0(v0Events);
     const normalized = rawTransactions.map((raw) => ({ ...normalizeTransaction(raw), tokens: exactTokens(raw) }));
 
     const byOrder = new Map();
     const nonOrderByType = {};
+    const nonOrderByTypeStatus = {};
     const statusCounts = {};
     const breakdownInventory = {};
     let missingAmounts = 0;
@@ -268,6 +286,9 @@ function compareWindow(v0Events, rawTransactions) {
             const type = tx.transactionType || "UNKNOWN";
             nonOrderByType[type] = nonOrderByType[type] || {};
             nonOrderByType[type][code] = (nonOrderByType[type][code] || 0) + tx.totalAmount;
+            const byStatus = (nonOrderByTypeStatus[type] ||= {});
+            byStatus[status] = byStatus[status] || {};
+            byStatus[status][code] = (byStatus[status][code] || 0) + tx.totalAmount;
         }
     }
 
@@ -300,6 +321,34 @@ function compareWindow(v0Events, rawTransactions) {
         return { ...claim, foundInV2024: hits.length > 0, amountMatches: sameAmount, v2024TransactionTypes: [...new Set(hits.map((tx) => tx.transactionType))] };
     });
 
+    // Non-order money, bucket by bucket, per currency and applicable status.
+    const claimedTypes = new Set();
+    const nonOrderBuckets = Object.entries(nonOrderMap).map(([bucket, spec]) => {
+        const v0Money = nonZero(v0.nonOrder[bucket]);
+        const types = spec.v2024Types || [];
+        types.forEach((t) => claimedTypes.add(t));
+        const counted = {};
+        const otherStatuses = {};
+        for (const type of types) {
+            for (const [status, money] of Object.entries(nonOrderByTypeStatus[type] || {})) {
+                const target = (spec.statuses || []).includes(status) ? counted : (otherStatuses[status] ||= {});
+                mergeInto(target, money);
+            }
+        }
+        const v2024Money = nonZero(counted);
+        let status;
+        if (!types.length) status = Object.keys(v0Money).length ? "unmapped" : "none";
+        else if (!Object.keys(v0Money).length && !Object.keys(v2024Money).length) status = "none";
+        else status = compareMoney(v0Money, v2024Money);
+        return { bucket, v0Source: spec.v0Source, v2024Types: types, statuses: spec.statuses || [], status,
+            v0: roundMap(v0Money), v2024: roundMap(v2024Money),
+            v2024OtherStatuses: Object.fromEntries(Object.entries(otherStatuses).map(([k, v]) => [k, roundMap(v)])) };
+    });
+    // v2024 non-order money of a type no bucket accounts for is unexplained.
+    const unexplainedNonOrder = Object.entries(nonOrderByType)
+        .filter(([type, money]) => !claimedTypes.has(type) && Object.keys(nonZero(money)).length)
+        .map(([type, money]) => ({ transactionType: type, money: roundMap(money) }));
+
     const allItemIds = orders.flatMap((order) => order.itemIdentity);
     const count = (status) => orders.filter((order) => order.status === status).length;
     const empty = v0.events === 0 && normalized.length === 0;
@@ -310,15 +359,20 @@ function compareWindow(v0Events, rawTransactions) {
         v2024MissingAmounts: missingAmounts,
         safetClaims: safetClaims.length, safetClaimsFound: safetClaims.filter((claim) => claim.foundInV2024 && claim.amountMatches).length,
         v0OrderItemIds: allItemIds.length, v0OrderItemIdsMatched: allItemIds.filter((entry) => entry.matchedAs).length,
+        nonOrderBucketsFailing: nonOrderBuckets.filter((b) => b.status !== "match" && b.status !== "none").map((b) => `${b.bucket}:${b.status}`),
+        v2024UnexplainedNonOrderTypes: unexplainedNonOrder.map((u) => u.transactionType),
+        v0UnmappedEventTypes: v0.otherEventTypes.map((e) => e.eventType),
         empty,
     };
     summary.passed = !empty && missingAmounts === 0 && orders.every((order) => order.status === "match")
-        && summary.safetClaimsFound === summary.safetClaims && summary.v0OrderItemIdsMatched === summary.v0OrderItemIds;
+        && summary.safetClaimsFound === summary.safetClaims && summary.v0OrderItemIdsMatched === summary.v0OrderItemIds
+        && summary.nonOrderBucketsFailing.length === 0 && unexplainedNonOrder.length === 0 && v0.otherEventTypes.length === 0;
     return {
         summary,
         orders,
         nonOrder: { v0: Object.fromEntries(Object.entries(v0.nonOrder).map(([k, v]) => [k, roundMap(v)])),
-            v2024ByType: Object.fromEntries(Object.entries(nonOrderByType).map(([k, v]) => [k, roundMap(v)])) },
+            v2024ByType: Object.fromEntries(Object.entries(nonOrderByType).map(([k, v]) => [k, roundMap(v)])),
+            buckets: nonOrderBuckets, unexplained: unexplainedNonOrder },
         safetClaims,
         statusCounts,
         v0OtherEventTypes: v0.otherEventTypes,
@@ -395,5 +449,5 @@ function createReadOnlySpReader({ http, credentials, authUrl = "https://api.amaz
 
 module.exports = {
     fetchTransactions, normalizeTransaction, flattenBreakdowns, summarizeV0, compareWindow, mergeV0Pages, exactTokens,
-    redactReport, createReadOnlySpReader, TOLERANCE,
+    redactReport, createReadOnlySpReader, TOLERANCE, NON_ORDER_BUCKETS,
 };

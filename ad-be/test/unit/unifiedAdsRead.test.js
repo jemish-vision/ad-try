@@ -172,3 +172,75 @@ test("the read-only Ads reader keeps the token in memory, honours Retry-After an
     assert.deepEqual(calls, ["Bearer tok1", "Bearer tok1", "Bearer tok2"]);
     assert.ok(sleeps.includes(2000), "Retry-After seconds are honoured");
 });
+
+// ---- SB ads: fields Ad Blackout Diagnostics reads ---------------------------------------------
+
+const { LEGACY_ONLY_CONSUMERS } = require("../../api-server/services/unifiedAdsParity.service");
+
+const legacySbAd = (over = {}) => ({
+    adId: "900000000000000001", adGroupId: "800000000000000001", campaignId: "700000000000000001", name: "Collection A", state: "ENABLED",
+    creative: { asins: ["B000TEST01", "B000TEST02", "B000TEST03"], brandName: "Brand" },
+    extendedData: { servingStatus: "AD_POLICING_SUSPENDED", servingStatusDetails: ["AD_POLICING_SUSPENDED"] },
+    ...over,
+});
+const unifiedSbAd = (over = {}) => ({
+    adId: "900000000000000001", adGroupId: "800000000000000001", campaignId: "700000000000000001", name: "Collection A", state: "ENABLED",
+    adType: "COMPONENT",
+    status: { deliveryStatus: "NOT_DELIVERING", deliveryReasons: ["AD_POLICING_SUSPENDED"] },
+    creative: { componentCreative: { manualCollectionSettings: {
+        productInclusions: [{ productId: "B000TEST01", productIdType: "ASIN" }, { productId: "B000TEST02", productIdType: "ASIN" }, { productId: "B000TEST03", productIdType: "ASIN" }],
+        sharedSettings: { brand: "Brand", moderationStatus: { moderationStatus: "REJECTED_BY_MODERATION" } },
+        landingPage: { landingPageType: "ASIN_LIST" } } } },
+    ...over,
+});
+
+test("SB ads parity fails when IDs and state match but the diagnostics fields are missing", () => {
+    // Unified twin with identical IDs, name and state, but no creative ASINs and no serving or moderation detail.
+    const bare = u.toLegacyAd("SB", { adId: "900000000000000001", adGroupId: "800000000000000001", campaignId: "700000000000000001",
+        name: "Collection A", state: "ENABLED" });
+    const result = compareSlice("SB.ads", [legacySbAd()], [bare]);
+    assert.equal(result.passed, false);
+    assert.equal(result.status, "fail");
+    assert.deepEqual(Object.keys(result.fieldDiffs).sort(), ["asins", "servingStatus", "servingStatusDetails"]);
+    assert.equal(result.matched, 0);
+});
+
+test("SB ads: Unified ASINs map from productInclusions, but serving status has no published equivalent", () => {
+    const mapped = u.toLegacyAd("SB", unifiedSbAd());
+    assert.deepEqual(mapped.creative.asins, ["B000TEST01", "B000TEST02", "B000TEST03"]);
+    assert.equal(mapped.servingStatus, undefined, "a Unified status object must not land in the legacy servingStatus field");
+    assert.equal(mapped.deliveryStatus, "NOT_DELIVERING");
+    assert.equal(mapped.unifiedModerationStatus, "REJECTED_BY_MODERATION");
+    // Even with every ASIN present, the slice stays closed on the serving fields the diagnostics rules match on.
+    const result = compareSlice("SB.ads", [legacySbAd()], [mapped]);
+    assert.equal(result.passed, false);
+    assert.equal(result.fieldDiffs.asins, undefined);
+    assert.deepEqual(Object.keys(result.fieldDiffs).sort(), ["servingStatus", "servingStatusDetails"]);
+    // And the consumer is declared legacy-only for those fields.
+    const pinned = LEGACY_ONLY_CONSUMERS["SB.ads"].map((c) => c.consumer);
+    assert.deepEqual(pinned, ["adBlackoutDiagnostics"]);
+});
+
+test("SB ads: ASIN order is ignored, a missing or different ASIN is not; product video and auto collection map as published", () => {
+    const reordered = u.toLegacyAd("SB", unifiedSbAd({ creative: { componentCreative: { manualCollectionSettings: {
+        productInclusions: [{ productId: "B000TEST03", productIdType: "ASIN" }, { productId: "B000TEST01", productIdType: "ASIN" }, { productId: "B000TEST02", productIdType: "ASIN" }] } } } }));
+    const legacyNoServing = legacySbAd({ extendedData: {} });
+    assert.equal(compareSlice("SB.ads", [legacyNoServing], [reordered]).passed, true);
+    const short = u.toLegacyAd("SB", unifiedSbAd({ creative: { componentCreative: { manualCollectionSettings: {
+        productInclusions: [{ productId: "B000TEST01", productIdType: "ASIN" }, { productId: "B000TEST02", productIdType: "ASIN" }] } } } }));
+    assert.equal(compareSlice("SB.ads", [legacyNoServing], [short]).fieldDiffs.asins, 1);
+    const video = u.toLegacyAd("SB", unifiedSbAd({ creative: { componentCreative: { productVideoSettings: { products: [{ productId: "B000TEST09", productIdType: "ASIN" }] } } } }));
+    assert.deepEqual(video.creative.asins, ["B000TEST09"]);
+    const auto = u.toLegacyAd("SB", unifiedSbAd({ creative: { componentCreative: { autoCollectionSettings: { productExclusions: [] } } } }));
+    assert.equal(auto.creative.asins, undefined, "auto collection lists no ASINs and must not be reported as an empty list");
+});
+
+test("SB ads: servingStatusDetails compare by name whether Amazon sends strings or objects", () => {
+    const asString = legacySbAd();
+    const asObject = legacySbAd({ extendedData: { servingStatus: "AD_POLICING_SUSPENDED", servingStatusDetails: [{ name: "AD_POLICING_SUSPENDED" }] } });
+    assert.equal(compareSlice("SB.ads", [asString], [asObject]).passed, true);
+    const other = legacySbAd({ extendedData: { servingStatus: "AD_POLICING_SUSPENDED", servingStatusDetails: [{ name: "AD_GROUP_POLICING_CREATIVE_REJECTED" }] } });
+    assert.equal(compareSlice("SB.ads", [asString], [other]).fieldDiffs.servingStatusDetails, 1);
+    const moderated = legacySbAd({ moderationStatus: "REJECTED" });
+    assert.equal(compareSlice("SB.ads", [moderated], [legacySbAd()]).fieldDiffs.moderationStatus, 1);
+});

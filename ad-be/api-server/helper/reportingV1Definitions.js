@@ -54,6 +54,12 @@ const FLOWS = [
 
 const NO_CONSUMER = /^(purchases|sales)(1d|30d)$|^retailer$/;
 
+// Numeric metric columns: the only ones a report comparison may compare with a tolerance. Everything else (IDs,
+// names, statuses, dates, match types, placements) is compared as an exact string.
+const METRIC_COLUMN = /^(impressions|clicks|cost|spend|costPerClick|clickThroughRate|topOfSearchImpressionShare|campaignBudgetAmount|keywordBid|purchases|sales|unitsSoldClicks)(1d|7d|14d|30d)?$/;
+const isMetricColumn = (column) => METRIC_COLUMN.test(column);
+const metricColumns = (columns) => columns.filter(isMetricColumn);
+
 function columnsFor(flow, accountType) {
     const attr = String(accountType || "").toLowerCase() === "vendor" ? "14d" : "7d";
     return flow.v3Columns.map((c) => c.replace(ATTR, attr));
@@ -76,4 +82,36 @@ function readyForV1(flow, accountType) {
     return { ready: missing.length === 0, missing };
 }
 
-module.exports = { FLOWS, columnsFor, dropOnV1, consumedColumns, readyForV1, V1_FIELDS };
+/**
+ * Setting: ADS_REPORTING_V1_FLOWS, a comma-separated list of flow ids (e.g. "sp-campaigns,sb-campaigns").
+ * Unset or empty means every flow uses v3. A listed flow uses v1 only when readyForV1() is true for the account
+ * type; otherwise it stays on v3 and the reason says which columns are still unmapped. Unknown ids are reported,
+ * never guessed at.
+ */
+function enabledV1Flows(env = process.env) {
+    return String(env.ADS_REPORTING_V1_FLOWS || "").split(",").map((x) => x.trim()).filter(Boolean);
+}
+
+function reportingProviderFor(flowId, accountType, env = process.env) {
+    const flow = FLOWS.find((f) => f.id === flowId);
+    if (!flow) return { provider: "v3", reason: `unknown flow ${flowId}` };
+    if (!enabledV1Flows(env).includes(flowId)) return { provider: "v3", reason: "not enabled (ADS_REPORTING_V1_FLOWS)" };
+    const { ready, missing } = readyForV1(flow, accountType);
+    if (!ready) return { provider: "v3", reason: `enabled but not fully mapped: ${missing.join(", ")}` };
+    return { provider: "v1", reason: "enabled and fully mapped" };
+}
+
+/** Status of every flow for the handoff/tracker: wired (selectable) only when fully mapped for both account types. */
+function flowStatus(env = process.env) {
+    const enabled = enabledV1Flows(env);
+    return FLOWS.map((flow) => {
+        const seller = readyForV1(flow, "seller");
+        const vendor = readyForV1(flow, "vendor");
+        return { id: flow.id, controller: flow.controller, enabled: enabled.includes(flow.id),
+            mapped: seller.ready && vendor.ready,
+            unmapped: [...new Set([...seller.missing, ...vendor.missing])] };
+    });
+}
+
+module.exports = { FLOWS, columnsFor, dropOnV1, consumedColumns, readyForV1, V1_FIELDS, isMetricColumn, metricColumns,
+    enabledV1Flows, reportingProviderFor, flowStatus };

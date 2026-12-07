@@ -1,6 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { fetchTransactions, normalizeTransaction, compareWindow, mergeV0Pages, redactReport, createReadOnlySpReader } = require("../../api-server/services/financeTransactions.service");
+const { fetchTransactions, normalizeTransaction, compareWindow, mergeV0Pages, redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS } = require("../../api-server/services/financeTransactions.service");
 
 const money = (amount, code = "INR") => ({ CurrencyAmount: amount, CurrencyCode: code });
 const cur = (amount, code = "INR") => ({ currencyAmount: amount, currencyCode: code });
@@ -93,7 +93,56 @@ test("a SAFE-T claim needs the exact ID and the same amount and currency", () =>
     assert.equal(wrongAmount.summary.safetClaimsFound, 0);
     const right = compareWindow(events, [tx("S", null, 5, { type: "Adjustment", body: { description: "C-1" } })]);
     assert.equal(right.summary.safetClaimsFound, 1);
-    assert.equal(right.summary.passed, true);
+    assert.equal(right.summary.passed, false, "no verified v2024 type for SAFE-T money: the gate stays closed");
+    assert.deepEqual(right.summary.nonOrderBucketsFailing, ["safet:unmapped"]);
+    const reviewed = compareWindow(events, [tx("S", null, 5, { type: "Adjustment", body: { description: "C-1" } })],
+        { nonOrderMap: { ...NON_ORDER_BUCKETS, safet: { ...NON_ORDER_BUCKETS.safet, v2024Types: ["Adjustment"] } } });
+    assert.equal(reviewed.summary.passed, true, "with a reviewed type, exact ID + amount + bucket total pass");
+});
+
+// ---- non-order buckets (regression: reproduced false PASS) -------------------------------
+
+const adjustmentMap = { ...NON_ORDER_BUCKETS, adjustments: { ...NON_ORDER_BUCKETS.adjustments, v2024Types: ["Adjustment"], statuses: ["RELEASED"] } };
+const usd42 = { AdjustmentEventList: [{ AdjustmentType: "ReserveDebit", AdjustmentAmount: money(42, "USD") }] };
+
+test("regression: a USD 42 v0 adjustment with no v2024 transactions does not pass", () => {
+    const result = compareWindow(usd42, []);
+    assert.equal(result.summary.empty, false);
+    assert.equal(result.summary.passed, false);
+    assert.deepEqual(result.summary.nonOrderBucketsFailing, ["adjustments:unmapped"]);
+    const mapped = compareWindow(usd42, [], { nonOrderMap: adjustmentMap });
+    assert.equal(mapped.summary.passed, false);
+    assert.deepEqual(mapped.summary.nonOrderBucketsFailing, ["adjustments:currency-differs"], "USD 42 against nothing");
+});
+
+test("non-order buckets compare by currency and applicable status", () => {
+    const eur = compareWindow(usd42, [tx("A1", null, 42, { type: "Adjustment" })].map((t) => ({ ...t, totalAmount: cur(42, "EUR") })), { nonOrderMap: adjustmentMap });
+    assert.deepEqual([eur.summary.passed, eur.summary.nonOrderBucketsFailing], [false, ["adjustments:currency-differs"]]);
+    const deferred = compareWindow(usd42, [{ ...tx("A2", null, 42, { type: "Adjustment", status: "DEFERRED" }), totalAmount: cur(42, "USD") }], { nonOrderMap: adjustmentMap });
+    assert.equal(deferred.summary.passed, false, "deferred money does not count as released");
+    assert.deepEqual(deferred.nonOrder.buckets.find((b) => b.bucket === "adjustments").v2024OtherStatuses, { DEFERRED: { USD: 42 } });
+    const wrongAmount = compareWindow(usd42, [{ ...tx("A3", null, 40, { type: "Adjustment" }), totalAmount: cur(40, "USD") }], { nonOrderMap: adjustmentMap });
+    assert.deepEqual(wrongAmount.summary.nonOrderBucketsFailing, ["adjustments:amount-differs"]);
+    const ok = compareWindow(usd42, [{ ...tx("A4", null, 42, { type: "Adjustment" }), totalAmount: cur(42, "USD") }], { nonOrderMap: adjustmentMap });
+    assert.equal(ok.summary.passed, true, JSON.stringify(ok.summary));
+});
+
+test("unexplained v2024 non-order money and unmapped v0 event types keep the gate closed", () => {
+    const base = compareWindow(v0, [tx("T1", "O-1", 12)]);
+    const extra = compareWindow(v0, [tx("T1", "O-1", 12), tx("F1", null, -3, { type: "ServiceFee" })]);
+    assert.deepEqual(extra.summary.v2024UnexplainedNonOrderTypes, ["ServiceFee"]);
+    assert.equal(extra.summary.passed, false);
+    const chargeback = compareWindow({ ...v0, ChargebackEventList: [{ AmazonOrderId: "O-9" }] }, [tx("T1", "O-1", 12)]);
+    assert.ok(chargeback.summary.v0UnmappedEventTypes.includes("ChargebackEventList"));
+    assert.equal(chargeback.summary.passed, false);
+    assert.deepEqual(base.summary.v0UnmappedEventTypes, ["RetrochargeEventList"], "the shared fixture's Retrocharge event is unmapped too");
+    assert.equal(base.summary.passed, false);
+});
+
+test("an incomplete non-order transaction (no amount) keeps the gate closed even when buckets match", () => {
+    const result = compareWindow(usd42, [{ ...tx("A5", null, 42, { type: "Adjustment" }), totalAmount: cur(42, "USD") },
+        { transactionId: "A6", transactionType: "Adjustment", transactionStatus: "RELEASED", relatedIdentifiers: [] }], { nonOrderMap: adjustmentMap });
+    assert.deepEqual([result.summary.v2024MissingAmounts, result.summary.passed], [1, false]);
 });
 
 test("empty windows and transactions without amounts never pass", () => {

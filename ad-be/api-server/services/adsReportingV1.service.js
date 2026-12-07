@@ -190,7 +190,15 @@ function toImporterRows(rows, fieldMap) {
  * date columns; numbers must agree within `tolerance`, everything else exactly. Passes only when both
  * sides have rows, keys match one to one, and no column differs.
  */
-function compareReportRows(v3Rows, v1Rows, { keyColumns, columns, tolerance = 0.005 }) {
+/**
+ * Compare v3 and v1 importer rows. Tolerance applies only to the columns listed in `metrics`; every other column
+ * (IDs, names, statuses, dates) is compared as an exact string, so "9007199254740992" never equals
+ * "9007199254740993" and "1" never equals "1.0".
+ */
+function compareReportRows(v3Rows, v1Rows, { keyColumns, columns, metrics = [], tolerance = 0.005 }) {
+    const metricSet = new Set(metrics);
+    const unknown = [...metricSet].filter((c) => !columns.includes(c));
+    if (unknown.length) throw new Error(`Metric columns not in the compared columns: ${unknown.join(", ")}`);
     const keyOf = (row) => keyColumns.map((c) => String(row?.[c] ?? "")).join("|");
     const index = (rows) => {
         const map = new Map();
@@ -201,6 +209,15 @@ function compareReportRows(v3Rows, v1Rows, { keyColumns, columns, tolerance = 0.
             map.set(key, row);
         }
         return { map, duplicates };
+    };
+    const blank = (v) => v === undefined || v === null || v === "";
+    const exact = (x, y) => String(x ?? "") === String(y ?? "");
+    const metricEqual = (x, y) => {
+        if (blank(x) || blank(y)) return blank(x) && blank(y); // a missing metric is never read as 0
+        const nx = Number(x);
+        const ny = Number(y);
+        if (!Number.isFinite(nx) || !Number.isFinite(ny)) return exact(x, y);
+        return Math.abs(nx - ny) <= tolerance;
     };
     const a = index(v3Rows);
     const b = index(v1Rows);
@@ -215,15 +232,14 @@ function compareReportRows(v3Rows, v1Rows, { keyColumns, columns, tolerance = 0.
         for (const column of columns) {
             const x = row[column];
             const y = twin[column];
-            const bothNumeric = x !== null && y !== null && x !== "" && y !== "" && Number.isFinite(Number(x)) && Number.isFinite(Number(y));
-            const equal = bothNumeric ? Math.abs(Number(x) - Number(y)) <= tolerance : (x ?? "") === (y ?? "");
+            const equal = metricSet.has(column) ? metricEqual(x, y) : exact(x, y);
             if (!equal) {
                 clean = false;
                 columnDiffs[column] = (columnDiffs[column] || 0) + 1;
                 if (examples.length < 5) examples.push({ key, column, v3: x, v1: y });
             }
         }
-        if (clean) matched++;
+    if (clean) matched++;
     }
     const v1Only = [...b.map.keys()].filter((key) => !a.map.has(key)).length;
     const empty = a.map.size === 0 && b.map.size === 0;

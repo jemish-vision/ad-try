@@ -6,6 +6,7 @@ const fs = require("fs");
 const mongoose = require("mongoose");
 const { ObjectId } = mongoose.Types;
 const axios = require("axios");
+const sbManualCollection = require("../helpers/sbManualCollection.helper");
 const { Buffer } = require("buffer");
 const pLimit = require("p-limit").default;
 const limit = pLimit(Number(process.env.PROCESS_LIMIT) || 10);
@@ -112,6 +113,7 @@ const {
   generateSearchTermsAnalysis,
 } = require("../helper/chatgpt");
 const amazonAxios = require("../helper/amazonAxios");
+const unifiedReadSwitch = require("../helper/unifiedReadSwitch");
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
 const { applyBidHistoryAcos, bidKind, describeBid, placementKey } = require("../helper/historyBidAcos");
 const { retryWithBackoff } = require("../helper/retryHelper");
@@ -3020,13 +3022,19 @@ async function fetchSPCampaignPage({
 }) {
   const getAccount = await getProfile(configId, profileId);
 
+  // Unified read only when UNIFIED_ADS_READS lists SP.campaigns (default: legacy). See helper/unifiedReadSwitch.js.
+  const unifiedPage = unifiedReadSwitch.useUnifiedRead("SP.campaigns", "campaign.controller fetchSPCampaignPage")
+    ? unifiedReadSwitch.pagerForSync({ slice: "SP.campaigns", amazonUrl: getAccount.amazonUrl, clientId: checkConfigAds.adsClientId,
+      accessToken: checkConfigAds.adsAccessToken, profileId, configId, chunkSize: Number(process.env.BATCH), mode: "token" })
+    : null;
+
   return async function getPage(nextToken) {
     const bodyData = {
       maxResults: Number(process.env.BATCH),
       ...(nextToken && { nextToken }),
     };
 
-    const response = await retryWithBackoff(() =>
+    const response = unifiedPage ? await unifiedReadSwitch.legacyResponse(unifiedPage, nextToken, "campaigns", "token") : await retryWithBackoff(() =>
       amazonAxios({
         method: "POST",
         url: `${getAccount.amazonUrl}/sp/campaigns/list`,
@@ -5160,7 +5168,7 @@ const AddSBProductAds = async (req, profileId, getAccount, checkConfigAds) => {
   const {
     campaignId,
     adGroupId,
-    adFormat, // "productCollection" | "storeSpotlight" | "video"
+    adFormat, // "manualCollection" ("productCollection" is accepted and now creates a Manual Collection) | "storeSpotlight" | "video"
     landingPageType,
     storePageUrl,
     creative,
@@ -5178,29 +5186,15 @@ const AddSBProductAds = async (req, profileId, getAccount, checkConfigAds) => {
   let url = "";
   let adsBody = {};
 
-  // ── 1. Product Collection ─────────────────────────────────────────────────
-  if (adFormat === "productCollection") {
-    url = `${getAccount.amazonUrl}/sb/v4/ads/productCollection`;
-    adsBody = {
-      ads: [
-        {
-          campaignId,
-          adGroupId,
-          name: creative?.name,
-          state: "ENABLED",
-          creative: {
-            brandName: creative?.brandName,
-            headline: creative?.headline,
-            brandLogoAssetID: creative?.brandLogoAssetID,
-            asins: creative?.asins,
-          },
-          landingPage:
-            landingPageType === "store"
-              ? { url: storePageUrl }
-              : { asins: creative?.asins },
-        },
-      ],
-    };
+  // ── 1. Manual Collection (replaces Product Collection, retired January 2027) ──
+  // Contract: POST /sb/v4/ads/manualCollection, see helpers/sbManualCollection.helper.js.
+  if (sbManualCollection.isManualCollection(adFormat)) {
+    const invalid = sbManualCollection.validateManualCollectionInput(req?.body);
+    if (invalid.length) {
+      return { statusCode: 400, isSuccess: false, message: invalid.map((e) => e.message).join(" "), errors: invalid };
+    }
+    url = `${getAccount.amazonUrl}${sbManualCollection.PATH}`;
+    adsBody = sbManualCollection.buildManualCollectionBody({ adGroupId, creative, landingPageType, storePageUrl });
   }
 
   // ── 2. Store Spotlight ────────────────────────────────────────────────────
@@ -5269,6 +5263,31 @@ const AddSBProductAds = async (req, profileId, getAccount, checkConfigAds) => {
     data: adsBody,
   });
   const adsData = response.data;
+
+  if (sbManualCollection.isManualCollection(adFormat)) {
+    // 207 multi-status: only a listed success with an adId counts as created.
+    const result = sbManualCollection.parseManualCollectionResponse(adsData, adsBody.ads.length);
+    if (!result.ok) {
+      const messages = result.errors.flatMap((e) => e.messages);
+      return {
+        statusCode: 203,
+        isSuccess: false,
+        message: messages.length ? messages.join(" ") : "Amazon did not confirm the Manual Collection ad.",
+        errors: result.errors,
+        campaignId,
+        adGroupId,
+        adIds: result.created.map((c) => c.adId),
+      };
+    }
+    return {
+      statusCode: 200,
+      isSuccess: true,
+      message: "SB Manual Collection Ad created successfully.",
+      campaignId,
+      adGroupId,
+      adId: result.created[0].adId,
+    };
+  }
 
   const errorMessage = checkFirstError(adsData?.ads);
   if (errorMessage) {
@@ -5459,6 +5478,15 @@ exports.createSBCampaigns = async (req, res) => {
         .send({ isSuccess: false, message: "Profile id required!" });
     }
 
+    // Check Manual Collection input before anything is created, so a bad request leaves no
+    // campaign or ad group behind at Amazon.
+    if (sbManualCollection.isManualCollection(req.body?.adFormat)) {
+      const invalid = sbManualCollection.validateManualCollectionInput(req.body);
+      if (invalid.length) {
+        return res.status(400).send({ isSuccess: false, message: invalid.map((e) => e.message).join(" "), errors: invalid });
+      }
+    }
+
     const getAccount = await getProfile(configId, profileId);
     const checkConfigAds = await getAccessToken(configId);
 
@@ -5512,6 +5540,9 @@ exports.createSBCampaigns = async (req, res) => {
     return res.status(200).send({
       isSuccess: true,
       message: "SB Campaign created successfully.",
+      campaignId: responseCampaign?.campaignId,
+      adGroupId: responseCampaign?.adGroupId,
+      ...(responseAds?.adId ? { adId: responseAds.adId } : {}),
     });
   } catch (error) {
     write_logs({ message: `[createSBCampaigns Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });

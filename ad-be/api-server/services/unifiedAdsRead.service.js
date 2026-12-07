@@ -232,8 +232,41 @@ function toLegacyAd(product, a) {
         const asin = p.productIdType === "ASIN" ? p.productId : p.resolvedProductIdType === "ASIN" ? p.resolvedProductId : undefined;
         return { ...base, state: product === "SD" ? lower(a.state) : a.state, sku, asin };
     }
-    if (product === "SB") return { ...base, name: a.name, state: a.state, adType: a.adType, creative: a.creative };
+    if (product === "SB") {
+        const settings = sbCreativeSettings(a.creative);
+        return {
+            ...base,
+            // Unified status is { deliveryStatus, deliveryReasons }. Amazon publishes no mapping from those enums to the
+            // v4 extendedData.servingStatus / servingStatusDetails values, so nothing is put in the legacy fields.
+            servingStatus: undefined,
+            deliveryStatus: a.status?.deliveryStatus,
+            deliveryReasons: Array.isArray(a.status?.deliveryReasons) ? a.status.deliveryReasons : undefined,
+            // Unified creative moderation (SBModerationStatus). v4 ads carry no moderation field to compare against.
+            unifiedModerationStatus: settings?.moderationStatus?.moderationStatus
+                || settings?.sharedSettings?.moderationStatus?.moderationStatus,
+            name: a.name,
+            state: a.state,
+            adType: a.adType,
+            creative: { ...(a.creative || {}), asins: sbCreativeAsins(settings) },
+        };
+    }
     throw new Error(`Unknown ad product: ${product}`);
+}
+
+// Unified SBCreative is { componentCreative: { <type>Settings } } with exactly one settings object.
+function sbCreativeSettings(creative) {
+    const component = creative?.componentCreative;
+    if (!component || typeof component !== "object") return undefined;
+    return Object.values(component).find((v) => v && typeof v === "object");
+}
+
+// ASINs from manualCollection.productInclusions or productCollection/productVideo.products (SBAdvertisedProducts).
+// Auto Collection, Brand Gallery and Store Spotlight list no ASINs, so the result is undefined, never [].
+function sbCreativeAsins(settings) {
+    const list = settings?.productInclusions || settings?.products;
+    if (!Array.isArray(list)) return undefined;
+    const asins = list.filter((p) => !p.productIdType || p.productIdType === "ASIN").map((p) => p.productId).filter((x) => x);
+    return asins.length ? asins.map(String) : undefined;
 }
 
 // ---- targets ----------------------------------------------------------------------------
@@ -328,4 +361,5 @@ module.exports = {
     buildHeaders, queryAll,
     monetaryBudget, datePart,
     toLegacyPortfolio, toLegacyCampaign, toLegacyAdGroup, toLegacyAd, toLegacyProductTarget,
+    sbCreativeAsins, sbCreativeSettings,
 };

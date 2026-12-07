@@ -10,7 +10,11 @@
  *     --raw-ids is given (raw IDs stay on your machine; never share that file).
  *
  * Usage:
- *   node scripts/finance-transactions-compare.js --config <configId> --profile <profileId> --from 2026-11-01 --to 2026-11-07 [--out report.json] [--details] [--raw-ids]
+ *   node scripts/finance-transactions-compare.js --config <configId> --profile <profileId> --from 2026-11-01 --to 2026-11-07 [--out report.json] [--details] [--raw-ids] [--non-order-map map.json]
+ *
+ * --non-order-map: JSON { "<bucket>": { "v2024Types": ["..."], "statuses": ["RELEASED", ...] } } for the buckets
+ *   serviceFees, advertising, adjustments, safet. Without it every non-order bucket is unmapped and any v0
+ *   non-order money fails the window. Only list types confirmed in Amazon's documentation or a reviewed sample.
  *
  * Exit code: 0 = every window passed, 2 = differences, empty or incomplete windows, 1 = error.
  */
@@ -22,7 +26,24 @@ const axios = require("axios");
 // The MongoDB driver bundled with mongoose; no mongoose models are loaded.
 const { MongoClient, ObjectId } = require("mongoose").mongo;
 const moment = require("moment-timezone");
-const { compareWindow, fetchTransactions, mergeV0Pages, redactReport, createReadOnlySpReader } = require("../api-server/services/financeTransactions.service");
+const { compareWindow, fetchTransactions, mergeV0Pages, redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS } = require("../api-server/services/financeTransactions.service");
+
+function loadNonOrderMap(file) {
+    if (!file) return NON_ORDER_BUCKETS;
+    const given = JSON.parse(fs.readFileSync(file, "utf8"));
+    const map = {};
+    for (const [bucket, spec] of Object.entries(NON_ORDER_BUCKETS)) {
+        const override = given[bucket] || {};
+        const v2024Types = override.v2024Types ?? spec.v2024Types;
+        const statuses = override.statuses ?? spec.statuses;
+        if (!Array.isArray(v2024Types) || !v2024Types.every((t) => typeof t === "string" && t)) throw new Error(`--non-order-map ${bucket}.v2024Types must be a list of names`);
+        if (!Array.isArray(statuses) || !statuses.every((t) => ["DEFERRED", "RELEASED", "DEFERRED_RELEASED"].includes(t))) throw new Error(`--non-order-map ${bucket}.statuses must use DEFERRED, RELEASED, DEFERRED_RELEASED`);
+        map[bucket] = { ...spec, v2024Types, statuses };
+    }
+    const unknown = Object.keys(given).filter((k) => !NON_ORDER_BUCKETS[k]);
+    if (unknown.length) throw new Error(`--non-order-map has unknown buckets: ${unknown.join(", ")}`);
+    return map;
+}
 const { decrypt } = require("../api-server/helper/crypto.helper");
 
 const arg = (name, fallback = null) => {
@@ -88,6 +109,7 @@ async function main() {
         },
     });
 
+    const nonOrderMap = loadNonOrderMap(arg("non-order-map"));
     const timezone = profile.timezone || "UTC";
     const days = [];
     for (let day = moment.tz(from, timezone); day.format("YYYY-MM-DD") <= to; day.add(1, "day")) {
@@ -104,13 +126,16 @@ async function main() {
             const window = { endpoint: marketplace.endPoint, postedAfter, postedBefore };
             const v0Events = await fetchV0(reader, window);
             const transactions = await fetchTransactions({ request: reader, ...window });
-            const result = compareWindow(v0Events, transactions);
+            const result = compareWindow(v0Events, transactions, { nonOrderMap });
             days.push({ reportDate, postedAfter, postedBefore, ...result });
             const s = result.summary;
             console.log(`${reportDate}: ${s.passed ? "PASS" : s.empty ? "EMPTY" : "DIFFERENT"}  orders v0 ${s.v0Orders} / v2024 ${s.v2024Orders}`
                 + `  match ${s.match}  amount ${s.amountDiffers}  currency ${s.currencyDiffers}  deferred+released ${s.mixedDeferredReleased}`
                 + `  v0-only ${s.v0Only}  v2024-only ${s.v2024Only}  SAFE-T ${s.safetClaimsFound}/${s.safetClaims}`
-                + `  item IDs ${s.v0OrderItemIdsMatched}/${s.v0OrderItemIds}  missing amounts ${s.v2024MissingAmounts}`);
+                + `  item IDs ${s.v0OrderItemIdsMatched}/${s.v0OrderItemIds}  missing amounts ${s.v2024MissingAmounts}`
+                + (s.nonOrderBucketsFailing.length ? `  non-order ${s.nonOrderBucketsFailing.join(",")}` : "")
+                + (s.v2024UnexplainedNonOrderTypes.length ? `  unexplained v2024 ${s.v2024UnexplainedNonOrderTypes.join(",")}` : "")
+                + (s.v0UnmappedEventTypes.length ? `  unmapped v0 ${s.v0UnmappedEventTypes.join(",")}` : ""));
         } catch (error) {
             const status = error?.response?.status;
             days.push({ reportDate, incomplete: `${status ? `HTTP ${status}: ` : ""}${error.message}`, summary: { passed: false } });

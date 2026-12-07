@@ -104,7 +104,7 @@ test("the 16 flows keep SP 7-day seller / 14-day vendor attribution and drop onl
 });
 
 test("output comparison matches exact keys and fails on any column, key or empty difference", () => {
-    const opts = { keyColumns: ["date", "campaignId"], columns: ["impressions", "cost", "campaignName"] };
+    const opts = { keyColumns: ["date", "campaignId"], columns: ["impressions", "cost", "campaignName"], metrics: ["impressions", "cost"] };
     const v3 = [{ date: "2026-11-01", campaignId: "1", impressions: 10, cost: 1.23, campaignName: "A" }];
     assert.equal(r.compareReportRows(v3, [{ date: "2026-11-01", campaignId: "1", impressions: "10", cost: 1.2301, campaignName: "A" }], opts).status, "pass");
     const diff = r.compareReportRows(v3, [{ date: "2026-11-01", campaignId: "1", impressions: 11, cost: 1.23, campaignName: "A" }], opts);
@@ -112,4 +112,82 @@ test("output comparison matches exact keys and fails on any column, key or empty
     const keys = r.compareReportRows(v3, [{ date: "2026-11-01", campaignId: "10", impressions: 10, cost: 1.23, campaignName: "A" }], opts);
     assert.deepEqual([keys.v3Only, keys.v1Only, keys.passed], [1, 1, false]);
     assert.equal(r.compareReportRows([], [], opts).status, "no-data");
+});
+
+test("report comparison: IDs and labels are exact strings; tolerance applies only to declared metrics", () => {
+    const defs = require("../../api-server/helper/reportingV1Definitions");
+    const columns = ["campaignId", "keywordId", "campaignName", "matchType", "impressions", "cost", "sales7d"];
+    const metrics = defs.metricColumns(columns);
+    assert.deepEqual(metrics, ["impressions", "cost", "sales7d"]);
+    const base = { date: "2026-11-01", campaignId: "9007199254740992", keywordId: "100", campaignName: "0012", matchType: "EXACT", impressions: 10, cost: 1.5, sales7d: 3 };
+    const opts = { keyColumns: ["date"], columns, metrics };
+    // Regression: 2^53 and 2^53 + 1 collapse to the same Number; as IDs they must differ.
+    const big = r.compareReportRows([base], [{ ...base, campaignId: "9007199254740993" }], opts);
+    assert.equal(big.passed, false);
+    assert.deepEqual(big.columnDiffs, { campaignId: 1 });
+    // A label that looks numeric is not normalised: "0012" vs "12", "100" vs "100.0".
+    assert.deepEqual(r.compareReportRows([base], [{ ...base, campaignName: "12" }], opts).columnDiffs, { campaignName: 1 });
+    assert.deepEqual(r.compareReportRows([base], [{ ...base, keywordId: "100.0" }], opts).columnDiffs, { keywordId: 1 });
+    // Metrics still accept string/number and sub-tolerance differences, but a missing metric is not zero.
+    assert.equal(r.compareReportRows([base], [{ ...base, impressions: "10", cost: "1.502" }], opts).passed, true);
+    assert.deepEqual(r.compareReportRows([base], [{ ...base, sales7d: undefined }], opts).columnDiffs, { sales7d: 1 });
+    assert.deepEqual(r.compareReportRows([{ ...base, sales7d: 0 }], [{ ...base, sales7d: null }], opts).columnDiffs, { sales7d: 1 });
+    // With no metrics declared, nothing gets a tolerance.
+    assert.deepEqual(r.compareReportRows([base], [{ ...base, cost: 1.501 }], { keyColumns: ["date"], columns }).columnDiffs, { cost: 1 });
+    // A metric that is not a compared column is a caller error, not a silent pass.
+    assert.throws(() => r.compareReportRows([base], [base], { keyColumns: ["date"], columns: ["cost"], metrics: ["clicks"] }), /not in the compared columns/);
+    assert.equal(defs.isMetricColumn("campaignId"), false);
+    assert.equal(defs.isMetricColumn("purchases14d"), true);
+});
+
+// ---- provider persistence and the v1 setting --------------------------------------------------
+
+const runSaveHooks = (doc) => new Promise((resolve, reject) =>
+    doc.constructor.schema.s.hooks.execPre("save", doc, [], (err) => (err ? reject(err) : resolve(doc))));
+
+test("new Ads report records are stamped v3; Seller records and in-flight legacy records are not touched", async () => {
+    const Report = require("../../api-server/models/report.model");
+    const ads = await runSaveHooks(new Report({ profileId: 1, reportId: "r-1", reportTypeId: "spCampaigns", reportName: "CAMPAIGNS", status: "PENDING" }));
+    assert.equal(ads.adsReportingApi, "v3");
+    const seller = await runSaveHooks(new Report({ reportId: "r-2", reportTypeId: "BUSINESS_SALES", status: "PENDING" }));
+    assert.equal(seller.adsReportingApi, undefined, "Seller reports share the collection and never get the field");
+    const explicit = await runSaveHooks(new Report({ reportId: "r-3", reportTypeId: "sbTargeting", status: "PENDING", adsReportingApi: "v1" }));
+    assert.equal(explicit.adsReportingApi, "v1", "an explicit provider is kept");
+    // An in-flight v3 job created before the field existed: loaded from the database, saved again, still absent.
+    const legacy = Report.hydrate({ _id: "64b000000000000000000001", reportId: "r-4", reportTypeId: "sdCampaigns", status: "IN_PROGRESS" });
+    await runSaveHooks(legacy);
+    assert.equal(legacy.adsReportingApi, undefined);
+    assert.equal(r.adsReportingApiOf(legacy.toObject()), "v3", "and it keeps being polled through v3");
+    assert.equal(Report.isAdsReportType("sdAdvertisedProduct"), true);
+    assert.equal(Report.isAdsReportType("FBA_RETURNS"), false);
+});
+
+test("ADS_REPORTING_V1_FLOWS defaults to v3 and cannot move a flow that is not fully mapped", () => {
+    assert.deepEqual(defs.enabledV1Flows({}), []);
+    assert.equal(defs.reportingProviderFor("sp-campaigns", "seller", {}).provider, "v3");
+    const enabled = defs.reportingProviderFor("sp-campaigns", "seller", { ADS_REPORTING_V1_FLOWS: " sp-campaigns , sb-campaigns" });
+    assert.equal(enabled.provider, "v3");
+    assert.match(enabled.reason, /not fully mapped: .*campaignStatus/);
+    assert.equal(defs.reportingProviderFor("nope", "seller", { ADS_REPORTING_V1_FLOWS: "nope" }).provider, "v3");
+    // Every flow is still unmapped in this checkout (V1_FIELDS is empty), so nothing is wired to v1.
+    const status = defs.flowStatus({ ADS_REPORTING_V1_FLOWS: "sp-campaigns" });
+    assert.equal(status.length, 16);
+    assert.equal(status.filter((s) => s.mapped).length, 0);
+    assert.equal(status.find((s) => s.id === "sp-campaigns").enabled, true);
+    // Once a flow's columns are all mapped, the same setting selects v1 (fixture map, not a claim about Amazon's catalogue).
+    const flow = defs.FLOWS.find((f) => f.id === "sd-adgroups");
+    for (const c of defs.consumedColumns(flow, "seller")) defs.V1_FIELDS[c] = `fixture.${c}`;
+    try {
+        assert.equal(defs.reportingProviderFor("sd-adgroups", "seller", { ADS_REPORTING_V1_FLOWS: "sd-adgroups" }).provider, "v1");
+        assert.equal(defs.reportingProviderFor("sd-adgroups", "seller", {}).provider, "v3", "mapped but not enabled stays v3");
+    } finally {
+        for (const key of Object.keys(defs.V1_FIELDS)) delete defs.V1_FIELDS[key];
+    }
+});
+
+test("incomplete v1 data is refused, never filled with zero", () => {
+    const map = { date: "date.value", campaignId: "campaign.id", impressions: "metric.impressions" };
+    assert.throws(() => r.toImporterRows([{ "date.value": "2026-11-01", "campaign.id": "1" }], map), /Row 0 has no metric\.impressions/);
+    const rows = r.toImporterRows([{ "date.value": "2026-11-01", "campaign.id": "1", "metric.impressions": 0 }], map);
+    assert.deepEqual(rows, [{ date: "2026-11-01", campaignId: "1", impressions: 0 }], "a real zero is kept");
 });

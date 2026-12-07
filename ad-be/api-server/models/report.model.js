@@ -52,6 +52,20 @@ const reportsSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// Ads report types are the v3 camelCase ids (spCampaigns, sbAdGroup, sdTargeting, ...). Seller (SP-API) report
+// records use upper-case ids (BUSINESS_SALES, FBA_RETURNS, ...) and never get the field.
+const ADS_REPORT_TYPE = /^(sp|sb|sd)[A-Z]/;
+reportsSchema.statics.isAdsReportType = (reportTypeId) => ADS_REPORT_TYPE.test(String(reportTypeId || ""));
+
+// Every Ads writer creates its record with reportsSchema.create(...). New records are stamped with the API that
+// created them, so a record never has to be guessed later. Writers that pass adsReportingApi explicitly keep it.
+// Records that already exist are not touched: absent still means v3 (adsReportingV1.service adsReportingApiOf).
+reportsSchema.pre("save", function stampAdsReportingApi() {
+  if (this.isNew && this.adsReportingApi === undefined && ADS_REPORT_TYPE.test(String(this.reportTypeId || ""))) {
+    this.adsReportingApi = "v3";
+  }
+});
+
 // 1. Fast report status polling (Amazon report flow)
 reportsSchema.index({
   configId: 1,

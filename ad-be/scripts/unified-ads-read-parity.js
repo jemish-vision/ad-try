@@ -58,7 +58,9 @@ async function legacyList(request, baseUrl, headers, slice) {
         const seen = new Set();
         let nextToken;
         do {
-            const response = await request({ method: "POST", url: `${baseUrl}${path}`, data: { ...(slice === "portfolios" ? {} : { maxResults: PAGE }), ...(nextToken ? { nextToken } : {}) },
+            const response = await request({ method: "POST", url: `${baseUrl}${path}`, data: { ...(slice === "portfolios" ? {} : { maxResults: PAGE }),
+                // Ad Blackout Diagnostics asks for extended data; without it the serving fields would be blank on both sides.
+                ...(slice === "SB.ads" ? { includeExtendedDataFields: true } : {}), ...(nextToken ? { nextToken } : {}) },
                 headers: { ...headers, "Content-Type": media, Accept: accept || media } });
             const page = response?.data?.[list];
             if (!Array.isArray(page)) throw new Error(`${path} returned no ${list} array`);
