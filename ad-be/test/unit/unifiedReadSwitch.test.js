@@ -462,6 +462,22 @@ test("SP campaigns: an audience adjustment that cannot be mapped exactly stops t
     assert.deepEqual(legacyWrites.map(([m, ops]) => [m, ops.length]), [["campaigns", 1], ["placements", 5]]);
 });
 
+test("regression: a Unified page with an audience ID rounded by JSON parsing stops the SP campaign sync; nothing is written (reviewer finding)", async () => {
+    // The page as axios hands it over: the response text parsed with JSON.parse, which rounds 9007199254740993.
+    const text = '{"campaigns":[{"campaignId":"82","name":"c","state":"ENABLED","startDateTime":"2026-03-01T00:00:00Z",'
+        + '"budgets":' + JSON.stringify(daily(1)) + ',"optimizations":{"bidSettings":{"bidStrategy":"MANUAL","bidAdjustments":'
+        + '{"audienceBidAdjustments":[{"audienceId":"5","percentage":10},{"audienceId":9007199254740993,"percentage":20}]}}}}]}';
+    const unifiedPages = [JSON.parse(text)];
+    const amazon = fakeAmazon({ campaigns: unifiedPages });
+    await assert.rejects(sw.createUnifiedPager({ slice: "SP.campaigns", request: amazon.request, baseUrl: "", headers: {} })(null),
+        /SP\.campaigns has 1 campaign\(s\) with unmappable audience bid adjustments: 82/);
+    const v3 = [{ campaignId: "82", name: "c", state: "ENABLED", startDate: "2026-03-01", budget: { budget: 1, budgetType: "DAILY" }, targetingType: "MANUAL",
+        dynamicBidding: { strategy: "MANUAL", placementBidding: [] } }];
+    const writes = [];
+    await assert.rejects(runProcessSPCampaigns(ON("SP.campaigns"), { v3, unifiedPages: [JSON.parse(text)], writes }), /unmappable audience/);
+    assert.deepEqual(writes, [], "no campaign or placement write: the rounded ID 9007199254740992 is never stored");
+});
+
 test("SD product ads: listing misses resolve through the scoped legacy read; stored records match legacy and the sources are logged", async (t) => {
     const v3 = [
         { adId: 61, adGroupId: 21, campaignId: 5, state: "enabled", asin: "B000TEST61" },

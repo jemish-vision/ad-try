@@ -147,7 +147,11 @@ function rowCheckValues(plan, account) {
     });
 }
 
-const isNumberValue = (value) => value !== null && value !== "" && typeof value !== "boolean" && typeof value !== "object" && Number.isFinite(Number(value));
+// A metric or budget value: a finite JSON number, or a plain decimal string. Number() is not used on strings,
+// because it reads "", " ", "\t", "0x1F" and "1e3" as numbers ("  " becomes 0), and the importer would then store
+// a blank budget or metric as 0.
+const NUMBER_TEXT = /^-?\d+(\.\d+)?$/;
+const isNumberValue = (value) => (typeof value === "number" && Number.isFinite(value)) || (typeof value === "string" && NUMBER_TEXT.test(value));
 
 /**
  * Write a completed v1 report to `filePath` as the v3-shaped JSON array the importers read. The field list the

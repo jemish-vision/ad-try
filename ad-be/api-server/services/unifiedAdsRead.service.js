@@ -231,15 +231,27 @@ function dateInTimeZone(dateTime, timeZone) {
  * AUDIENCE_SEGMENT entry's percentage, so dropping or reordering entries could change what it stores. Parity
  * compares that first-entry value separately.
  *
- * An entry with no audience ID, a percentage outside 0..900, or an audience ID listed twice cannot be mapped
+ * An entry with no exact audience ID (see audienceIdText), a percentage outside 0..900, or an audience ID listed twice cannot be mapped
  * faithfully. It is left out and counted in `rejected`. The sync pager refuses the whole batch, and parity reports it.
  */
+/**
+ * An audience ID exactly as Amazon sent it. The spec types it as a string, which is kept as is (no trimming or
+ * reformatting). A number is accepted only as a safe positive integer: above 2^53-1, JSON.parse has already rounded
+ * it, and String() of that number is a different ID. Anything else (unsafe or fractional numbers, blanks,
+ * surrounding whitespace, booleans, objects) is not an ID.
+ */
+function audienceIdText(value) {
+    if (typeof value === "string") return value !== "" && value === value.trim() ? value : undefined;
+    if (typeof value === "number") return Number.isSafeInteger(value) && value > 0 ? String(value) : undefined;
+    return undefined;
+}
+
 function toShopperCohortBidding(list) {
     const cohorts = [];
     let rejected = 0;
     const seen = new Set();
     for (const entry of Array.isArray(list) ? list : []) {
-        const audienceId = str(entry?.audienceId);
+        const audienceId = audienceIdText(entry?.audienceId);
         const percentage = entry?.percentage;
         if (!audienceId || seen.has(audienceId) || !Number.isInteger(percentage) || percentage < 0 || percentage > 900) {
             rejected++;
@@ -675,7 +687,7 @@ module.exports = {
     QUERY_PATH, AD_PRODUCT, LEGACY_STATES, MAX_RESULTS, MINOR_UNITS,
     buildHeaders, queryAll, maxResultsFor,
     monetaryBudget, datePart, dateInTimeZone, withoutZeroAdjustments, bidAtMinorUnit,
-    toLegacyPortfolio, toLegacyCampaign, toShopperCohortBidding, toLegacyAdGroup, toLegacyAd, toLegacyProductTarget,
+    audienceIdText, toLegacyPortfolio, toLegacyCampaign, toShopperCohortBidding, toLegacyAdGroup, toLegacyAd, toLegacyProductTarget,
     productAdIdentity, selectLegacyAds, resolveLegacyAds, matchLegacyFallback, legacySdProductAdFinder,
     sbCreativeAsins, sbCreativeSettings,
 };
