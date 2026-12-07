@@ -1,8 +1,32 @@
 # Amazon API migration: test runs and live-check list
 
-Rounds 2–11, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is commit `6aab6a6`; round 8 is commit `891cf11`; round 9 is commit `c834a17`; round 10 is commit `7dae81e`; round 11 is commits `6dffaaf`, `942a0f5`, `82dc6e1`, `6a386d5` and the docs commit after them. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
+Rounds 2–12, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is commit `6aab6a6`; round 8 is commit `891cf11`; round 9 is commit `c834a17`; round 10 is commit `7dae81e`; round 11 is commits `6dffaaf`, `942a0f5`, `82dc6e1`, `6a386d5` and `29df541`; the user's commit `44e9fea` followed; round 12 is commits `1f5e4dc`, `6de7636`, `53ba19a` and the docs commit after them. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
 
 Runtime: Node `v22.23.5`, `node:test`. Commands run from `ad-be/`.
+
+## 0000000. Round 12 (audience bidding, SD identity fallback, Reporting v1 sp-campaigns, Finance differences)
+
+Everything ran locally against mocks and synthetic fixtures. No MongoDB, no Amazon call, no deploy, no switch change: `UNIFIED_ADS_READS` empty with SD.ads `NOT_ELIGIBLE`, `ADS_REPORTING_V1_FLOWS` empty (no flow ready), Finance writer on v0 (`transactions.controller.js` unchanged), Marketing Stream untouched.
+
+**Focused command:** the round 11 command plus `test/unit/financeOrderDifferences.test.js` and `test/unit/adsReportingV1SpCampaigns.test.js`. Result: **329 tests, 329 pass, 0 fail, 0 cancelled.**
+
+| Workstream | Tests (round 11 → 12) | Mutations caught |
+|---|---|---|
+| ADS-05 Unified reads | `unifiedAdsRead` 28 → 38, `unifiedReadSwitch` 12 → 15 | 38 of 38 |
+| ADS-02 Reporting v1 | `adsReportingV1SpCampaigns` 6 (new), `adsReportRouter` 12, `adsReportingV1` 19, `adsReportImport` 8, `historicalAdsReportPhase` 28, root writer tests 17/17/39 | 21 of 21 |
+| SP-02 Finance | `financeOrderDifferences` 10 (new), `financeTransactions` 21, `financeTransactionsDiagnostics` 7, `financeV2024Adapter` 9, `financeWriterSource` 2 | 34 of 34 |
+
+**SP audience bidding (ADS-05).** Unified `audienceBidAdjustments` → legacy `shopperCohortBidding`: audience IDs as exact strings, percentage, Unified order. Verified live by the reviewer (22/22 nonzero entries, two profiles, by campaign ID, audience ID and percentage). New tests: multiple adjustments, reordered results (parity equal; the stored Audience Segment modifier compared strictly, because the sync takes the first entry), missing and repeated audience IDs (the page stops), changed percentages and out-of-range values (fail), 0 % entries kept. `audienceSegmentType` is not produced (deprecated in the legacy schema, no consumer reads it; the real `processSPCampaigns` writes identical placement rows on both paths with a legacy fixture carrying `BEHAVIOR_DYNAMIC`). The profile-time-zone date conversion from `44e9fea` is unchanged.
+
+**SD identity fallback (ADS-05).** Order: the Unified creative's own ASIN, then the scoped listing lookup, then the optional legacy read (`GET /sd/productAds` by ad ID, same profile and marketplace, refused otherwise). A legacy record is accepted only with the exact ad ID, matching campaign and ad group IDs, the same SKU and one valid ASIN. New tests: missing, stale (other campaign or ad group), conflicting (two ASINs) and SKU-mismatched records stay unmapped and the batch guard stops the page; the fallback never overrides a listing result; sync and parity give the same result and the same source counts. **Legacy dependency:** a run with `legacyFallback > 0` still reads SD v3 and is not a legacy retirement.
+
+**Reporting v1 sp-campaigns (ADS-02).** Field definitions read from Amazon's published reporting v1 docs (field library and the spCampaigns migration page), cited per field. 12 of 13 seller/vendor columns verified; ad product, grain and currency resolved with import checks; a null budget is refused. Blocked by `campaignStatus`, the account scope and the day boundary; `readyForV1()` is false for all 16 flows. Details and live checks L1–L8: [REPORTING_V1_MAPPING.md](REPORTING_V1_MAPPING.md).
+
+**Finance (SP-02).** No `ProductAdsPayment` fallback matcher: the invoice ID is the only identifier both APIs carry; the rest stays unresolved even when totals match. Order differences classified per window and over the range; explained differences still fail. Details: [FINANCE_V2024.md](FINANCE_V2024.md).
+
+Deployment suite (`npm test` command in section 2): **892 tests, 881 pass, 5 fail, 6 cancelled** (round 11: 863; the 29 new tests all pass). The 5 failing files and 6 cancelled tests are the same as the pre-migration baseline `928bc56`.
+
+`node --check` on every changed file: clean. `git diff --check` / `--cached --check`: no output. Practice Orders and Practice Finance: not in this environment.
 
 ## 000000. Round 11 (Unified reads, Reporting v1, Finance diagnostics, SB release handoff)
 
@@ -382,6 +406,12 @@ Read-only throughout. Use a read-only Mongo user, keep outputs redacted (the def
 
 ### 4.2 Unified reads (ADS-05/06/07)
 
+**Round 12 reruns** (parity script, read-only):
+
+- **SP.campaigns** on both reviewed profiles: no `shopperCohortBidding`, `audienceSegmentModifier` or `unmappedAudienceAdjustments` in `fieldDiffs`; the 22 nonzero entries match; record the `normalized.shopperCohortBidding` count. An `audienceSegmentModifier` difference means Unified orders entries differently or returns a leading 0 % entry: SP.campaigns then stays off.
+- **SD.ads** on the same profiles: `identitySources` about `{ listing: 126 }` and `{ listing: 256, legacyFallback: 8 }`, `unmapped` empty, status pass, `legacyDependency: true` on the second. Confirm `GET /sd/productAds?adIdFilter=` with `count=100` returns every requested ID, archived included.
+- **SP.ads, SP.adGroups, SB.adGroups:** unchanged.
+
 **Round 11 reruns** (in addition to the ones below):
 
 - **Page size:** SB ad groups (and SB/SD campaigns, ad groups and ads) on an account with more than 100 records: no 400, IDs agree, `onlyByState.ARCHIVED` equal on both sides.
@@ -417,6 +447,8 @@ node scripts/unified-ads-read-parity.js --config <configId> --profile <profileId
 - **Extra check:** record whether v4 `extendedData.servingStatusDetails` items are strings (as the spec says) or objects with `name` (as Ad Blackout Diagnostics reads). If they are strings, the diagnostics `rejectionReason` is always null today. That is a pre-existing defect to fix separately.
 
 ### 4.3 SP-02 Finance (comparison only; the writer stays on v0)
+
+**Round 12 checks:** per day record `orderDifferences` by class and category with `conserved` true; for the range record `range.summary.differences` and `v2024OnlyResolvedAcrossWindows.byMaturity` (any `unexplained` blocks the cutover). On the US windows of the six-day review record `pairing` (by invoice ID, without invoice ID, unpaired with `totalsMatch`, ambiguous groups, invoice IDs found only in other fields); look up each charge without an invoice ID in Seller Central, and ask Amazon whether `INVOICE_ID` is guaranteed on `ProductAdsPayment`.
 
 **Round 11 checks** (in addition to the ones below):
 
@@ -457,6 +489,7 @@ node scripts/reporting-v1-compare.js --list
 ```
 
 - **Prerequisite:** Amazon's v1 field catalogue, read and recorded in `V1_FIELDS`/`V1_FLOW_FIELDS` with documentation sources, and every requirement in `V1_RESOLVED`. Until then `readyForV1()` is false for all 16 flows, and `ADS_REPORTING_V1_FLOWS` cannot move any flow.
+- **Round 12, sp-campaigns:** live checks L1–L8 in [REPORTING_V1_MAPPING.md](REPORTING_V1_MAPPING.md) section 8 (account scope, client ID header, ad product filter literal, day boundary and ID equality, seller 7-day and vendor 14-day metric parity, value formats, `deliveryStatus` values, concurrency), then `node scripts/reporting-v1-compare.js --flow sp-campaigns --account seller|vendor --v3 <file> --v1 <file> --partial` (verified columns only; exit 3 = no differences, never a pass).
 - **Round 11 checks before the first flow** (detail in [REPORTING_V1_MAPPING.md](REPORTING_V1_MAPPING.md) section 7): the v1 ID type for campaign, ad group, ad and target and its equality with v3 (one ID above 2^53 if available); whether a COMPLETED report with no rows has empty `completedReportParts` (today refused and retried); whether `ReportPart.sizeInBytes` is the compressed size; whether `DELETED` or other out-of-enum statuses occur (today recorded FAILED); whether `warnings` appear on the chosen fields; whether the app's ads token is accepted for the chosen account ID with no scope header.
 - **Then, per flow:**
   - accounts: one seller (7-day attribution) and one vendor (14-day)
