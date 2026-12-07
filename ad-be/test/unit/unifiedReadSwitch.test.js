@@ -139,7 +139,8 @@ test("the SP ad group sync stays on legacy by default and reads Unified only whe
 // ---- the four other wired fetchers: same persisted records on both paths, over several pages ----
 
 const CONTROLLERS = path.join(__dirname, "../../api-server/controllers");
-function loadFetcher(file, fnName, endMarker, env, { legacyPages, unifiedPages, unifiedEntity, forceUnified, onUnmapped }) {
+function loadFetcher(file, fnName, endMarker, env, { legacyPages, unifiedPages, unifiedEntity, forceUnified, onUnmapped, onIdentitySources,
+    account = {}, legacyFallbackHttp, context = {} }) {
     const source = fs.readFileSync(path.join(CONTROLLERS, file), "utf8").replace(/\r\n/g, "\n");
     const a = source.indexOf(`async function ${fnName}(`);
     const b = source.indexOf(endMarker, a);
@@ -149,14 +150,17 @@ function loadFetcher(file, fnName, endMarker, env, { legacyPages, unifiedPages, 
     // forceUnified: test-only stand-in for a slice production keeps on legacy (NOT_ELIGIBLE), to check what it would store.
     const switchForTest = { ...sw,
         useUnifiedRead: (slice, consumer) => (forceUnified && Object.keys(env).length ? slice === forceUnified : sw.useUnifiedRead(slice, consumer, env)),
-        pagerForSync: (opts) => sw.pagerForSync({ ...opts, http: unified.request, retry: (fn) => fn(), ...(onUnmapped ? { onUnmapped } : {}) }) };
+        pagerForSync: (opts) => sw.pagerForSync({ ...opts, retry: (fn) => fn(), ...(onUnmapped ? { onUnmapped } : {}), ...(onIdentitySources ? { onIdentitySources } : {}),
+            // The SD legacy fallback goes through the same Amazon client as the Unified read.
+            http: (req) => (legacyFallbackHttp && /\/sd\/productAds\?/.test(req.url) ? legacyFallbackHttp(req) : unified.request(req)) }) };
     const ctx = {
         process: { env: { BATCH: "2" } }, Number, String, Object, Array,
         unifiedReadSwitch: switchForTest,
-        getProfile: async () => ({ amazonUrl: "https://ads.example" }),
+        getProfile: async () => ({ amazonUrl: "https://ads.example", ...account }),
         retryWithBackoff: (fn) => fn(),
         amazonAxios: async (req) => { legacyCalls.push(req); return { status: 200, data: legacyPages(req) }; },
         out: null,
+        ...context,
     };
     vm.runInNewContext(`${source.slice(a, b)}\nout = ${fnName};`, ctx);
     return { fetch: ctx.out, legacyCalls, unifiedCalls: unified.calls };
@@ -363,4 +367,145 @@ test("SP ad groups: persisted defaultBid matches legacy when the two differ belo
     assert.deepEqual(unifiedOut, legacyOut);
     assert.deepEqual(unifiedOut.flat().map((x) => x.defaultBid), [26.86, 5.14, 0.75]);
     assert.ok(!("unifiedBidCurrencyCode" in unifiedOut[0][0]), "parity-only fields are not stored");
+});
+
+// ---- round 12: SP audience bid adjustments and the SD identity fallback, through the real sync code ----------
+
+const moment = require("moment");
+const CONFIG_ID = "64b000000000000000000001";
+// The real campaign model, loaded without helper/common (which opens a Redis client); calcMetrics is only used in
+// document hooks, never when an update is cast.
+function campaignModel() {
+    const commonPath = require.resolve("../../api-server/helper/common");
+    const saved = require.cache[commonPath];
+    require.cache[commonPath] = { id: commonPath, filename: commonPath, loaded: true, exports: { calcMetrics: () => ({}) } };
+    try { return require("../../api-server/models/campaign.model"); } finally {
+        if (saved) require.cache[commonPath] = saved; else delete require.cache[commonPath];
+    }
+}
+const daily = (v) => [{ recurrenceTimePeriod: "DAILY", budgetValue: { monetaryBudgetValue: { monetaryBudget: { value: v, currencyCode: "USD" } } } }];
+// processSPCampaigs (and fetchSPCampaignPage) with Amazon, rules and the database mocked; returns what it would write.
+async function runProcessSPCampaigns(env, { v3, unifiedPages, writes = [] }) {
+    const ctx = {
+        moment,
+        autoAssignCampaignToAllRuleTypes: async () => {},
+        budgetRulesSchema: "budgetRules", targetingRuleSchema: "targetingRules", placementRulesSchema: "placementRules",
+        campaignsSchema: "campaigns", placementSchema: "placements",
+        parallelBulkWrite: async (model, ops) => { writes.push([model, plain(ops)]); },
+        cron_logs: () => {},
+    };
+    const spec = { legacyPages: (req) => (/budgetRecommendations/.test(req.url) ? {} : v3Pages("campaigns", v3)(req)), unifiedEntity: "campaigns", unifiedPages, context: ctx };
+    const loaded = loadFetcher("campaign.controller.js", "processSPCampaigs", "\nasync function processSBCampaigs(", env, spec);
+    await loaded.fetch({ profile: { configId: CONFIG_ID, profileId: "123", currencyCode: "USD", timezone: "UTC", name: "p", amazonUrl: "https://ads.example" },
+        checkConfigAds: { adsClientId: "client", adsAccessToken: "tok" }, dates: ["2026-05-01"] });
+    const of = (model) => writes.filter(([m]) => m === model).flatMap(([, ops]) => ops);
+    return { campaignOps: of("campaigns"), placementOps: of("placements"), loaded };
+}
+
+test("SP campaigns: audience adjustments give the sync's Audience Segment rows the legacy values; no consumer needs audienceSegmentType", async () => {
+    // Legacy SP v3 returns audienceSegmentType (sampled live: BEHAVIOR_DYNAMIC); Unified has no such field.
+    const cohort = (audienceId, percentage) => ({ shopperCohortType: "AUDIENCE_SEGMENT", percentage, audienceSegments: [{ audienceId, audienceSegmentType: "BEHAVIOR_DYNAMIC" }] });
+    const v3 = [
+        { campaignId: "71", name: "aud", state: "ENABLED", startDate: "2026-03-01", budget: { budget: 20, budgetType: "DAILY" }, targetingType: "MANUAL",
+            dynamicBidding: { strategy: "LEGACY_FOR_SALES", placementBidding: [{ placement: "PLACEMENT_TOP", percentage: 25 }],
+                shopperCohortBidding: [cohort("900719925474099312", 40), cohort("5", 15)] } },
+        { campaignId: "72", name: "plain", state: "PAUSED", startDate: "2026-03-01", budget: { budget: 5, budgetType: "DAILY" }, targetingType: "AUTO",
+            dynamicBidding: { strategy: "MANUAL", placementBidding: [] } },
+        { campaignId: "73", name: "aud2", state: "ENABLED", startDate: "2026-03-01", budget: { budget: 9, budgetType: "DAILY" }, targetingType: "MANUAL",
+            dynamicBidding: { strategy: "AUTO_FOR_SALES", placementBidding: [], shopperCohortBidding: [cohort("6", 900)] } },
+    ];
+    const uni = (campaignId, name, state, v, bidStrategy, placements, audiences, extra = {}) => ({ campaignId, name, state, startDateTime: "2026-03-01T00:00:00Z",
+        budgets: daily(v), optimizations: { bidSettings: { bidStrategy, bidAdjustments: { placementBidAdjustments: placements,
+            ...(audiences ? { audienceBidAdjustments: audiences } : {}) } } }, ...extra });
+    const unifiedPages = [
+        { campaigns: [uni("71", "aud", "ENABLED", 20, "SALES_DOWN_ONLY", [{ placement: "TOP_OF_SEARCH", percentage: 25 }, { placement: "PRODUCT_PAGE", percentage: 0 }],
+            [{ audienceId: "900719925474099312", percentage: 40 }, { audienceId: "5", percentage: 15 }]),
+        uni("72", "plain", "PAUSED", 5, "MANUAL", [], undefined, { autoCreationSettings: { autoCreateTargets: true } })], nextToken: "u1" },
+        { campaigns: [uni("73", "aud2", "ENABLED", 9, "SALES_UP_AND_DOWN", [], [{ audienceId: "6", percentage: 900 }])] },
+    ];
+    const legacy = await runProcessSPCampaigns({}, { v3, unifiedPages });
+    const on = await runProcessSPCampaigns(ON("SP.campaigns"), { v3, unifiedPages });
+    assert.equal(legacy.loaded.unifiedCalls.length, 0);
+    assert.ok(on.loaded.legacyCalls.every((c) => /budgetRecommendations/.test(c.url)), "switched: campaigns come from Unified only");
+    // Every placement row the sync writes, including the Audience Segment modifier, is identical.
+    assert.equal(on.placementOps.length, 15);
+    assert.deepEqual(on.placementOps, legacy.placementOps);
+    const audienceRow = (ops, id) => ops.find((o) => o.updateOne.filter.campaignId === id && o.updateOne.filter.placement === "Audience Segment").updateOne.update.$set;
+    assert.deepEqual(["71", "72", "73"].map((id) => [audienceRow(on.placementOps, id).placementModifier, audienceRow(on.placementOps, id).isAudience]),
+        [[40, true], [0, true], [900, true]]);
+    // The raw campaign updates differ only by the deprecated audienceSegmentType Unified does not carry ...
+    const withoutType = (ops) => JSON.parse(JSON.stringify(ops, (k, v) => (k === "audienceSegmentType" ? undefined : v)));
+    assert.notDeepEqual(on.campaignOps, legacy.campaignOps);
+    assert.deepEqual(on.campaignOps, withoutType(legacy.campaignOps));
+    // ... and the campaign model has no dynamicBidding path, so what is stored is identical (strict schema drops it).
+    const Campaign = campaignModel();
+    const cast = (ops) => ops.map((o) => { const q = Campaign.updateOne(o.updateOne.filter, o.updateOne.update); return JSON.stringify(q._castUpdate(q._update)); });
+    assert.deepEqual(cast(on.campaignOps), cast(legacy.campaignOps));
+    assert.ok(cast(on.campaignOps).every((u) => !u.includes("dynamicBidding")));
+});
+
+test("SP campaigns: an audience adjustment that cannot be mapped exactly stops the sync page; nothing is written", async () => {
+    const amazon = fakeAmazon({ campaigns: [{ campaigns: [{ campaignId: "81", name: "c", state: "ENABLED", startDateTime: "2026-03-01T00:00:00Z", budgets: daily(1),
+        optimizations: { bidSettings: { bidStrategy: "MANUAL", bidAdjustments: { audienceBidAdjustments: [{ audienceId: "1", percentage: 10 }, { percentage: 20 }] } } } }] }] });
+    await assert.rejects(sw.createUnifiedPager({ slice: "SP.campaigns", request: amazon.request, baseUrl: "", headers: {} })(null),
+        /SP\.campaigns has 1 campaign\(s\) with unmappable audience bid adjustments: 81/);
+    const v3 = [{ campaignId: "81", name: "c", state: "ENABLED", startDate: "2026-03-01", budget: { budget: 1, budgetType: "DAILY" }, targetingType: "MANUAL",
+        dynamicBidding: { strategy: "MANUAL", placementBidding: [] } }];
+    const unifiedPages = [{ campaigns: [{ campaignId: "81", name: "c", state: "ENABLED", startDateTime: "2026-03-01T00:00:00Z", budgets: daily(1),
+        optimizations: { bidSettings: { bidStrategy: "MANUAL", bidAdjustments: { audienceBidAdjustments: [{ audienceId: "1", percentage: 1000 }] } } } }] }];
+    const writes = [];
+    await assert.rejects(runProcessSPCampaigns(ON("SP.campaigns"), { v3, unifiedPages, writes }), /unmappable audience/);
+    assert.deepEqual(writes, [], "no campaign or placement write");
+    // The legacy path, same account: written as usual.
+    const legacyWrites = [];
+    await runProcessSPCampaigns({}, { v3, unifiedPages, writes: legacyWrites });
+    assert.deepEqual(legacyWrites.map(([m, ops]) => [m, ops.length]), [["campaigns", 1], ["placements", 5]]);
+});
+
+test("SD product ads: listing misses resolve through the scoped legacy read; stored records match legacy and the sources are logged", async (t) => {
+    const v3 = [
+        { adId: 61, adGroupId: 21, campaignId: 5, state: "enabled", asin: "B000TEST61" },
+        { adId: 62, adGroupId: 21, campaignId: 5, state: "paused", sku: "SKU-62", asin: "B000TEST62" },
+        { adId: 63, adGroupId: 21, campaignId: 5, state: "archived", sku: "SKU-63", asin: "B000TEST63" },
+    ];
+    const legacyPages = (req) => { const start = Number(/startIndex=(\d+)/.exec(req.url)[1]); return v3.slice(start, start + 2); };
+    // Product listings for this account and marketplace know SKU-62 only.
+    const listingPath = require.resolve("../../api-server/models/productListing.model");
+    const listingQueries = [];
+    const saved = require.cache[listingPath];
+    require.cache[listingPath] = { id: listingPath, filename: listingPath, loaded: true, exports: { find: (filter, projection) => {
+        listingQueries.push(plain({ filter, projection }));
+        return { lean: async () => [{ sku: "SKU-62", asin: "B000TEST62" }] };
+    } } };
+    t.after(() => { if (saved) require.cache[listingPath] = saved; else delete require.cache[listingPath]; });
+    const fallbackCalls = [];
+    const legacyFallbackHttp = async (req) => {
+        fallbackCalls.push(req);
+        const ids = new URL(req.url).searchParams.get("adIdFilter").split(",");
+        return { status: 200, data: v3.filter((r) => ids.includes(String(r.adId))) };
+    };
+    const logs = [];
+    const info = console.info;
+    console.info = (line) => logs.push(line);
+    t.after(() => { console.info = info; });
+    const spec = { file: "productAds.controller.js", fn: "fetchSDProductAdsPage", end: "\nexports.manualListProductAdsFromAmazon", legacyPages, unifiedEntity: "ads",
+        forceUnified: "SD.ads", account: { marketplaceStringId: "MKT1" }, legacyFallbackHttp,
+        unifiedPages: [{ ads: [
+            sdAd("61", "ENABLED", [{ productIdType: "ASIN", productId: "B000TEST61" }]),
+            sdAd("62", "PAUSED", [{ productIdType: "SKU", productId: "SKU-62" }]),
+            sdAd("63", "ARCHIVED", [{ productIdType: "SKU", productId: "SKU-63" }]),
+        ] }] };
+    const legacyOut = plain(await drainIndex(await loadFetcher(spec.file, spec.fn, spec.end, {}, spec).fetch(fetchArgs), "productAds"));
+    const on = loadFetcher(spec.file, spec.fn, spec.end, ON("SD.ads"), spec);
+    const unifiedOut = plain(await drainIndex(await on.fetch(fetchArgs), "productAds"));
+    const asStored = (pages) => pages.flat().map((a) => ({ ...a, adId: Number(a.adId), adGroupId: Number(a.adGroupId), campaignId: Number(a.campaignId) }));
+    assert.deepEqual(asStored(unifiedOut), asStored(legacyOut));
+    assert.deepEqual(listingQueries, [{ filter: { configId: "cfg", profileId: "123", marketplaceId: "MKT1", sku: { $in: ["SKU-62", "SKU-63"] } },
+        projection: { sku: 1, asin: 1, _id: 0 } }]);
+    // One legacy call, for the one ad the listings could not resolve, with the same profile scope.
+    assert.equal(fallbackCalls.length, 1);
+    assert.equal(new URL(fallbackCalls[0].url).searchParams.get("adIdFilter"), "63");
+    assert.equal(fallbackCalls[0].headers["Amazon-Advertising-API-Scope"], "123");
+    assert.equal(fallbackCalls[0].method, "GET");
+    assert.deepEqual(logs, ['Unified SD.ads profile 123: SD identity sources {"unified":1,"listing":1,"legacyFallback":1}']);
 });

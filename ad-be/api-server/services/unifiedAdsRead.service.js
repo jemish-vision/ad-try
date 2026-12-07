@@ -214,12 +214,50 @@ function dateInTimeZone(dateTime, timeZone) {
 
 // ---- campaigns --------------------------------------------------------------------------
 
+/**
+ * Unified SP audienceBidAdjustments[] -> SP v3 dynamicBidding.shopperCohortBidding[].
+ *
+ *   shopperCohortType      "AUDIENCE_SEGMENT": the only SponsoredProductsShopperCohortType value ("the only supported
+ *                          type currently"); every Unified audience adjustment is an audience-segment adjustment.
+ *   audienceSegments       [{ audienceId }] from AudienceBidAdjustment.audienceId, kept as the exact string
+ *                          (SponsoredProductsAudienceSegment.audienceId is a string, maxItems 1).
+ *   percentage             from AudienceBidAdjustment.percentage (int32; SP v3 0..900).
+ *   audienceSegmentType    not produced. Unified has no such field, and the SP v3 spec marks it DEPRECATED ("no longer
+ *                          used and any provided value will be ignored"). No consumer reads it, and the campaign
+ *                          model has no dynamicBidding path, so the strict schema never stores it.
+ *
+ * Verification: a reviewer live check matched all 22 nonzero entries on two profiles by campaign ID, audience ID
+ * and percentage. Order is kept as Unified sends it, and 0 % entries are kept: processSPCampaigns takes the FIRST
+ * AUDIENCE_SEGMENT entry's percentage, so dropping or reordering entries could change what it stores. Parity
+ * compares that first-entry value separately.
+ *
+ * An entry with no audience ID, a percentage outside 0..900, or an audience ID listed twice cannot be mapped
+ * faithfully. It is left out and counted in `rejected`. The sync pager refuses the whole batch, and parity reports it.
+ */
+function toShopperCohortBidding(list) {
+    const cohorts = [];
+    let rejected = 0;
+    const seen = new Set();
+    for (const entry of Array.isArray(list) ? list : []) {
+        const audienceId = str(entry?.audienceId);
+        const percentage = entry?.percentage;
+        if (!audienceId || seen.has(audienceId) || !Number.isInteger(percentage) || percentage < 0 || percentage > 900) {
+            rejected++;
+            continue;
+        }
+        seen.add(audienceId);
+        cohorts.push({ shopperCohortType: "AUDIENCE_SEGMENT", percentage, audienceSegments: [{ audienceId }] });
+    }
+    return { cohorts, rejected };
+}
+
 function toLegacyCampaign(product, c, { timezone } = {}) {
     const base = { campaignId: str(c.campaignId), name: c.name, portfolioId: str(c.portfolioId), servingStatus: c.status };
     if (product === "SP") {
         const daily = monetaryBudget(c.budgets, "DAILY");
         const bidSettings = c.optimizations?.bidSettings;
         const placements = bidSettings?.bidAdjustments?.placementBidAdjustments || [];
+        const audience = toShopperCohortBidding(bidSettings?.bidAdjustments?.audienceBidAdjustments);
         return {
             ...base,
             state: c.state,
@@ -237,10 +275,11 @@ function toLegacyCampaign(product, c, { timezone } = {}) {
                     strategy: SP_BID_STRATEGY[bidSettings.bidStrategy] || bidSettings.bidStrategy,
                     placementBidding: withoutZeroAdjustments(placements)
                         .map((p) => ({ placement: SP_PLACEMENT[p.placement] || p.placement, percentage: p.percentage })),
-                    // audienceBidAdjustments -> v3 shopperCohortBidding (AUDIENCE_SEGMENT) is not mapped: no published
-                    // mapping. Parity compares shopperCohortBidding, so a campaign that uses it cannot pass.
+                    ...(audience.cohorts.length ? { shopperCohortBidding: audience.cohorts } : {}),
                 }
                 : undefined,
+            // Parity-only and pager guard; the fetcher maps fields explicitly, so this is never stored.
+            ...(audience.rejected ? { unifiedAudienceAdjustmentsRejected: audience.rejected } : {}),
         };
     }
     if (product === "SB") {
@@ -325,12 +364,18 @@ const SD_PRODUCT_SETTINGS = ["responsiveEcommerceSettings", "productVideoSetting
  *     resolvedProductId Amazon adds for a SKU (AdvertisedProducts in the ALL spec). A SKU with no ASIN, an
  *     asset-based (landing page) creative with no product, or any other ad type is not mapped.
  *
- * Returns { ok: true, sku, asin } or { ok: false, reason, outOfSlice }. Records that are not ok are never persisted.
+ * An SD SKU with no ASIN in the creative is resolved, in this order, by:
+ *   1. `asinBySku`: the caller's scoped product-listing lookup (resolveLegacyAds), then
+ *   2. `fallbackByAdId`: the scoped legacy SD product-ad read for that exact ad (matchLegacyFallback).
+ * A miss in both leaves the ad unmapped, with the fallback's reason when it ran.
+ *
+ * Returns { ok: true, sku, asin, source } or { ok: false, reason, outOfSlice }. `source` is "unified", "listing" or
+ * "legacyFallback". Records that are not ok are never persisted.
  */
-function productAdIdentity(product, ad, asinBySku) {
+function productAdIdentity(product, ad, asinBySku, fallbackByAdId) {
     if (product === "SP") {
         if (ad?.adType !== "PRODUCT_AD") return { ok: false, outOfSlice: true, reason: `AD_TYPE_${ad?.adType || "MISSING"}` };
-        return { ok: true, ...skuAndAsin(advertisedProduct(ad)) };
+        return { ok: true, ...skuAndAsin(advertisedProduct(ad)), source: "unified" };
     }
     if (product === "SD") {
         if (ad?.adType !== "COMPONENT") return { ok: false, reason: `AD_TYPE_${ad?.adType || "MISSING"}` };
@@ -342,9 +387,12 @@ function productAdIdentity(product, ad, asinBySku) {
         const p = products[0] || {};
         if (!str(p.productId) || !["ASIN", "SKU"].includes(p.productIdType)) return { ok: false, reason: "UNKNOWN_PRODUCT_ID" };
         const { sku, asin } = skuAndAsin(p);
-        const resolvedAsin = asin || (sku ? asinBySku?.get(sku) : undefined);
-        if (!resolvedAsin) return { ok: false, reason: "ASIN_NOT_DERIVABLE" };
-        return { ok: true, sku, asin: resolvedAsin };
+        if (asin) return { ok: true, sku, asin, source: "unified" };
+        const listed = sku ? asinBySku?.get(sku) : undefined;
+        if (listed) return { ok: true, sku, asin: listed, source: "listing" };
+        const fallback = sku ? fallbackByAdId?.get(str(ad.adId)) : undefined;
+        if (fallback?.asin) return { ok: true, sku, asin: fallback.asin, source: "legacyFallback" };
+        return { ok: false, reason: fallback?.reason || "ASIN_NOT_DERIVABLE" };
     }
     throw new Error(`No product ad rule for ${product}`);
 }
@@ -353,50 +401,143 @@ function productAdIdentity(product, ad, asinBySku) {
  * Map a page of Unified ads to legacy list items, keeping only what productAdIdentity accepts (SB: every ad).
  * `unmapped` counts by reason the records that look like product ads but cannot be mapped; they are flagged, not stored.
  */
-function selectLegacyAds(product, ads, asinBySku) {
+function selectLegacyAds(product, ads, asinBySku, fallbackByAdId) {
     const items = [];
     const unmapped = {};
     const unmappedIds = [];
+    const resolvedBy = { unified: 0, listing: 0, legacyFallback: 0 };
     let outOfSlice = 0;
     for (const ad of ads || []) {
         if (product === "SB") { items.push(toLegacyAd(product, ad)); continue; }
-        const identity = productAdIdentity(product, ad, asinBySku);
-        if (identity.ok) items.push(toLegacyAd(product, ad, identity));
-        else if (identity.outOfSlice) outOfSlice++;
+        const identity = productAdIdentity(product, ad, asinBySku, fallbackByAdId);
+        if (identity.ok) {
+            items.push(toLegacyAd(product, ad, identity));
+            resolvedBy[identity.source]++;
+        } else if (identity.outOfSlice) outOfSlice++;
         else {
             unmapped[identity.reason] = (unmapped[identity.reason] || 0) + 1;
             unmappedIds.push(str(ad?.adId));
         }
     }
-    return { items, outOfSlice, unmapped, unmappedIds };
+    return { items, outOfSlice, unmapped, unmappedIds, resolvedBy };
 }
 
-/** Resolve SKU-only SD creatives using listings from the caller's account and marketplace. */
-async function resolveLegacyAds(product, ads, findListings) {
-    if (product !== "SD" || !findListings) return selectLegacyAds(product, ads);
-    const skus = new Set();
-    for (const ad of ads) {
-        if (productAdIdentity(product, ad).reason !== "ASIN_NOT_DERIVABLE") continue;
-        for (const key of SD_PRODUCT_SETTINGS) {
-            const sku = ad.creative.componentCreative[key]?.products?.[0]?.productId;
-            if (typeof sku === "string" && sku) skus.add(sku);
+const ASIN_PATTERN = /^[A-Z0-9]{10}$/;
+
+// An ID read from legacy JSON is exact only as a string or a safe integer; a larger number has already been rounded.
+function exactId(value) {
+    if (typeof value === "string") return value || undefined;
+    if (typeof value === "number") return Number.isSafeInteger(value) ? String(value) : undefined;
+    return undefined;
+}
+
+/**
+ * Decide whether the legacy SD product-ad read supplies the ASIN for one unresolved Unified ad. `rows` are the
+ * legacy records the scoped read returned for that ad ID; anything else it returned is ignored. Accepted only when:
+ * every row has the exact ad ID, campaign ID and ad group ID of the Unified ad, the same SKU, and one valid ASIN.
+ * Otherwise returns the reason it was refused, and the ad stays unmapped.
+ */
+function matchLegacyFallback(ad, sku, rows) {
+    const adId = str(ad?.adId);
+    const own = (rows || []).filter((r) => exactId(r?.adId) === adId);
+    if (!own.length) {
+        return { reason: (rows || []).some((r) => r?.adId !== undefined && exactId(r.adId) === undefined)
+            ? "LEGACY_FALLBACK_ID_NOT_EXACT" : "LEGACY_FALLBACK_MISSING" };
+    }
+    if (own.some((r) => exactId(r.campaignId) !== str(ad.campaignId) || exactId(r.adGroupId) !== str(ad.adGroupId))) {
+        return { reason: "LEGACY_FALLBACK_STALE" };
+    }
+    if (own.some((r) => r.sku !== sku)) return { reason: "LEGACY_FALLBACK_SKU_MISMATCH" };
+    const asins = new Set(own.map((r) => r.asin));
+    if (asins.size > 1) return { reason: "LEGACY_FALLBACK_CONFLICT" };
+    const [asin] = asins;
+    if (typeof asin !== "string" || !ASIN_PATTERN.test(asin)) return { reason: "LEGACY_FALLBACK_INVALID_ASIN" };
+    return { asin };
+}
+
+/** SKU of an SD ad that is mapped except for its ASIN, or undefined. */
+function unresolvedSku(product, ad, asinBySku) {
+    if (productAdIdentity(product, ad, asinBySku).reason !== "ASIN_NOT_DERIVABLE") return undefined;
+    for (const key of SD_PRODUCT_SETTINGS) {
+        const sku = ad.creative.componentCreative[key]?.products?.[0]?.productId;
+        if (typeof sku === "string" && sku) return sku;
+    }
+    return undefined;
+}
+
+/**
+ * Map Unified ads with the SD identity sources, in order. Used by the sync pager and by parity, so both resolve
+ * the same records the same way.
+ *
+ *   findListings(skus) -> [{ sku, asin }]   product listings of the caller's account and marketplace (first source).
+ *   legacyFallback = { profileId, marketplaceId, find(adIds) -> legacy SD product ads }
+ *                                           the legacy GET /sd/productAds read for the same profile (second source,
+ *                                           only for ads the listings left unresolved).
+ *   scope = { profileId, marketplaceId }    the profile the Unified ads were read for. The fallback must name the same
+ *                                           profile and marketplace, or resolution stops with an error.
+ *
+ * LEGACY DEPENDENCY: an ad resolved by the fallback (resolvedBy.legacyFallback) still needs the legacy SD read. A slice
+ * that passes with legacyFallback > 0 is not a complete legacy retirement.
+ */
+async function resolveLegacyAds(product, ads, findListings, { legacyFallback, scope } = {}) {
+    if (product !== "SD") return selectLegacyAds(product, ads);
+    let asinBySku;
+    if (findListings) {
+        const skus = new Set(ads.map((ad) => unresolvedSku(product, ad)).filter(Boolean));
+        if (skus.size) {
+            asinBySku = new Map();
+            const ambiguous = new Set();
+            const requested = [...skus];
+            for (let offset = 0; offset < requested.length; offset += 500) {
+                const batch = requested.slice(offset, offset + 500);
+                const rows = await findListings(batch);
+                for (const { sku, asin } of rows) {
+                    if (!skus.has(sku) || typeof asin !== "string" || !ASIN_PATTERN.test(asin)) continue;
+                    if (asinBySku.has(sku) && asinBySku.get(sku) !== asin) ambiguous.add(sku);
+                    asinBySku.set(sku, asin);
+                }
+            }
+            for (const sku of ambiguous) asinBySku.delete(sku);
         }
     }
-    if (!skus.size) return selectLegacyAds(product, ads);
-    const asinBySku = new Map();
-    const ambiguous = new Set();
-    const requested = [...skus];
-    for (let offset = 0; offset < requested.length; offset += 500) {
-        const batch = requested.slice(offset, offset + 500);
-        const rows = await findListings(batch);
-        for (const { sku, asin } of rows) {
-            if (!skus.has(sku) || typeof asin !== "string" || !/^[A-Z0-9]{10}$/.test(asin)) continue;
-            if (asinBySku.has(sku) && asinBySku.get(sku) !== asin) ambiguous.add(sku);
-            asinBySku.set(sku, asin);
+    let fallbackByAdId;
+    if (legacyFallback) {
+        const same = (a, b) => a !== undefined && a !== null && a !== "" && String(a) === String(b);
+        if (!same(legacyFallback.profileId, scope?.profileId) || !same(legacyFallback.marketplaceId, scope?.marketplaceId)) {
+            throw new Error("SD legacy fallback is not scoped to the same profile and marketplace as the Unified read");
+        }
+        const pending = ads.map((ad) => [ad, unresolvedSku(product, ad, asinBySku)]).filter(([, sku]) => sku);
+        if (pending.length) {
+            fallbackByAdId = new Map();
+            const rows = [];
+            for (let offset = 0; offset < pending.length; offset += 100) {
+                rows.push(...(await legacyFallback.find(pending.slice(offset, offset + 100).map(([ad]) => str(ad.adId)))));
+            }
+            for (const [ad, sku] of pending) fallbackByAdId.set(str(ad.adId), matchLegacyFallback(ad, sku, rows));
         }
     }
-    for (const sku of ambiguous) asinBySku.delete(sku);
-    return selectLegacyAds(product, ads, asinBySku);
+    return selectLegacyAds(product, ads, asinBySku, fallbackByAdId);
+}
+
+/**
+ * The legacy read the SD fallback uses: GET /sd/productAds filtered to the requested ad IDs, with the same profile
+ * scope header the legacy sync sends. `request` is the caller's Ads request function; nothing is written.
+ */
+function legacySdProductAdFinder({ request, baseUrl, headers, profileId, marketplaceId, pageSize = 100 }) {
+    return {
+        profileId,
+        marketplaceId,
+        async find(adIds) {
+            const rows = [];
+            for (let startIndex = 0; ; startIndex += pageSize) {
+                const url = `${baseUrl}/sd/productAds?startIndex=${startIndex}&count=${pageSize}&adIdFilter=${adIds.map(encodeURIComponent).join(",")}`;
+                const response = await request({ method: "GET", url, headers: { ...headers, "Amazon-Advertising-API-Scope": String(profileId) } });
+                if (!Array.isArray(response?.data)) throw new Error("/sd/productAds returned no array");
+                rows.push(...response.data);
+                if (response.data.length < pageSize) return rows;
+            }
+        },
+    };
 }
 
 function toLegacyAd(product, a, knownIdentity) {
@@ -534,7 +675,7 @@ module.exports = {
     QUERY_PATH, AD_PRODUCT, LEGACY_STATES, MAX_RESULTS, MINOR_UNITS,
     buildHeaders, queryAll, maxResultsFor,
     monetaryBudget, datePart, dateInTimeZone, withoutZeroAdjustments, bidAtMinorUnit,
-    toLegacyPortfolio, toLegacyCampaign, toLegacyAdGroup, toLegacyAd, toLegacyProductTarget,
-    productAdIdentity, selectLegacyAds, resolveLegacyAds,
+    toLegacyPortfolio, toLegacyCampaign, toShopperCohortBidding, toLegacyAdGroup, toLegacyAd, toLegacyProductTarget,
+    productAdIdentity, selectLegacyAds, resolveLegacyAds, matchLegacyFallback, legacySdProductAdFinder,
     sbCreativeAsins, sbCreativeSettings,
 };

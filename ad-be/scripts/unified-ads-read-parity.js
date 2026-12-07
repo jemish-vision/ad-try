@@ -135,16 +135,23 @@ async function main() {
                     }, { projection: { sku: 1, asin: 1, _id: 0 } }).toArray();
                 } finally { await listingClient.close(); }
             } : undefined;
-            const { items, outOfSlice, unmapped } = await unifiedSliceItems({
-                request, baseUrl: profile.amazonUrl, headers: unifiedHeaders, slice, timezone: profile.timezone, findListings,
+            // Same scoped legacy fallback the sync uses for SD ads the listing lookup leaves unresolved (legacy dependency).
+            const legacyFallback = slice === "SD.ads" && profile.marketplaceStringId ? unified.legacySdProductAdFinder({
+                request, baseUrl: profile.amazonUrl, headers: legacyHeaders, profileId, marketplaceId: profile.marketplaceStringId,
+            }) : undefined;
+            const scope = { profileId, marketplaceId: profile.marketplaceStringId };
+            const { items, outOfSlice, unmapped, identitySources } = await unifiedSliceItems({
+                request, baseUrl: profile.amazonUrl, headers: unifiedHeaders, slice, timezone: profile.timezone, findListings, legacyFallback, scope,
             });
-            const result = { ...compareSlice(slice, legacy, items, { timezone: profile.timezone, unmapped }),
+            const result = { ...compareSlice(slice, legacy, items, { timezone: profile.timezone, unmapped, identitySources }),
                 outOfSlice: { legacy: legacyOutOfSlice, unified: outOfSlice } };
             results.push(result);
             console.log(`${slice.padEnd(18)} ${result.status.toUpperCase().padEnd(8)} legacy ${result.legacyCount}  unified ${result.unifiedCount}  matched ${result.matched}`
                 + `  legacy-only ${result.legacyOnly}  unified-only ${result.unifiedOnly}`
                 + (Object.keys(result.fieldDiffs).length ? `  field diffs ${JSON.stringify(result.fieldDiffs)}` : "")
                 + (Object.keys(result.unmapped).length ? `  unmapped ${JSON.stringify(result.unmapped)}` : "")
+                + (result.identitySources ? `  identity sources ${JSON.stringify(result.identitySources)}`
+                    + (result.legacyDependency ? " (LEGACY DEPENDENCY: not a legacy retirement)" : "") : "")
                 + (Object.keys(result.normalized).length ? `  equivalent ${JSON.stringify(result.normalized)}` : "")
                 + (Object.keys(result.diagnostics).length ? `  evidence ${JSON.stringify(result.diagnostics)}` : "")
                 + (legacyOutOfSlice || outOfSlice ? `  out of slice legacy ${legacyOutOfSlice} / unified ${outOfSlice}` : ""));

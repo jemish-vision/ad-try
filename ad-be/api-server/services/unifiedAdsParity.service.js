@@ -18,9 +18,18 @@ const id = (v) => (blank(v) ? undefined : String(v));
 const placements = (list) => (Array.isArray(list) && list.length
     ? list.map((p) => `${p.placement}:${Number(p.percentage)}`).sort().join("|")
     : undefined);
+// Audience adjustments as a set: type, exact audience ID string and percentage. audienceSegmentType is deliberately
+// not compared: SP v3 marks it deprecated, Unified has no such field, and no consumer reads it.
 const cohorts = (list) => (Array.isArray(list) && list.length
-    ? list.map((p) => `${p.shopperCohortType}:${Number(p.percentage)}`).sort().join("|")
+    ? list.map((p) => `${p.shopperCohortType}:${(p.audienceSegments || []).map((a) => (a?.audienceId === undefined ? "?" : String(a.audienceId))).join("+")}`
+        + `:${Number(p.percentage)}`).sort().join("|")
     : undefined);
+// The Audience Segment modifier processSPCampaigns stores: the first AUDIENCE_SEGMENT placement entry, else the first
+// AUDIENCE_SEGMENT shopper cohort entry, else 0 (`getPlacement(...) || getPlacement(...) || 0`). Order-sensitive.
+const audienceSegmentModifier = (i) => {
+    const pick = (list, key) => (Array.isArray(list) ? list.find((x) => x?.[key] === "AUDIENCE_SEGMENT")?.percentage ?? 0 : 0);
+    return pick(i?.dynamicBidding?.placementBidding, "placement") || pick(i?.dynamicBidding?.shopperCohortBidding, "shopperCohortType") || 0;
+};
 const predicates = (list) => (Array.isArray(list) && list.length
     ? list.map((e) => `${e.type}${blank(e.value) ? "" : `=${typeof e.value === "object" ? JSON.stringify(e.value) : e.value}`}`).join("|")
     : undefined);
@@ -74,8 +83,8 @@ const SLICES = {
         name: (i) => i.name, state: (i) => up(i.state),
         budgetAmount: (i) => i.budget?.amount, budgetCurrency: (i) => i.budget?.currencyCode, budgetPolicy: (i) => i.budget?.policy,
         budgetStartDate: (i) => i.budget?.startDate, budgetEndDate: (i) => i.budget?.endDate } },
-    // campaign.controller fetchSPCampaignPage stores startDate/endDate as given (YYYY-MM-DD) and the whole
-    // dynamicBidding; processSPCampaigs reads strategy, placementBidding and shopperCohortBidding from it.
+    // campaign.controller fetchSPCampaignPage passes startDate/endDate (YYYY-MM-DD) and dynamicBidding on;
+    // processSPCampaigs reads strategy, placementBidding and shopperCohortBidding from it for the placement rows.
     "SP.campaigns": { key: "campaignId", fields: {
         name: (i) => i.name, state: (i) => up(i.state),
         startDate: { read: (i) => i.startDate, diagnose: dateEvidence("unifiedStartDateTime") },
@@ -84,8 +93,12 @@ const SLICES = {
         bidStrategy: (i) => i.dynamicBidding?.strategy,
         placementBidding: { read: (i) => placements(i.dynamicBidding?.placementBidding),
             equivalent: sameWithoutZeroAdjustments(placements, (i) => i?.dynamicBidding?.placementBidding) },
+        // Set of audience ID + percentage. Order is ignored and 0 % entries are counted as `normalized`, not hidden;
+        // audienceSegmentModifier then checks strictly what the sync derives (first entry wins, so order and 0 % matter).
         shopperCohortBidding: { read: (i) => cohorts(i.dynamicBidding?.shopperCohortBidding),
             equivalent: sameWithoutZeroAdjustments(cohorts, (i) => i?.dynamicBidding?.shopperCohortBidding) },
+        audienceSegmentModifier,
+        unmappedAudienceAdjustments: (i) => i.unifiedAudienceAdjustmentsRejected,
         portfolioId: (i) => id(i.portfolioId) } },
     "SB.campaigns": { key: "campaignId", fields: {
         name: (i) => i.name, state: (i) => up(i.state), startDate: (i) => i.startDate, endDate: (i) => i.endDate,
@@ -150,7 +163,7 @@ function same(a, b) {
  * `timezone` (the profile's IANA zone) only feeds date evidence. `unmapped` is the reason count of Unified records
  * the adapter could not map (selectLegacyAds); any of them fails the slice.
  */
-function compareSlice(slice, legacyItems, unifiedItems, { examples = 5, timezone, unmapped = {} } = {}) {
+function compareSlice(slice, legacyItems, unifiedItems, { examples = 5, timezone, unmapped = {}, identitySources } = {}) {
     const spec = SLICES[slice];
     if (!spec) throw new Error(`Unknown slice: ${slice}`);
     const fields = Object.entries(spec.fields).map(([name, f]) => (typeof f === "function" ? [name, { read: f }] : [name, f]));
@@ -233,6 +246,8 @@ function compareSlice(slice, legacyItems, unifiedItems, { examples = 5, timezone
         duplicateIds: { legacy: legacy.duplicates, unified: unified.duplicates },
         fieldDiffs,
         unmapped: { ...(unmapped || {}) },
+        // Which source gave each mapped ad its identity. legacyFallback > 0: the slice still depends on the legacy read.
+        ...(identitySources ? { identitySources: { ...identitySources }, legacyDependency: identitySources.legacyFallback > 0 } : {}),
         normalized,
         diagnostics,
         examples: diffExamples,
@@ -304,7 +319,7 @@ function createReadOnlyAdsReader({ http, credentials, authUrl = "https://api.ama
  * ads eligibility rule are the ones the sync pager uses (unifiedAdsRead.service queryAll and selectLegacyAds).
  * Returns { items, outOfSlice, unmapped } where unmapped counts, by reason, records that were not mapped.
  */
-async function unifiedSliceItems({ request, baseUrl, headers, slice, timezone, findListings }) {
+async function unifiedSliceItems({ request, baseUrl, headers, slice, timezone, findListings, legacyFallback, scope }) {
     if (!SLICES[slice]) throw new Error(`Unknown slice: ${slice}`);
     const [product, entity] = slice === "portfolios" ? [null, "portfolios"] : slice.split(".");
     const query = (name) => readAdapter.queryAll({ request, baseUrl, headers, entity: name, adProduct: product && readAdapter.AD_PRODUCT[product] });
@@ -312,8 +327,9 @@ async function unifiedSliceItems({ request, baseUrl, headers, slice, timezone, f
     if (entity === "campaigns") return { items: (await query("campaigns")).map((c) => readAdapter.toLegacyCampaign(product, c, { timezone })), outOfSlice: 0, unmapped: {} };
     if (entity === "adGroups") return { items: (await query("adGroups")).map((g) => readAdapter.toLegacyAdGroup(product, g)), outOfSlice: 0, unmapped: {} };
     if (entity === "ads") {
-        const { items, outOfSlice, unmapped } = await readAdapter.resolveLegacyAds(product, await query("ads"), findListings);
-        return { items, outOfSlice, unmapped };
+        const { items, outOfSlice, unmapped, resolvedBy } = await readAdapter.resolveLegacyAds(product, await query("ads"), findListings,
+            { legacyFallback, scope });
+        return { items, outOfSlice, unmapped, identitySources: resolvedBy };
     }
     if (entity === "productTargets") {
         const mapped = (await query("targets")).map((t) => readAdapter.toLegacyProductTarget(product, t));
