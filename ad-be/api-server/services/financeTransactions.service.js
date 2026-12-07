@@ -10,6 +10,11 @@
  *
  * Amounts: a value Amazon did not send, or sent malformed (false, "", " 42", "1e3", ...), stays null; it is never
  * turned into 0. Both APIs go through the same strict parser (parseAmount) and need a three-letter currency code.
+ *
+ * Diagnostics never change pass/fail: v2024OnlyDiagnostics (per window), nonOrder.adjustmentClassification, and
+ * reconcileRange (coverage over several windows). Checks added with them only make a window stricter: a repeated
+ * transaction ID, and a release with its deferred original in the same window ("linked-deferral-pair").
+ * The v2024 -> v0 writer adapter lives in financeV2024Adapter.service.js.
  */
 
 const MAX_PAGES = 10_000;
@@ -105,10 +110,28 @@ function identifiers(list, nameKey, valueKey) {
     return result;
 }
 
+const parseDate = (value) => (value ? new Date(value) : null);
+
+/**
+ * The DeferredContext of a transaction (or of one of its items): the deferral policy (B2B, DD7, ...) and the
+ * maturity (release) date. Only a context typed DeferredContext, or one carrying its fields, counts.
+ */
+function deferredContextOf(tx) {
+    const contexts = [...(Array.isArray(tx.contexts) ? tx.contexts : []), ...(tx.items || []).flatMap((item) => (Array.isArray(item?.contexts) ? item.contexts : []))];
+    const context = contexts.find((c) => c && typeof c === "object"
+        && (c.contextType === "DeferredContext" || "maturityDate" in c || "deferralReason" in c));
+    return context ? { reason: context.deferralReason || null, maturityDate: parseDate(context.maturityDate) } : null;
+}
+
 function normalizeTransaction(tx) {
     const relatedIds = identifiers(tx.relatedIdentifiers, "relatedIdentifierName", "relatedIdentifierValue");
     const total = readMoney(tx.totalAmount);
     return {
+        // The other half of a deferral: a release names its deferred original, a deferred record its release.
+        deferredTransactionIds: relatedIds.DEFERRED_TRANSACTION_ID || [],
+        releaseTransactionIds: relatedIds.RELEASE_TRANSACTION_ID || [],
+        deferral: deferredContextOf(tx),
+        marketplaceName: tx.marketplaceDetails?.marketplaceName || null,
         transactionId: tx.transactionId || null,
         transactionType: tx.transactionType || null,
         transactionStatus: tx.transactionStatus || null,
@@ -261,8 +284,25 @@ function summarizeV0(financialEvents) {
         }
     }
     // Only the event's total value is counted, never its parts too.
-    for (const event of financialEvents.ProductAdsPaymentEventList || []) { events++; nonOrderEvent("advertising", "ProductAdsPaymentEventList", event, "transactionValue"); }
-    for (const event of financialEvents.AdjustmentEventList || []) { events++; nonOrderEvent("adjustments", "AdjustmentEventList", event, "AdjustmentAmount"); }
+    // Each event is also kept on its own (invoice, date, amount) for the candidate verification, and each
+    // adjustment with its AdjustmentType for the classification report.
+    const adsEvents = [];
+    const adjustmentEvents = [];
+    const oneEvent = (event, key, dateKey) => {
+        const problem = moneyProblem(event?.[key]);
+        return { postedDate: parseDate(event?.[dateKey]), problem,
+            amount: problem ? null : amountOf(event[key]), currencyCode: problem ? null : event[key].CurrencyCode };
+    };
+    for (const event of financialEvents.ProductAdsPaymentEventList || []) {
+        events++;
+        nonOrderEvent("advertising", "ProductAdsPaymentEventList", event, "transactionValue");
+        adsEvents.push({ ...oneEvent(event, "transactionValue", "postedDate"), invoiceId: event?.invoiceId ? String(event.invoiceId) : null });
+    }
+    for (const event of financialEvents.AdjustmentEventList || []) {
+        events++;
+        nonOrderEvent("adjustments", "AdjustmentEventList", event, "AdjustmentAmount");
+        adjustmentEvents.push({ ...oneEvent(event, "AdjustmentAmount", "PostedDate"), adjustmentType: event?.AdjustmentType || "UNKNOWN" });
+    }
     for (const event of financialEvents.SAFETReimbursementEventList || []) {
         events++;
         nonOrderEvent("safet", "SAFETReimbursementEventList", event, "ReimbursedAmount");
@@ -274,7 +314,7 @@ function summarizeV0(financialEvents) {
         .filter(([key, value]) => !V0_HANDLED.includes(key) && Array.isArray(value) && value.length)
         .map(([key, value]) => ({ eventType: key, count: value.length }));
     events += otherEventTypes.reduce((sum, entry) => sum + entry.count, 0);
-    return { orders, nonOrder, nonOrderStats, issues, safetClaims, otherEventTypes, events };
+    return { orders, nonOrder, nonOrderStats, issues, safetClaims, otherEventTypes, events, adsEvents, adjustmentEvents };
 }
 
 // ---------------------------------------------------------------- comparison
@@ -316,6 +356,97 @@ const NON_ORDER_BUCKETS = Object.freeze({
 });
 
 /**
+ * Candidate mappings: seen in a live comparison, not documented by Amazon. Off unless a map entry sets
+ * `candidate: true` (withCandidate below, or the script's --non-order-map). A candidate bucket is still compared
+ * event by event, and its verification must also pass, or the bucket is "candidate-rejected".
+ */
+const CANDIDATE_MAPPINGS = Object.freeze({
+    advertising: Object.freeze({ v2024Types: Object.freeze(["ProductAdsPayment"]), statuses: Object.freeze(["RELEASED", "DEFERRED_RELEASED"]), candidate: true }),
+});
+/** The given map with the candidate entry for `bucket` switched on. */
+function withCandidate(map, bucket) {
+    if (!CANDIDATE_MAPPINGS[bucket]) throw new Error(`No candidate mapping for ${bucket}`);
+    return { ...map, [bucket]: { ...map[bucket], ...CANDIDATE_MAPPINGS[bucket], v2024Types: [...CANDIDATE_MAPPINGS[bucket].v2024Types],
+        statuses: [...CANDIDATE_MAPPINGS[bucket].statuses] } };
+}
+
+const toSecond = (date) => (date && !Number.isNaN(date.getTime()) ? Math.floor(date.getTime() / 1000) : null);
+
+/**
+ * ProductAdsPayment against v0 ProductAdsPaymentEventList, pair by pair. The writer keys an ads row by its
+ * invoice (adInvoiceId) and stores transactionValue with Amazon's sign, so each v0 event must pair with exactly
+ * one v2024 transaction carrying the same INVOICE_ID, and each pair must agree on sign, amount to the cent,
+ * currency and posted date to the second. Counts must agree too. Accepted only when nothing fails.
+ * The output carries counts only: no invoice IDs.
+ */
+function verifyAdsCandidate(v0Events, transactions) {
+    const failures = [];
+    const v0Problems = v0Events.filter((e) => e.problem).length;
+    const v2024Problems = transactions.filter((t) => t.amountProblem || t.currencyProblem).length;
+    if (v0Problems) failures.push(`${v0Problems} v0 event(s) without a usable transactionValue`);
+    if (v2024Problems) failures.push(`${v2024Problems} v2024 transaction(s) without a usable totalAmount`);
+    if (v0Events.length !== transactions.length) failures.push(`event counts differ: v0 ${v0Events.length}, v2024 ${transactions.length}`);
+
+    const v0ByInvoice = new Map();
+    let v0WithoutInvoice = 0;
+    let v0DuplicateInvoices = 0;
+    for (const event of v0Events) {
+        if (!event.invoiceId) v0WithoutInvoice++;
+        else if (v0ByInvoice.has(event.invoiceId)) v0DuplicateInvoices++;
+        else v0ByInvoice.set(event.invoiceId, event);
+    }
+    let v2024WithoutInvoice = 0;
+    let v2024DuplicateInvoices = 0;
+    const pairs = [];
+    const used = new Set();
+    for (const tx of transactions) {
+        const invoices = tx.relatedIds.INVOICE_ID || [];
+        if (invoices.length !== 1) { v2024WithoutInvoice++; continue; }
+        if (used.has(invoices[0])) { v2024DuplicateInvoices++; continue; }
+        used.add(invoices[0]);
+        if (v0ByInvoice.has(invoices[0])) pairs.push([v0ByInvoice.get(invoices[0]), tx]);
+    }
+    if (v0WithoutInvoice || v2024WithoutInvoice) failures.push(`without exactly one invoice ID: v0 ${v0WithoutInvoice}, v2024 ${v2024WithoutInvoice}`);
+    if (v0DuplicateInvoices || v2024DuplicateInvoices) failures.push(`repeated invoice IDs: v0 ${v0DuplicateInvoices}, v2024 ${v2024DuplicateInvoices}`);
+    const unpairedV0 = v0Events.length - pairs.length;
+    const unpairedV2024 = transactions.length - pairs.length;
+    if (unpairedV0 || unpairedV2024) failures.push(`unpaired by invoice ID: v0 ${unpairedV0}, v2024 ${unpairedV2024}`);
+
+    const sign = (amount) => (amount === null ? null : Math.sign(cents(amount)));
+    const signs = { v0: {}, v2024: {}, mismatches: 0 };
+    let amountMismatches = 0;
+    let currencyMismatches = 0;
+    let dateMismatches = 0;
+    let maxDateDifferenceSeconds = 0;
+    for (const event of v0Events) tally(signs.v0, String(sign(event.amount) ?? "invalid"));
+    for (const tx of transactions) tally(signs.v2024, String(sign(tx.totalAmount) ?? "invalid"));
+    for (const [event, tx] of pairs) {
+        if (sign(event.amount) === null || sign(event.amount) !== sign(tx.totalAmount)) signs.mismatches++;
+        if (event.amount === null || tx.totalAmount === null || !sameCents(event.amount, tx.totalAmount)) amountMismatches++;
+        if (!event.currencyCode || event.currencyCode !== tx.currencyCode) currencyMismatches++;
+        const a = toSecond(event.postedDate);
+        const b = toSecond(tx.postedDate);
+        if (a === null || b === null || a !== b) dateMismatches++;
+        if (a !== null && b !== null) maxDateDifferenceSeconds = Math.max(maxDateDifferenceSeconds, Math.abs(a - b));
+    }
+    if (signs.mismatches) failures.push(`${signs.mismatches} pair(s) with a different sign`);
+    if (amountMismatches) failures.push(`${amountMismatches} pair(s) with a different amount`);
+    if (currencyMismatches) failures.push(`${currencyMismatches} pair(s) with a different currency`);
+    if (dateMismatches) failures.push(`${dateMismatches} pair(s) with a different posted date`);
+    return {
+        accepted: failures.length === 0,
+        failures,
+        counts: { v0: v0Events.length, v2024: transactions.length, paired: pairs.length, unpairedV0, unpairedV2024 },
+        signs,
+        amounts: { mismatches: amountMismatches },
+        currencies: { v0: [...new Set(v0Events.map((e) => e.currencyCode).filter(Boolean))].sort(),
+            v2024: [...new Set(transactions.map((t) => t.currencyCode).filter(Boolean))].sort(), mismatches: currencyMismatches },
+        dates: { mismatches: dateMismatches, maxDifferenceSeconds: maxDateDifferenceSeconds },
+    };
+}
+const CANDIDATE_VERIFIERS = Object.freeze({ advertising: (v0, transactions) => verifyAdsCandidate(v0.adsEvents, transactions) });
+
+/**
  * Problems that make a non-order map unusable. A v2024 transaction is assigned to a bucket only by its
  * `transactionType`, so a type listed in two buckets (or twice in one) would let one transaction satisfy two v0
  * buckets. There is no finer classifier, so such a map is refused rather than guessed at.
@@ -326,6 +457,12 @@ function nonOrderMapProblems(map) {
     for (const [bucket, spec] of Object.entries(map || {})) {
         if (spec?.aggregationEvidence !== undefined && !validEvidence(spec.aggregationEvidence)) {
             problems.push(`${bucket}.aggregationEvidence must be a non-empty string citing the documentation or reviewed sample`);
+        }
+        if (spec?.candidate !== undefined) {
+            if (typeof spec.candidate !== "boolean") problems.push(`${bucket}.candidate must be true or false`);
+            else if (spec.candidate && !CANDIDATE_VERIFIERS[bucket]) {
+                problems.push(`${bucket} cannot be a candidate: only ${Object.keys(CANDIDATE_VERIFIERS).join(", ")} has a candidate verification`);
+            }
         }
         const seen = new Set();
         for (const type of spec?.v2024Types || []) {
@@ -361,11 +498,29 @@ function compareMoney(oldNet, newNet, oldCodes = Object.keys(oldNet), newCodes =
  * Compare one posted-date window. A window with no data on either side, or a transaction without
  * an amount, makes the comparison incomplete; it never counts as a pass.
  */
-function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCKETS } = {}) {
+function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCKETS, window = null } = {}) {
     const mapProblems = nonOrderMapProblems(nonOrderMap);
     if (mapProblems.length) throw new Error(`Non-order map refused: ${mapProblems.join("; ")}.`);
     const v0 = summarizeV0(v0Events);
     const normalized = rawTransactions.map((raw) => ({ ...normalizeTransaction(raw), tokens: exactTokens(raw) }));
+
+    // The same transaction ID twice in one window (a repeated page, or a deferred record returned again after its
+    // release) would be counted twice. It fails the window; reconcileRange shows it counted once.
+    const idCounts = new Map();
+    for (const tx of normalized) if (tx.transactionId) idCounts.set(tx.transactionId, (idCounts.get(tx.transactionId) || 0) + 1);
+    const duplicateTransactionIds = [...idCounts.values()].filter((n) => n > 1).length;
+    const idsInWindow = new Set(idCounts.keys());
+    // Deferral links inside the window. Either side may name the other, so both ends are marked, and a
+    // deferred original also learns of a release that names it.
+    const linkedIds = new Set();
+    const namedAsOriginal = new Set();
+    for (const tx of normalized) {
+        tx.deferredTransactionIds.forEach((id) => namedAsOriginal.add(id));
+        for (const id of [...tx.deferredTransactionIds, ...tx.releaseTransactionIds]) {
+            if (id !== tx.transactionId && idsInWindow.has(id)) { linkedIds.add(id); linkedIds.add(tx.transactionId); }
+        }
+    }
+    const linkedInWindow = (tx) => Boolean(tx.transactionId) && linkedIds.has(tx.transactionId);
 
     const byOrder = new Map();
     const nonOrderByType = {};
@@ -378,6 +533,7 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
     let missingCurrencies = 0;
     let invalidCurrencies = 0;
     const nonOrderCounts = {}; // type -> status -> { count, currencies, eventAmounts }
+    const nonOrderTransactions = {}; // type -> normalized transactions
     for (const tx of normalized) {
         const status = tx.transactionStatus || "UNKNOWN";
         statusCounts[status] = (statusCounts[status] || 0) + 1;
@@ -390,6 +546,7 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
             const type = tx.transactionType || "UNKNOWN";
             const slot = ((nonOrderCounts[type] ||= {})[status] ||= { count: 0, currencies: new Set(), eventAmounts: [] });
             slot.count++;
+            (nonOrderTransactions[type] ||= []).push(tx);
             if (tx.currencyCode) slot.currencies.add(tx.currencyCode);
             if (tx.totalAmount !== null) slot.eventAmounts.push({ [code]: cents(tx.totalAmount) });
         }
@@ -401,7 +558,9 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
             if (b.amount === null) { if (b.amountProblem !== "invalid") entry.missing++; } else entry.sum += b.amount;
         }
         if (tx.orderId) {
-            const entry = byOrder.get(tx.orderId) || { orderId: tx.orderId, net: {}, byStatus: {}, types: {}, itemIds: new Map() };
+            const entry = byOrder.get(tx.orderId) || { orderId: tx.orderId, net: {}, byStatus: {}, types: {}, itemIds: new Map(), transactions: [], linkedPairs: 0 };
+            entry.transactions.push(tx);
+            if (linkedInWindow(tx)) entry.linkedPairs++;
             if (tx.totalAmount !== null) {
                 entry.net[code] = (entry.net[code] || 0) + tx.totalAmount;
                 entry.byStatus[status] = entry.byStatus[status] || {};
@@ -435,6 +594,10 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
             const statuses = Object.keys(fresh.byStatus);
             // Deferred and released records for one order can describe the same money twice.
             if (status === "match" && statuses.includes("DEFERRED") && statuses.some((s) => RELEASED.has(s))) status = "mixed-deferred-released";
+            // A release and its deferred original (linked by DEFERRED_TRANSACTION_ID / RELEASE_TRANSACTION_ID) in the
+            // same window: whether both carry the money is not documented, so a total that only matches with both is
+            // not accepted.
+            if (status === "match" && fresh.linkedPairs) status = "linked-deferral-pair";
         }
         // Item identity: a v0 OrderItemId counts only when the same order in v2024 carries it as a typed item identifier.
         const itemIdentity = old ? [...old.itemIds].map((id) => ({ orderItemId: id, matchedAs: fresh?.itemIds.get(id) || null })) : [];
@@ -442,7 +605,8 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
             v0Kinds: old ? Object.fromEntries(Object.entries(old.kinds).map(([k, v]) => [k, roundMap(v)])) : null,
             v2024Types: fresh ? Object.fromEntries(Object.entries(fresh.types).map(([k, v]) => [k, roundMap(v)])) : null,
             v2024ByStatus: fresh ? Object.fromEntries(Object.entries(fresh.byStatus).map(([k, v]) => [k, roundMap(v)])) : null,
-            itemIdentity });
+            itemIdentity,
+            ...(status === "v2024-only" ? { v2024Diagnostics: fresh.transactions.map((tx) => diagnoseTransaction(tx, window, idsInWindow, namedAsOriginal)) } : {}) });
     }
 
     const safetClaims = v0.safetClaims.map((claim) => {
@@ -498,7 +662,15 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
                 } else status = "coverage-unresolved";
             }
         }
+        // A candidate type must also pass its own verification; a bucket that otherwise matches is rejected.
+        let candidateVerification = null;
+        if (spec.candidate === true) {
+            const applicable = types.flatMap((type) => (nonOrderTransactions[type] || []).filter((tx) => (spec.statuses || []).includes(tx.transactionStatus || "UNKNOWN")));
+            candidateVerification = CANDIDATE_VERIFIERS[bucket](v0, applicable);
+            if (status === "match" && !candidateVerification.accepted) status = "candidate-rejected";
+        }
         return { bucket, v0Source: spec.v0Source, v2024Types: types, statuses: spec.statuses || [], status, comparedBy,
+            candidate: spec.candidate === true, candidateVerification,
             aggregationEvidence: evidence,
             v0Events: stats.events, v2024Transactions: countedTransactions,
             v0: roundMap(v0.nonOrder[bucket] || {}), v2024: roundMap(counted),
@@ -511,13 +683,37 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
         .map(([type, byStatus]) => ({ transactionType: type, transactions: Object.values(byStatus).reduce((n, s) => n + s.count, 0),
             money: roundMap(nonOrderByType[type] || {}) }));
 
+    // Adjustments by AdjustmentType. Amazon documents no 2024-06-19 type for any of them, so each stays
+    // "unresolved" unless the adjustments bucket of a reviewed map matched. Same-amount v2024 non-order
+    // transactions are listed as hints only. Output only: the bucket status decides pass/fail, as before.
+    const adjustmentsBucket = nonOrderBuckets.find((b) => b.bucket === "adjustments");
+    const adjustmentClassification = Object.values(v0.adjustmentEvents.reduce((acc, event) => {
+        const entry = acc[event.adjustmentType] ||= { adjustmentType: event.adjustmentType, events: 0, invalid: 0, net: {}, sameAmountV2024: {} };
+        entry.events++;
+        if (event.problem) { entry.invalid++; return acc; }
+        entry.net[event.currencyCode] = (entry.net[event.currencyCode] || 0) + event.amount;
+        for (const [type, list] of Object.entries(nonOrderTransactions)) {
+            const hits = list.filter((tx) => tx.currencyCode === event.currencyCode && tx.totalAmount !== null && sameCents(tx.totalAmount, event.amount)).length;
+            if (hits) entry.sameAmountV2024[type] = (entry.sameAmountV2024[type] || 0) + hits;
+        }
+        return acc;
+    }, {})).map((entry) => {
+        const covered = adjustmentsBucket?.status === "match";
+        return { ...entry, net: roundMap(entry.net), classification: covered ? "covered-by-reviewed-map" : "unresolved",
+            reason: covered ? `adjustments bucket matched as ${adjustmentsBucket.v2024Types.join(", ")}`
+                : adjustmentsBucket?.v2024Types.length ? `adjustments bucket is ${adjustmentsBucket.status}`
+                    : "Amazon documents no 2024-06-19 transaction type for this AdjustmentType" };
+    }).sort((a, b) => a.adjustmentType.localeCompare(b.adjustmentType));
+
     const allItemIds = orders.flatMap((order) => order.itemIdentity);
     const count = (status) => orders.filter((order) => order.status === status).length;
     const empty = v0.events === 0 && normalized.length === 0;
     const summary = {
         v0Events: v0.events, v0Orders: v0.orders.size, v2024Orders: byOrder.size, v2024Transactions: normalized.length,
         match: count("match"), amountDiffers: count("amount-differs"), currencyDiffers: count("currency-differs"),
-        mixedDeferredReleased: count("mixed-deferred-released"), v0Only: count("v0-only"), v2024Only: count("v2024-only"),
+        mixedDeferredReleased: count("mixed-deferred-released"), linkedDeferralPairs: count("linked-deferral-pair"),
+        v0Only: count("v0-only"), v2024Only: count("v2024-only"),
+        v2024DuplicateTransactionIds: duplicateTransactionIds,
         v2024MissingAmounts: missingAmounts,
         v2024InvalidAmounts: invalidAmounts,
         v2024MissingCurrencies: missingCurrencies,
@@ -528,18 +724,24 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
         nonOrderBucketsFailing: nonOrderBuckets.filter((b) => b.status !== "match" && b.status !== "none").map((b) => `${b.bucket}:${b.status}`),
         v2024UnexplainedNonOrderTypes: unexplainedNonOrder.map((u) => u.transactionType),
         v0UnmappedEventTypes: v0.otherEventTypes.map((e) => e.eventType),
+        candidateMappings: nonOrderBuckets.filter((b) => b.candidate)
+            .map((b) => `${b.bucket}:${b.v2024Types.join("+")}:${b.candidateVerification.accepted ? "accepted" : "rejected"}`),
+        unresolvedAdjustmentTypes: adjustmentClassification.filter((a) => a.classification === "unresolved").map((a) => a.adjustmentType),
         empty,
     };
     summary.passed = !empty && missingAmounts === 0 && invalidAmounts === 0 && missingCurrencies === 0 && invalidCurrencies === 0
+        && duplicateTransactionIds === 0
         && v0.issues.length === 0 && orders.every((order) => order.status === "match")
         && summary.safetClaimsFound === summary.safetClaims && summary.v0OrderItemIdsMatched === summary.v0OrderItemIds
         && summary.nonOrderBucketsFailing.length === 0 && unexplainedNonOrder.length === 0 && v0.otherEventTypes.length === 0;
     return {
         summary,
+        // Output only: v2024-only orders by status, type, posting window position and likely cause.
+        v2024OnlyDiagnostics: summarizeV2024OnlyDiagnostics(orders.filter((order) => order.status === "v2024-only")),
         orders,
         nonOrder: { v0: Object.fromEntries(Object.entries(v0.nonOrder).map(([k, v]) => [k, roundMap(v)])),
             v2024ByType: Object.fromEntries(Object.entries(nonOrderByType).map(([k, v]) => [k, roundMap(v)])),
-            buckets: nonOrderBuckets, unexplained: unexplainedNonOrder },
+            buckets: nonOrderBuckets, unexplained: unexplainedNonOrder, adjustmentClassification },
         safetClaims,
         v0InvalidAmounts: v0.issues,
         statusCounts,
@@ -547,6 +749,194 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
         breakdownInventory: Object.values(breakdownInventory).map((entry) => ({ ...entry, sum: round2(entry.sum) }))
             .sort((a, b) => `${a.transactionType}|${a.path}`.localeCompare(`${b.transactionType}|${b.path}`)),
     };
+}
+
+// ---------------------------------------------------------------- diagnostics (output only)
+
+const tally = (target, key) => { target[key] = (target[key] || 0) + 1; return target; };
+
+/** Where a date falls against the requested window [postedAfter, postedBefore): Amazon excludes postedBefore itself. */
+function windowPosition(date, window) {
+    if (!date) return "missing";
+    const time = date.getTime();
+    if (Number.isNaN(time)) return "invalid";
+    if (!window?.postedAfter || !window?.postedBefore) return "unknown-window";
+    if (time < Date.parse(window.postedAfter)) return "before";
+    if (time >= Date.parse(window.postedBefore)) return "after";
+    return "inside";
+}
+const linkPosition = (ids, idsInWindow) => (!ids.length ? null : ids.some((id) => idsInWindow.has(id)) ? "in-window" : "outside-window");
+
+/**
+ * One transaction of a v2024-only order: its status, type, where it was posted against the window, where its
+ * deferral matures (DeferredContext.maturityDate), whether its deferred original or its release is in the same
+ * window, and a cause label built from those facts. No identifiers are returned.
+ */
+function diagnoseTransaction(tx, window, idsInWindow, namedAsOriginal = new Set()) {
+    const status = tx.transactionStatus || "UNKNOWN";
+    const posted = windowPosition(tx.postedDate, window);
+    const maturity = tx.deferral ? windowPosition(tx.deferral.maturityDate, window) : "none";
+    const deferredOriginal = linkPosition(tx.deferredTransactionIds, idsInWindow);
+    // A release in this window that names this transaction as its deferred original counts as its release.
+    const release = tx.transactionId && namedAsOriginal.has(tx.transactionId) ? "in-window" : linkPosition(tx.releaseTransactionIds, idsInWindow);
+    const maturityLabel = { inside: "maturity-inside-window", before: "maturity-before-window", after: "maturity-after-window" }[maturity] || "no-maturity-date";
+    let cause;
+    if (posted === "unknown-window") cause = "window-not-given";
+    else if (posted !== "inside") cause = "posted-outside-requested-window";
+    else if (status === "DEFERRED") cause = `deferred:${maturityLabel}`;
+    else if (status === "DEFERRED_RELEASED") cause = `deferred-released:${maturityLabel}`;
+    else if (status === "RELEASED") {
+        cause = deferredOriginal === "outside-window" ? "released:deferred-original-outside-window"
+            : deferredOriginal === "in-window" ? "released:deferred-original-in-window" : "released:no-deferral-link";
+    } else cause = "unknown-status";
+    return { status, type: tx.transactionType || "UNKNOWN", posted, maturity, deferralReason: tx.deferral?.reason || null, deferredOriginal, release, cause };
+}
+
+function summarizeV2024OnlyDiagnostics(orders) {
+    const out = { orders: orders.length, transactions: 0, ordersByStatusSet: {}, byStatus: {}, byType: {}, byPostedPosition: {},
+        byMaturityPosition: {}, byDeferralReason: {}, byCause: {} };
+    for (const order of orders) {
+        const diagnostics = order.v2024Diagnostics || [];
+        tally(out.ordersByStatusSet, [...new Set(diagnostics.map((d) => d.status))].sort().join("+") || "none");
+        for (const d of diagnostics) {
+            out.transactions++;
+            tally(out.byStatus, d.status);
+            tally(out.byType, d.type);
+            tally(out.byPostedPosition, d.posted);
+            tally(out.byMaturityPosition, d.maturity);
+            tally(out.byDeferralReason, d.deferralReason || "none");
+            tally(out.byCause, d.cause);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- coverage across windows (output only)
+
+const STATUS_RANK = { DEFERRED: 0, RELEASED: 1, DEFERRED_RELEASED: 1 };
+const dayDiff = (later, earlier) => Math.round((Date.parse(later) - Date.parse(earlier)) / 86_400_000);
+
+/**
+ * Order coverage over a run of windows, so money that moves between windows when a deferral is released is
+ * neither counted twice nor lost. `days` = [{ reportDate, v0Events, transactions }] in date order.
+ *
+ * - A transaction ID seen in more than one window (or twice in one) is counted once, in its later state
+ *   (RELEASED / DEFERRED_RELEASED over DEFERRED); a repeat with a different amount or currency is a conflict.
+ * - A transaction without an ID cannot be deduplicated: it is counted and reported.
+ * - Each order is compared with its v0 total over the whole range, under three policies, reported apart:
+ *   "match" (every unique transaction), "match-released-only" (DEFERRED left out, as v0 is believed to
+ *   publish money only once released), "match-linked-once" (also a release and its linked deferred original of
+ *   the same amount counted once). Orders whose v2024 money is all still DEFERRED are "pending-deferred".
+ * Output only: it changes no window's pass/fail. The policies other than "match" are hypotheses to confirm.
+ */
+function reconcileRange(days) {
+    const v0Orders = new Map();
+    const seen = new Map();
+    const withoutId = [];
+    const conflicts = new Set();
+    let seenCount = 0;
+    let duplicatesCollapsed = 0;
+    const reportDates = days.map((day) => day.reportDate);
+    for (const day of days) {
+        for (const [orderId, entry] of summarizeV0(day.v0Events || {}).orders) {
+            const order = v0Orders.get(orderId) || { net: {}, days: new Set() };
+            mergeInto(order.net, entry.net);
+            order.days.add(day.reportDate);
+            v0Orders.set(orderId, order);
+        }
+        for (const raw of day.transactions || []) {
+            seenCount++;
+            const tx = { ...normalizeTransaction(raw), days: [day.reportDate], statusHistory: [] };
+            tx.statusHistory.push(tx.transactionStatus || "UNKNOWN");
+            if (!tx.transactionId) { withoutId.push(tx); continue; }
+            const prior = seen.get(tx.transactionId);
+            if (!prior) { seen.set(tx.transactionId, tx); continue; }
+            duplicatesCollapsed++;
+            const same = prior.currencyCode === tx.currencyCode && prior.totalAmount !== null && tx.totalAmount !== null && sameCents(prior.totalAmount, tx.totalAmount);
+            if (!same) conflicts.add(tx.transactionId);
+            const keep = (STATUS_RANK[tx.transactionStatus] ?? -1) > (STATUS_RANK[prior.transactionStatus] ?? -1) ? tx : prior;
+            keep.days = [...new Set([...prior.days, day.reportDate])];
+            keep.statusHistory = [...prior.statusHistory, tx.transactionStatus || "UNKNOWN"];
+            seen.set(tx.transactionId, keep);
+        }
+    }
+
+    // Deferral chains: a release and its deferred original, when both are in the range.
+    const parent = new Map([...seen.keys()].map((id) => [id, id]));
+    const root = (id) => { while (parent.get(id) !== id) id = parent.get(id); return id; };
+    for (const tx of seen.values()) {
+        for (const other of [...tx.deferredTransactionIds, ...tx.releaseTransactionIds]) {
+            if (other !== tx.transactionId && parent.has(other) && root(other) !== root(tx.transactionId)) parent.set(root(other), root(tx.transactionId));
+        }
+    }
+
+    const unique = [...seen.values(), ...withoutId];
+    const byOrder = new Map();
+    const nonOrderTypes = {};
+    let assigned = 0;
+    for (const tx of unique) {
+        assigned++;
+        if (!tx.orderId) { tally(nonOrderTypes, tx.transactionType || "UNKNOWN"); continue; }
+        if (!byOrder.has(tx.orderId)) byOrder.set(tx.orderId, []);
+        byOrder.get(tx.orderId).push(tx);
+    }
+
+    const add = (net, tx) => { if (tx.totalAmount !== null) net[tx.currencyCode || "UNKNOWN"] = (net[tx.currencyCode || "UNKNOWN"] || 0) + tx.totalAmount; return net; };
+    const orders = [];
+    for (const orderId of new Set([...v0Orders.keys(), ...byOrder.keys()])) {
+        const old = v0Orders.get(orderId);
+        const txs = byOrder.get(orderId) || [];
+        const released = txs.filter((tx) => tx.transactionStatus !== "DEFERRED");
+        const chains = new Map();
+        for (const tx of released) {
+            const key = tx.transactionId ? root(tx.transactionId) : Symbol("no-id");
+            if (!chains.has(key)) chains.set(key, []);
+            chains.get(key).push(tx);
+        }
+        const linkedOnce = {};
+        let collapsedChains = 0;
+        for (const chain of chains.values()) {
+            const same = chain.length > 1 && chain.every((tx) => tx.totalAmount !== null && tx.currencyCode === chain[0].currencyCode && sameCents(tx.totalAmount, chain[0].totalAmount));
+            if (same) { collapsedChains++; add(linkedOnce, chain[0]); } else chain.forEach((tx) => add(linkedOnce, tx));
+        }
+        const nets = { asIs: txs.reduce(add, {}), releasedOnly: released.reduce(add, {}), linkedOnce };
+        const v2024Days = [...new Set(txs.flatMap((tx) => tx.days))].sort();
+        const v0Days = old ? [...old.days].sort() : [];
+        let status;
+        if (!txs.length) status = "v0-only";
+        else if (!old) status = released.length ? "v2024-only" : "pending-deferred";
+        else if (txs.some((tx) => conflicts.has(tx.transactionId))) status = "conflict";
+        else if (compareMoney(old.net, nets.asIs) === "match") status = "match";
+        else if (compareMoney(old.net, nets.releasedOnly) === "match") status = "match-released-only";
+        else if (collapsedChains && compareMoney(old.net, nets.linkedOnce) === "match") status = "match-linked-once";
+        else status = "differs";
+        const v2024OnlyInWindows = v2024Days.filter((day) => !v0Days.includes(day));
+        orders.push({ orderId, status, v0Days, v2024Days,
+            shiftDays: v0Days.length && v2024Days.length ? dayDiff(v0Days[0], v2024Days[0]) : null,
+            v2024Statuses: [...new Set(txs.flatMap((tx) => tx.statusHistory))].sort(),
+            v0Net: old ? roundMap(old.net) : null,
+            v2024Net: { asIs: roundMap(nets.asIs), releasedOnly: roundMap(nets.releasedOnly), linkedOnce: roundMap(nets.linkedOnce) },
+            collapsedChains, v2024OnlyInWindows,
+            atRangeEdge: !status.startsWith("match") && [...v0Days, ...v2024Days].some((day) => day === reportDates[0] || day === reportDates[reportDates.length - 1]) });
+    }
+
+    const resolved = orders.filter((order) => order.status.startsWith("match") && order.v2024OnlyInWindows.length);
+    const summary = {
+        windows: days.length,
+        orders: orders.length,
+        byStatus: orders.reduce((acc, order) => tally(acc, order.status), {}),
+        // Orders that were v2024-only in some window but whose money is accounted for over the range.
+        v2024OnlyResolvedAcrossWindows: {
+            orders: resolved.length,
+            byStatusSet: resolved.reduce((acc, order) => tally(acc, order.v2024Statuses.join("+")), {}),
+            byShiftDays: resolved.reduce((acc, order) => tally(acc, String(order.shiftDays)), {}),
+        },
+        unresolvedAtRangeEdge: orders.filter((order) => order.atRangeEdge).length,
+        transactions: { seen: seenCount, unique: unique.length, duplicatesCollapsed, conflicts: conflicts.size, withoutId: withoutId.length, assigned,
+            conserved: seenCount === unique.length + duplicatesCollapsed && assigned === unique.length },
+        nonOrderTypes,
+    };
+    return { summary, orders };
 }
 
 /** Merge v0 FinancialEvents pages into one object of lists. */
@@ -563,16 +953,24 @@ function mergeV0Pages(pages) {
 // ---------------------------------------------------------------- evidence redaction
 
 /** Replaces identifiers with a stable short hash so evidence can be shared without raw order data. */
-function redactReport(report, salt) {
+function masker(salt) {
     const crypto = require("node:crypto");
-    const mask = (value) => (value === null || value === undefined ? value
+    return (value) => (value === null || value === undefined ? value
         : `#${crypto.createHash("sha256").update(`${salt}:${value}`).digest("hex").slice(0, 10)}`);
+}
+function redactReport(report, salt) {
+    const mask = masker(salt);
     return {
         ...report,
         orders: report.orders.map((order) => ({ ...order, orderId: mask(order.orderId),
             itemIdentity: order.itemIdentity.map((entry) => ({ ...entry, orderItemId: mask(entry.orderItemId) })) })),
         safetClaims: report.safetClaims.map((claim) => ({ ...claim, claimId: mask(claim.claimId) })),
     };
+}
+/** The same masking for reconcileRange output (same salt = same hashes as the day reports). */
+function redactRange(range, salt) {
+    const mask = masker(salt);
+    return { ...range, orders: range.orders.map((order) => ({ ...order, orderId: mask(order.orderId) })) };
 }
 
 // ---------------------------------------------------------------- read-only SP-API access
@@ -617,5 +1015,6 @@ function createReadOnlySpReader({ http, credentials, authUrl = "https://api.amaz
 
 module.exports = {
     fetchTransactions, normalizeTransaction, flattenBreakdowns, summarizeV0, compareWindow, mergeV0Pages, exactTokens,
-    redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS, sameCents, nonOrderMapProblems, parseAmount,
+    redactReport, redactRange, createReadOnlySpReader, NON_ORDER_BUCKETS, sameCents, nonOrderMapProblems, parseAmount,
+    CANDIDATE_MAPPINGS, withCandidate, verifyAdsCandidate, reconcileRange, windowPosition, isCurrencyCode, readMoney, cents,
 };

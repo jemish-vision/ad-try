@@ -18,6 +18,18 @@
  *   Each v0 event must have its own v2024 transaction with the same amount; a different count is
  *   "coverage-unresolved". "aggregationEvidence" (optional, a non-empty string citing the documentation or reviewed
  *   sample showing that Amazon aggregates the bucket's events) lets the counts differ and compares net totals instead.
+ *   "candidate": true marks an undocumented mapping under verification (only advertising, with
+ *   { "v2024Types": ["ProductAdsPayment"], "candidate": true }): each v0 ads event must then pair with one v2024
+ *   transaction by invoice ID with the same sign, amount, currency and posted date, or the bucket is "candidate-rejected".
+ *
+ * --adapter-map adapter.json (optional): a v2024 -> v0 adapter mapping (financeV2024Adapter.service.js). Each day then
+ *   carries "adapter": how many transactions the adapter could turn into writer events, how many are deferred, and
+ *   the unresolved ones counted by reason (no IDs). Output only; nothing is written.
+ *
+ * Diagnostics (output only, never change pass/fail): each day carries v2024OnlyDiagnostics (v2024-only orders by
+ * status, type, posting window position, maturity date position and cause), nonOrder.adjustmentClassification, and
+ * the report carries "range": order coverage over all days, counting a transaction once across windows
+ * (see reconcileRange in the service and docs/migrations/FINANCE_V2024.md).
  *
  * Exit code: 0 = every window passed, 2 = differences, empty or incomplete windows, 1 = error.
  */
@@ -29,7 +41,7 @@ const axios = require("axios");
 // The MongoDB driver bundled with mongoose; no mongoose models are loaded.
 const { MongoClient, ObjectId } = require("mongoose").mongo;
 const moment = require("moment-timezone");
-const { compareWindow, fetchTransactions, mergeV0Pages, redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS, nonOrderMapProblems } = require("../api-server/services/financeTransactions.service");
+const { compareWindow, fetchTransactions, mergeV0Pages, redactReport, redactRange, reconcileRange, createReadOnlySpReader, NON_ORDER_BUCKETS, nonOrderMapProblems } = require("../api-server/services/financeTransactions.service");
 
 function loadNonOrderMap(file) {
     if (!file) return NON_ORDER_BUCKETS;
@@ -47,6 +59,10 @@ function loadNonOrderMap(file) {
             if (typeof evidence !== "string" || !evidence.trim()) throw new Error(`--non-order-map ${bucket}.aggregationEvidence must be a non-empty string citing the documentation or reviewed sample`);
             map[bucket].aggregationEvidence = evidence;
         }
+        if (Object.prototype.hasOwnProperty.call(override, "candidate")) {
+            if (typeof override.candidate !== "boolean") throw new Error(`--non-order-map ${bucket}.candidate must be true or false`);
+            map[bucket].candidate = override.candidate;
+        }
     }
     const unknown = Object.keys(given).filter((k) => !NON_ORDER_BUCKETS[k]);
     if (unknown.length) throw new Error(`--non-order-map has unknown buckets: ${unknown.join(", ")}`);
@@ -54,7 +70,17 @@ function loadNonOrderMap(file) {
     if (problems.length) throw new Error(`--non-order-map refused: ${problems.join("; ")}`);
     return map;
 }
+const { adaptTransactions, adapterMappingProblems } = require("../api-server/services/financeV2024Adapter.service");
 const { decrypt } = require("../api-server/helper/crypto.helper");
+
+function loadAdapterMap(file) {
+    if (!file) return null;
+    const mapping = JSON.parse(fs.readFileSync(file, "utf8"));
+    const problems = adapterMappingProblems(mapping);
+    if (problems.length) throw new Error(`--adapter-map refused: ${problems.join("; ")}`);
+    return mapping;
+}
+const countBy = (list, key) => list.reduce((acc, entry) => { acc[entry[key] || "none"] = (acc[entry[key] || "none"] || 0) + 1; return acc; }, {});
 
 const arg = (name, fallback = null) => {
     const index = process.argv.indexOf(`--${name}`);
@@ -120,8 +146,10 @@ async function main() {
     });
 
     const nonOrderMap = loadNonOrderMap(arg("non-order-map"));
+    const adapterMap = loadAdapterMap(arg("adapter-map"));
     const timezone = profile.timezone || "UTC";
     const days = [];
+    const rawDays = []; // in memory only, for the range reconciliation; never written out
     for (let day = moment.tz(from, timezone); day.format("YYYY-MM-DD") <= to; day.add(1, "day")) {
         const reportDate = day.format("YYYY-MM-DD");
         // The same window the production writer uses for this report date.
@@ -136,8 +164,12 @@ async function main() {
             const window = { endpoint: marketplace.endPoint, postedAfter, postedBefore };
             const v0Events = await fetchV0(reader, window);
             const transactions = await fetchTransactions({ request: reader, ...window });
-            const result = compareWindow(v0Events, transactions, { nonOrderMap });
-            days.push({ reportDate, postedAfter, postedBefore, ...result });
+            const result = compareWindow(v0Events, transactions, { nonOrderMap, window: { postedAfter, postedBefore } });
+            const adapted = adapterMap ? adaptTransactions(transactions, adapterMap) : null;
+            const adapter = adapted ? { stats: adapted.stats, unresolvedByReason: countBy(adapted.unresolved, "reason"),
+                deferredByReason: countBy(adapted.deferred, "deferralReason") } : undefined;
+            days.push({ reportDate, postedAfter, postedBefore, ...result, ...(adapter ? { adapter } : {}) });
+            rawDays.push({ reportDate, v0Events, transactions });
             const s = result.summary;
             console.log(`${reportDate}: ${s.passed ? "PASS" : s.empty ? "EMPTY" : "DIFFERENT"}  orders v0 ${s.v0Orders} / v2024 ${s.v2024Orders}`
                 + `  match ${s.match}  amount ${s.amountDiffers}  currency ${s.currencyDiffers}  deferred+released ${s.mixedDeferredReleased}`
@@ -147,7 +179,13 @@ async function main() {
                 + (s.v2024MissingCurrencies || s.v2024InvalidCurrencies ? `  currency missing ${s.v2024MissingCurrencies} invalid ${s.v2024InvalidCurrencies}` : "")
                 + (s.nonOrderBucketsFailing.length ? `  non-order ${s.nonOrderBucketsFailing.join(",")}` : "")
                 + (s.v2024UnexplainedNonOrderTypes.length ? `  unexplained v2024 ${s.v2024UnexplainedNonOrderTypes.join(",")}` : "")
-                + (s.v0UnmappedEventTypes.length ? `  unmapped v0 ${s.v0UnmappedEventTypes.join(",")}` : ""));
+                + (s.v0UnmappedEventTypes.length ? `  unmapped v0 ${s.v0UnmappedEventTypes.join(",")}` : "")
+                + (s.v2024DuplicateTransactionIds ? `  duplicate v2024 IDs ${s.v2024DuplicateTransactionIds}` : "")
+                + (s.linkedDeferralPairs ? `  linked deferral pairs ${s.linkedDeferralPairs}` : "")
+                + (s.candidateMappings.length ? `  candidates ${s.candidateMappings.join(",")}` : ""));
+            const d = result.v2024OnlyDiagnostics;
+            if (d.orders) console.log(`    v2024-only by status ${JSON.stringify(d.ordersByStatusSet)}  cause ${JSON.stringify(d.byCause)}  posted ${JSON.stringify(d.byPostedPosition)}`);
+            if (adapter) console.log(`    adapter: used ${adapter.stats.used}, deferred ${adapter.stats.deferred}, unresolved ${adapter.stats.unresolved} ${JSON.stringify(adapter.unresolvedByReason)}`);
         } catch (error) {
             const status = error?.response?.status;
             days.push({ reportDate, incomplete: `${status ? `HTTP ${status}: ` : ""}${error.message}`, summary: { passed: false } });
@@ -157,6 +195,11 @@ async function main() {
 
     const salt = crypto.randomBytes(8).toString("hex");
     const shown = days.map((day) => (day.orders && !flag("raw-ids") ? redactReport(day, salt) : day));
+    const range = reconcileRange(rawDays);
+    const r = range.summary;
+    console.log(`\nRange (${r.windows} closed windows, output only): orders ${JSON.stringify(r.byStatus)}`
+        + `  v2024-only resolved across windows ${r.v2024OnlyResolvedAcrossWindows.orders} ${JSON.stringify(r.v2024OnlyResolvedAcrossWindows.byShiftDays)} (by shift in days)`
+        + `  unresolved at range edge ${r.unresolvedAtRangeEdge}  transactions ${JSON.stringify(r.transactions)}`);
     if (flag("details")) {
         for (const day of shown.filter((d) => d.orders)) {
             for (const order of day.orders.filter((o) => o.status !== "match")) {
@@ -169,7 +212,8 @@ async function main() {
     }
     const out = arg("out", `finance-compare-${profileId}-${from}-${to}.json`);
     fs.writeFileSync(out, JSON.stringify({ profile: `#${crypto.createHash("sha256").update(`${salt}:${profileId}`).digest("hex").slice(0, 10)}`,
-        from, to, redacted: !flag("raw-ids"), generatedAt: new Date().toISOString(), days: shown }, null, 2));
+        from, to, redacted: !flag("raw-ids"), generatedAt: new Date().toISOString(), days: shown,
+        range: flag("raw-ids") ? range : redactRange(range, salt) }, null, 2));
     console.log(`\nReport written to ${out}${flag("raw-ids") ? " WITH RAW IDS: keep it local and delete it when done" : " (IDs redacted)"}.`);
     process.exitCode = days.length && days.every((d) => d.summary.passed) ? 0 : 2;
 }
