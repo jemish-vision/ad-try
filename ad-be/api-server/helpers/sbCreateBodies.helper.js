@@ -101,9 +101,39 @@ function field(obj, key) {
  * value (numbers numerically), lists of scalars as sets, lists of objects element by element (order-free), objects
  * key by key. Fields Amazon adds are ignored. Returns { differs: [paths], missing: [paths] }.
  */
+/**
+ * Placement bid adjustments, matched by placement. Amazon returns every placement it supports, filling the ones
+ * not sent with 0 (live: two sent, DETAIL_PAGE and HOME came back at 0). So: each sent placement must come back
+ * once with the same percentage; any other placement may come back only at 0; a placement listed twice, a
+ * changed or missing sent value, or an unrequested nonzero adjustment differs.
+ */
+function comparePlacements(sent, actual, path, out) {
+    if (!Array.isArray(actual)) { out.differs.push(path); return; }
+    const returned = new Map();
+    for (const entry of actual) {
+        const placement = isPlain(entry) && typeof entry.placement === "string" ? entry.placement : null;
+        const percentage = isPlain(entry) ? exactNumber(entry.percentage) : null;
+        if (placement === null || percentage === null || returned.has(placement)) { out.differs.push(path); return; }
+        returned.set(placement, percentage);
+    }
+    const requested = new Set();
+    for (const entry of sent) {
+        requested.add(entry.placement);
+        if (!returned.has(entry.placement)) out.differs.push(`${path}[${entry.placement}]`);
+        else if (returned.get(entry.placement) !== exactNumber(entry.percentage)) out.differs.push(`${path}[${entry.placement}]`);
+    }
+    for (const [placement, percentage] of returned) {
+        if (!requested.has(placement) && percentage !== 0) out.differs.push(`${path}[${placement}]`);
+    }
+}
+
 function compareSent(sent, actual, path = "", out = { differs: [], missing: [] }) {
     if (absent(sent)) return out;
     if (absent(actual)) { out.missing.push(path); return out; }
+    if (path.split(".").pop() === "bidAdjustmentsByPlacement" && Array.isArray(sent)) {
+        comparePlacements(sent, actual, path, out);
+        return out;
+    }
     if (ID_FIELDS.has(path.split(".").pop())) {
         // A returned ID that is not a valid ID (0, "0", an unsafe number) is no evidence; a valid other ID differs.
         if (idString(actual) === null) out.missing.push(path);

@@ -1,8 +1,50 @@
 # Amazon API migration: test runs and live-check list
 
-Rounds 2–9, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is commit `6aab6a6`; round 8 is commit `891cf11`; round 9 is the next commit on this branch. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
+Rounds 2–10, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is commit `6aab6a6`; round 8 is commit `891cf11`; round 9 is commit `c834a17`; round 10 is the next commit on this branch. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
 
 Runtime: Node `v22.23.5`, `node:test`. Commands run from `ad-be/`.
+
+## 00000. Round 10 (live finding: placement defaults in the readback)
+
+**Live result reported by the reviewer:** the round 9 validation passed. The readback of the created campaign returned the two placement adjustments sent plus `DETAIL_PAGE` and `HOME` at `0`. Passed into the recovery comparator, it was flagged as a conflict, so after a lost create response recovery would have refused to adopt the campaign it had just created.
+
+**Fix (`api-server/helpers/sbCreateBodies.helper.js`, `comparePlacements`):** placement adjustments are matched by placement, not compared as a list.
+
+- Every placement sent must come back once with the same percentage; missing or changed is a conflict.
+- Placements Amazon returns that were not sent are accepted only at `0`; any other value is a conflict.
+- A placement listed twice, or an entry without a placement name or an exact number, is a conflict.
+- Order does not matter. A readback without `bidding` is still missing evidence (`202`).
+
+**Fixture:** `test/fixtures/sb/campaign-readback-placement-defaults.json`, in the live shape with synthetic IDs and names. It was reconstructed from the reviewer's description, because the live readback file is outside this repository. Replace it with the redacted live readback (IDs, names and account data replaced) when it is available. The comparator checks every field sent, so the test request in `pendingCampaign` (`test/unit/sbCreateWorkflow.test.js`) must then be given the readback's name, budget, start date and placement values.
+
+Same focused command as section 0. Result: **136 tests, 136 pass, 0 fail, 0 cancelled**. `sbCreateWorkflow.test.js` has 53 tests (round 9: 49). The fake account now reads campaigns back the way Amazon did, with every placement and the unsent ones at `0`, so every campaign adoption in the suite goes through the new comparison. The default test request sends both placements.
+
+New tests:
+
+- **Reported: live-shape readback.** Two placements sent; the create response is lost; the lookup returns the fixture shape with four placements. The campaign is adopted with no second campaign create, and the workflow completes.
+- **Matched by placement.** Each case below asserts zero follow-on writes when it does not adopt:
+  - a sent placement changed (`409`), missing (`409`), or listed twice (`409`);
+  - an unsent placement nonzero (`409`), or an entry without a percentage (`409`);
+  - `bidding` missing (`202`, missing evidence);
+  - the entries reordered, or the unsent defaults omitted (`200`, adopted).
+- **One placement sent:** the other three at `0` are adopted; `OTHER` at `15` is a conflict.
+- **The fake reads back the defaults.**
+
+Mutation checks (each change restored afterwards):
+
+| Mutation | Failing tests |
+|---|---|
+| Unsent nonzero placements allowed | 2 |
+| Duplicate placements allowed | 1 |
+| Missing sent placement allowed | 1 |
+| Changed sent value allowed | 2 |
+| Generic list comparison (the round 9 behaviour) | 7 |
+
+The round 9 comparator fails the live-shape test with `409`, as reported. The round 5–8 mutation sets were re-run, and every mutation is still caught except "valid-ID check dropped from create results" (unchanged since round 8; see section 000).
+
+Deployment suite (`npm test` command in section 2): **805 tests, 794 pass, 5 fail, 6 cancelled** (round 9: 801; the 4 new SB tests). The 5 failing files and 6 cancelled tests are the same as the pre-migration baseline `928bc56`, and they remain a deployment gate (fix or waiver).
+
+`node --check` on the changed files: clean. `git diff --check` / `--cached --check`: no output. Practice Orders: not in this environment.
 
 ## 0000. Round 9 (live finding: placement adjustments)
 

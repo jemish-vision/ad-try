@@ -1,0 +1,25 @@
+{
+  "_note": "Shape of a live POST /sb/v4/campaigns/list readback (December 2026, reviewer): two placement adjustments were sent and Amazon returned both plus DETAIL_PAGE and HOME at 0. Reconstructed from the reviewer's report with synthetic values that match the test request; no account data. Replace with the redacted live readback when it is available.",
+  "campaigns": [
+    {
+      "campaignId": "89000000000001",
+      "name": "Acme SB 1",
+      "budget": 25,
+      "budgetType": "DAILY",
+      "startDate": "2026-12-10",
+      "state": "PAUSED",
+      "costType": "CPC",
+      "isMultiAdGroupsEnabled": true,
+      "bidding": {
+        "bidOptimization": false,
+        "bidAdjustmentsByPlacement": [
+          { "percentage": 25, "placement": "TOP_OF_SEARCH" },
+          { "percentage": 0, "placement": "OTHER" },
+          { "percentage": 0, "placement": "DETAIL_PAGE" },
+          { "percentage": 0, "placement": "HOME" }
+        ]
+      },
+      "extendedData": { "servingStatus": "CAMPAIGN_PAUSED" }
+    }
+  ]
+}

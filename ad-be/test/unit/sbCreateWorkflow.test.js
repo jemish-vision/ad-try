@@ -101,7 +101,10 @@ function fakeAccount({ latency = 0 } = {}) {
             if (bidding?.bidOptimization === false && !bidding.bidAdjustmentsByPlacement?.length) { // as the live API answered
                 return { status: 207, data: { campaigns: { success: [], error: [{ index: 0, errors: [{ errorType: "biddingError", errorValue: { biddingError: { message: "Bid adjustments by placement are required when bid optimization is off", reason: "INVALID_ARGUMENT" } } }] }] } } };
             }
-            const rec = { ...r.data.campaigns[0], campaignId: id(), state: "ENABLED" }; db.campaigns.push(rec);
+            // As the live API reads it back: every placement listed, the ones not sent at 0.
+            const sentAdjustments = bidding?.bidAdjustmentsByPlacement || [];
+            const adjustments = ["TOP_OF_SEARCH", "OTHER", "DETAIL_PAGE", "HOME"].map((placement) => ({ percentage: sentAdjustments.find((a) => a.placement === placement)?.percentage ?? 0, placement }));
+            const rec = { ...r.data.campaigns[0], bidding: { ...bidding, bidAdjustmentsByPlacement: adjustments }, campaignId: id(), state: "ENABLED" }; db.campaigns.push(rec);
             return { status: 207, data: { campaigns: { success: [{ index: 0, campaignId: rec.campaignId }], error: [] } } }; },
         "/sb/v4/adGroups": (r) => { const g = r.data.adGroups[0]; const rec = { adGroupId: id(), campaignId: String(g.campaignId), name: g.name, state: "ENABLED" }; db.adGroups.push(rec);
             return { status: 207, data: { adGroups: { success: [{ index: 0, adGroupId: rec.adGroupId }], error: [] } } }; },
@@ -1013,4 +1016,69 @@ test("the fake account refuses manual bidding without adjustments as the live AP
     const res = await env.account.axios({ url: "https://ads.example/sb/v4/campaigns", data: { campaigns: [{ name: "x", budget: 1, bidding: { bidOptimization: false } }] } });
     assert.equal(res.data.campaigns.error.length, 1);
     assert.equal(env.db.campaigns.length, 0);
+});
+
+// ---- live finding: Amazon reads placements back with zero-valued defaults --------------------------------------
+
+const PLACEMENT_READBACK = require("../fixtures/sb/campaign-readback-placement-defaults.json");
+// The request whose campaign the fixture is: topOfSearch 25, restOfSearch 0 (the default test request).
+async function pendingCampaign(extra = {}) {
+    const env = setup();
+    env.account.hooks["/sb/v4/campaigns"] = [async () => { throw timeout(); }]; // the response is lost; the fixture stands for what Amazon created
+    const first = await env.run(request(extra));
+    assert.deepEqual([first.statusCode, first.body.pending.step], [202, "campaign"]);
+    return env;
+}
+const readback = (mutate = (c) => c) => mutate(structuredClone(PLACEMENT_READBACK.campaigns[0]));
+
+test("regression: a campaign read back with Amazon's zero-valued placement defaults (live shape) is adopted after a lost response", async () => {
+    const env = await pendingCampaign();
+    env.db.campaigns.push(readback());
+    const res = await env.run(request());
+    assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+    assert.deepEqual([res.body.campaignId, res.body.reconciled, env.account.sent("/sb/v4/campaigns")], ["89000000000001", ["campaign"], 1]);
+    assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1]);
+});
+
+test("placement adjustments are matched by placement: changed, missing, duplicated or unrequested nonzero values stop adoption with zero follow-on writes", async () => {
+    const adj = (c) => c.bidding.bidAdjustmentsByPlacement;
+    for (const [label, mutate, status] of [
+        ["requested TOP_OF_SEARCH changed", (c) => { adj(c)[0].percentage = 30; return c; }, 409],
+        ["requested OTHER changed from 0", (c) => { adj(c)[1].percentage = 5; return c; }, 409],
+        ["requested OTHER missing", (c) => { c.bidding.bidAdjustmentsByPlacement = adj(c).filter((a) => a.placement !== "OTHER"); return c; }, 409],
+        ["unrequested HOME nonzero", (c) => { adj(c)[3].percentage = 10; return c; }, 409],
+        ["unrequested DETAIL_PAGE negative", (c) => { adj(c)[2].percentage = -10; return c; }, 409],
+        ["a placement listed twice", (c) => { adj(c).push({ percentage: 25, placement: "TOP_OF_SEARCH" }); return c; }, 409],
+        ["an entry without a percentage", (c) => { delete adj(c)[2].percentage; return c; }, 409],
+        ["no bidding in the lookup", (c) => { delete c.bidding; return c; }, 202],
+        ["adjustments in another order", (c) => { c.bidding.bidAdjustmentsByPlacement = [...adj(c)].reverse(); return c; }, 200],
+        ["unrequested placements omitted", (c) => { c.bidding.bidAdjustmentsByPlacement = adj(c).slice(0, 2); return c; }, 200],
+    ]) {
+        const env = await pendingCampaign();
+        env.db.campaigns.push(readback(mutate));
+        const res = await env.run(request());
+        assert.equal(res.statusCode, status, `${label}: ${JSON.stringify(res.body)}`);
+        assert.equal(env.account.sent("/sb/v4/campaigns"), 1, label);
+        if (status !== 200) {
+            assert.equal(env.account.sent("/sb/v4/adGroups"), 0, `${label}: zero follow-on writes`);
+            if (status === 409) assert.ok(res.body.details.differs.every((d) => d.startsWith("bidding.bidAdjustmentsByPlacement")), `${label}: ${res.body.details.differs}`);
+        }
+    }
+});
+
+test("one placement sent: Amazon's defaults for the other three (OTHER included) are accepted at 0 only", async () => {
+    const zeros = (top) => (c) => { c.bidding.bidAdjustmentsByPlacement = [{ percentage: top, placement: "TOP_OF_SEARCH" }, { percentage: 0, placement: "OTHER" }, { percentage: 0, placement: "DETAIL_PAGE" }, { percentage: 0, placement: "HOME" }]; return c; };
+    for (const [label, mutate, status] of [["defaults at 0", zeros(40), 200], ["OTHER at 15, not sent", (c) => { zeros(40)(c); c.bidding.bidAdjustmentsByPlacement[1].percentage = 15; return c; }, 409]]) {
+        const env = await pendingCampaign({ placements: { topOfSearch: "40" } });
+        env.db.campaigns.push(readback(mutate));
+        const res = await env.run(request({ placements: { topOfSearch: "40" } }));
+        assert.equal(res.statusCode, status, `${label}: ${JSON.stringify(res.body)}`);
+    }
+});
+
+test("the fake account reads placements back as the live API does, so every recovery test sees the defaults", async () => {
+    const env = setup();
+    await env.run(request({ placements: { topOfSearch: "40" } }));
+    assert.deepEqual(env.db.campaigns[0].bidding.bidAdjustmentsByPlacement, [
+        { percentage: 40, placement: "TOP_OF_SEARCH" }, { percentage: 0, placement: "OTHER" }, { percentage: 0, placement: "DETAIL_PAGE" }, { percentage: 0, placement: "HOME" }]);
 });
