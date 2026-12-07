@@ -26,7 +26,6 @@ const ELIGIBLE = Object.freeze({
     "SP.adGroups": ["adGroups.controller fetchSPAdGroupsPage"],
     "SB.adGroups": ["adGroups.controller fetchSBAdGroupsPage"],
     "SP.ads": ["productAds.controller fetchSPProductAdsPage"],
-    "SD.ads": ["productAds.controller fetchSDProductAdsPage"],
 });
 
 /** Consumers that stay on legacy whatever the setting says, and why. Kept here so the handoff can list them. */
@@ -38,6 +37,11 @@ const NOT_ELIGIBLE = Object.freeze({
     "SB.campaigns": [{ consumer: "campaign.controller fetchSBCampaignPage", reason: "reads productLocation and bidding.bidOptimization/bidOptimizationStrategy; no Unified field found" }],
     "SD.campaigns": [{ consumer: "campaign.controller fetchSDCampaignPage", reason: "reads tactic and deliveryProfile; no Unified campaign field found" }],
     "SD.adGroups": [{ consumer: "adGroups.controller fetchSDAdGroupsPage", reason: "reads bidOptimization; no confirmed Unified equivalent" }],
+    // The fetcher is wired to the pager below; moving it back to ELIGIBLE is the only change needed once the
+    // reviewer's live parity passes for the COMPONENT mapping in unifiedAdsRead.service productAdIdentity.
+    "SD.ads": [{ consumer: "productAds.controller fetchSDProductAdsPage",
+        reason: "SKU and ASIN come from the documented COMPONENT creative (responsiveEcommerceSettings/productVideoSettings products), "
+            + "not yet confirmed by live parity; a seller SKU without a resolved ASIN cannot be mapped" }],
     "SB.ads": (LEGACY_ONLY_CONSUMERS["SB.ads"] || []).map((c) => ({ consumer: c.consumer, reason: c.reason })),
     "SP.productTargets": [{ consumer: "targeting.controller fetchSPTargetsPage", reason: "also syncs KEYWORD_GROUP_SAME_AS clauses, which the Unified product-target mapping does not produce; a Unified read would leave them un-synced" }],
     "SD.productTargets": [{ consumer: "targeting.controller fetchSDTargetsPage", reason: "also syncs audience targets (views/purchases/audience), which the Unified mapping leaves out" }],
@@ -69,7 +73,7 @@ function assertRequired(slice, items) {
  * mode "token": getPage(nextToken) -> { items, nextToken } (nextToken null at the end) for the v3 POST list loops.
  * mode "index": getPage(pageIndex) -> { items } (empty past the end) for the SD startIndex loops.
  */
-function createUnifiedPager({ slice, request, baseUrl, headers, chunkSize = 100, mode = "token" }) {
+function createUnifiedPager({ slice, request, baseUrl, headers, chunkSize = 100, mode = "token", onUnmapped = () => {} }) {
     const spec = SLICE[slice];
     if (!spec) throw new Error(`No Unified pager for slice ${slice}`);
     const size = Math.max(1, Number(chunkSize) || 100);
@@ -77,9 +81,16 @@ function createUnifiedPager({ slice, request, baseUrl, headers, chunkSize = 100,
     async function load() {
         if (all) return all;
         const raw = await unified.queryAll({ request, baseUrl, headers, entity: spec.entity, adProduct: unified.AD_PRODUCT[spec.product] });
-        const mapped = spec.entity === "campaigns" ? raw.map((r) => unified.toLegacyCampaign(spec.product, r))
-            : spec.entity === "adGroups" ? raw.map((r) => unified.toLegacyAdGroup(spec.product, r))
-                : raw.map((r) => unified.toLegacyAd(spec.product, r));
+        let mapped;
+        if (spec.entity === "campaigns") mapped = raw.map((r) => unified.toLegacyCampaign(spec.product, r));
+        else if (spec.entity === "adGroups") mapped = raw.map((r) => unified.toLegacyAdGroup(spec.product, r));
+        else {
+            // Same eligibility rule as parity: only ads that stand in for a legacy product ad are kept. Ads that look
+            // like product ads but cannot be mapped (e.g. no ASIN) are reported and left out, never stored half-empty.
+            const selected = unified.selectLegacyAds(spec.product, raw);
+            if (selected.unmappedIds.length) onUnmapped({ slice, unmapped: selected.unmapped, adIds: selected.unmappedIds });
+            mapped = selected.items;
+        }
         assertRequired(slice, mapped);
         const seen = new Set();
         for (const item of mapped) {
@@ -109,10 +120,12 @@ function createUnifiedPager({ slice, request, baseUrl, headers, chunkSize = 100,
 
 /** Pager wired to the app's Amazon HTTP client, for use inside the legacy fetchers. */
 function pagerForSync({ slice, amazonUrl, clientId, accessToken, profileId, configId, chunkSize, mode,
-    http = require("./amazonAxios"), retry = require("./retryHelper").retryWithBackoff }) {
+    http = require("./amazonAxios"), retry = require("./retryHelper").retryWithBackoff,
+    onUnmapped = ({ unmapped, adIds }) => console.warn(`Unified ${slice} profile ${profileId}: ${adIds.length} ad(s) not mapped and not stored`
+        + ` ${JSON.stringify(unmapped)} adIds ${adIds.slice(0, 20).join(",")}`) }) {
     const headers = unified.buildHeaders({ clientId, accessToken, profileId });
     const request = (options) => retry(() => http({ ...options, meta: { configId, tokenKey: "adsAccessToken", profileId } }));
-    return createUnifiedPager({ slice, request, baseUrl: amazonUrl, headers, chunkSize, mode });
+    return createUnifiedPager({ slice, request, baseUrl: amazonUrl, headers, chunkSize, mode, onUnmapped });
 }
 
 /** Wrap a pager result in the axios-like response the legacy fetcher already handles. */

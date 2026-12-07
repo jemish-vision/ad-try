@@ -27,7 +27,7 @@ const axios = require("axios");
 const { MongoClient, ObjectId } = require("mongoose").mongo;
 const { decrypt } = require("../api-server/helper/crypto.helper");
 const unified = require("../api-server/services/unifiedAdsRead.service");
-const { SLICES, compareSlice, redactSlice, inProductTargetSlice, createReadOnlyAdsReader } = require("../api-server/services/unifiedAdsParity.service");
+const { SLICES, compareSlice, redactSlice, inProductTargetSlice, createReadOnlyAdsReader, unifiedSliceItems } = require("../api-server/services/unifiedAdsParity.service");
 
 const arg = (name, fallback = null) => {
     const index = process.argv.indexOf(`--${name}`);
@@ -80,26 +80,6 @@ async function legacyList(request, baseUrl, headers, slice) {
     }
 }
 
-async function unifiedList(request, baseUrl, headers, slice) {
-    const [product, entity] = slice === "portfolios" ? [null, "portfolios"] : slice.split(".");
-    const query = (name) => unified.queryAll({ request, baseUrl, headers, entity: name, adProduct: product && unified.AD_PRODUCT[product] });
-    if (entity === "portfolios") return { items: (await query("portfolios")).map(unified.toLegacyPortfolio), outOfSlice: 0 };
-    if (entity === "campaigns") return { items: (await query("campaigns")).map((c) => unified.toLegacyCampaign(product, c)), outOfSlice: 0 };
-    if (entity === "adGroups") return { items: (await query("adGroups")).map((g) => unified.toLegacyAdGroup(product, g)), outOfSlice: 0 };
-    if (entity === "ads") {
-        const ads = await query("ads");
-        // SP/SD legacy lists hold product ads only.
-        const kept = product === "SB" ? ads : ads.filter((a) => a.adType === "PRODUCT_AD");
-        return { items: kept.map((a) => unified.toLegacyAd(product, a)), outOfSlice: ads.length - kept.length };
-    }
-    if (entity === "productTargets") {
-        const targets = await query("targets");
-        const mapped = targets.map((t) => unified.toLegacyProductTarget(product, t));
-        return { items: mapped.filter(Boolean), outOfSlice: mapped.filter((m) => !m).length };
-    }
-    throw new Error(`Unknown slice: ${slice}`);
-}
-
 async function main() {
     const configId = arg("config");
     const profileId = Number(arg("profile"));
@@ -116,7 +96,7 @@ async function main() {
     let profile, config;
     try {
         const db = client.db();
-        profile = await db.collection("profiles").findOne({ configId: new ObjectId(configId), profileId }, { projection: { amazonUrl: 1 } });
+        profile = await db.collection("profiles").findOne({ configId: new ObjectId(configId), profileId }, { projection: { amazonUrl: 1, timezone: 1 } });
         config = await db.collection("configs").findOne({ _id: new ObjectId(configId) }, { projection: { adsClientId: 1, adsClientSeceret: 1, adsRefressToken: 1, isActive: 1 } });
     } finally {
         await client.close();
@@ -146,12 +126,17 @@ async function main() {
                 legacyOutOfSlice = legacy.length - kept.length;
                 legacy = kept;
             }
-            const { items, outOfSlice } = await unifiedList(request, profile.amazonUrl, unifiedHeaders, slice);
-            const result = { ...compareSlice(slice, legacy, items), outOfSlice: { legacy: legacyOutOfSlice, unified: outOfSlice } };
+            // Same query (per-product page size) and ads eligibility rule as the sync pager.
+            const { items, outOfSlice, unmapped } = await unifiedSliceItems({ request, baseUrl: profile.amazonUrl, headers: unifiedHeaders, slice });
+            const result = { ...compareSlice(slice, legacy, items, { timezone: profile.timezone, unmapped }),
+                outOfSlice: { legacy: legacyOutOfSlice, unified: outOfSlice } };
             results.push(result);
             console.log(`${slice.padEnd(18)} ${result.status.toUpperCase().padEnd(8)} legacy ${result.legacyCount}  unified ${result.unifiedCount}  matched ${result.matched}`
                 + `  legacy-only ${result.legacyOnly}  unified-only ${result.unifiedOnly}`
                 + (Object.keys(result.fieldDiffs).length ? `  field diffs ${JSON.stringify(result.fieldDiffs)}` : "")
+                + (Object.keys(result.unmapped).length ? `  unmapped ${JSON.stringify(result.unmapped)}` : "")
+                + (Object.keys(result.normalized).length ? `  equivalent ${JSON.stringify(result.normalized)}` : "")
+                + (Object.keys(result.diagnostics).length ? `  evidence ${JSON.stringify(result.diagnostics)}` : "")
                 + (legacyOutOfSlice || outOfSlice ? `  out of slice legacy ${legacyOutOfSlice} / unified ${outOfSlice}` : ""));
         } catch (error) {
             const status = error?.response?.status;

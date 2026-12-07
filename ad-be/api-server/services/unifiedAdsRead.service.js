@@ -21,7 +21,7 @@
  *   - adProductFilter is required on campaigns, ad groups, ads and targets and takes ONE product.
  *   - stateFilter takes at most 3 states (1 for portfolios). The adapter always asks for
  *     ENABLED, PAUSED and ARCHIVED explicitly so archived records are not lost to a default.
- *   - maxResults: 1..1000 (targets 1..5000). Paging by nextToken until it is absent.
+ *   - maxResults is limited per ad product (MAX_RESULTS below). Paging by nextToken until it is absent.
  *
  * Mappings marked "inferred" come from enum names, not from a published legacy-to-Unified mapping
  * table (none was reachable). Parity decides whether they hold.
@@ -38,6 +38,25 @@ const QUERY_PATH = {
 const AD_PRODUCT = { SP: "SPONSORED_PRODUCTS", SB: "SPONSORED_BRANDS", SD: "SPONSORED_DISPLAY" };
 const LEGACY_STATES = ["ENABLED", "PAUSED", "ARCHIVED"];
 const MAX_PAGES = 10_000;
+
+/**
+ * Largest maxResults each query accepts, per ad product. The ALL spec allows 1000 (targets 5000), but each
+ * ad product's own spec is narrower: AmazonAdsAPI{SP,SB,SD}Merged_prod_3p.json, {SP,SB,SD}Query{Campaign,
+ * AdGroup,Ad,Target}Request.maxResults.maximum. Sponsored Brands and Sponsored Display take at most 100
+ * campaigns, ad groups or ads per page; Sponsored Products takes 1000 of everything, targets included.
+ */
+const MAX_RESULTS = Object.freeze({
+    SPONSORED_PRODUCTS: Object.freeze({ campaigns: 1000, adGroups: 1000, ads: 1000, targets: 1000 }),
+    SPONSORED_BRANDS: Object.freeze({ campaigns: 100, adGroups: 100, ads: 100, targets: 5000 }),
+    SPONSORED_DISPLAY: Object.freeze({ campaigns: 100, adGroups: 100, ads: 100, targets: 5000 }),
+    portfolios: 1000, // QueryPortfolioRequest.maxResults.maximum (ALL spec)
+});
+
+function maxResultsFor(entity, adProduct) {
+    const limit = entity === "portfolios" ? MAX_RESULTS.portfolios : MAX_RESULTS[adProduct]?.[entity];
+    if (!limit) throw new Error(`No maxResults limit known for ${adProduct || ""} ${entity}`);
+    return limit;
+}
 
 const str = (value) => (value === undefined || value === null || value === "" ? undefined : String(value));
 const num = (value) => (value === undefined || value === null || value === "" || !Number.isFinite(Number(value)) ? undefined : Number(value));
@@ -58,12 +77,12 @@ function buildHeaders({ clientId, accessToken, profileId, accountId }) {
  * Query one entity for one ad product (or portfolios) and collect every page.
  * `request` is an axios-like function: ({ method, url, headers, data }) => { status, data }.
  */
-async function queryAll({ request, baseUrl, headers, entity, adProduct, filters = {}, states = LEGACY_STATES, maxResults = 1000, maxPages = MAX_PAGES }) {
+async function queryAll({ request, baseUrl, headers, entity, adProduct, filters = {}, states = LEGACY_STATES, maxResults, maxPages = MAX_PAGES }) {
     const path = QUERY_PATH[entity];
     if (!path) throw new Error(`Unknown Unified entity: ${entity}`);
     if (entity !== "portfolios" && !Object.values(AD_PRODUCT).includes(adProduct)) throw new Error(`Unknown ad product: ${adProduct}`);
-    const limit = entity === "targets" ? 5000 : 1000;
-    const pageSize = Math.min(Math.max(1, Number(maxResults) || 1000), limit);
+    const limit = maxResultsFor(entity, adProduct);
+    const pageSize = Math.min(Math.max(1, Number(maxResults) || limit), limit);
 
     // Portfolios accept one state per query; everything else accepts up to three.
     const stateGroups = entity === "portfolios" ? states.map((state) => [state]) : [states];
@@ -113,6 +132,39 @@ function datePart(dateTime, compact = false) {
 
 const lower = (value) => (value === undefined || value === null ? value : String(value).toLowerCase());
 
+/**
+ * Placement adjustments that change no bid. The SP sync reads a placement as
+ * `placementBidding.find((p) => p.placement === key)?.percentage ?? 0` (campaign.controller processSPCampaigs) and
+ * placement.controller falls back to 0 the same way, so a 0 % entry and a missing entry give the same
+ * placementModifier. Unified lists such 0 % defaults where SP v3 leaves them out; they are dropped from the mapped
+ * record, and parity treats a 0 % entry on either side as absent (unifiedAdsParity.service.js).
+ */
+function withoutZeroAdjustments(list) {
+    return (Array.isArray(list) ? list : []).filter((p) => !(p && Number(p.percentage) === 0));
+}
+
+/**
+ * The one bid precision rule (SP ad group defaultBid). Neither contract documents a precision: SP v3
+ * SponsoredProductsAdGroup.defaultBid and Unified SPAdGroupBid.defaultBid are both plain doubles. What the evidence
+ * supports is the currency's ISO 4217 minor unit: the live parity differences (26.86 vs 26.864, 5.14 vs 5.13999) agree
+ * at cents, and the ad group list consumer already shows $round(defaultBid, 2). So a bid is rounded half-up
+ * to the minor unit of the currency the Unified record states (SPAdGroupBid.currencyCode, required). With no currency
+ * or one not listed here the value is kept as sent, so any difference stays visible in parity.
+ * Listed: SPCurrencyCode enum, minus MXP (withdrawn peso; no current minor unit to rely on).
+ */
+const MINOR_UNITS = Object.freeze({ AED: 2, AUD: 2, BRL: 2, CAD: 2, CHF: 2, CNY: 2, DKK: 2, EGP: 2, EUR: 2, GBP: 2, INR: 2, JPY: 0,
+    MXN: 2, NGN: 2, NOK: 2, NZD: 2, PLN: 2, SAR: 2, SEK: 2, SGD: 2, TRY: 2, USD: 2, ZAR: 2 });
+
+function bidAtMinorUnit(value, currencyCode) {
+    const n = num(value);
+    if (n === undefined) return undefined;
+    const digits = MINOR_UNITS[String(currencyCode || "").toUpperCase()];
+    if (digits === undefined) return n;
+    // Shift by the decimal exponent, not by multiplying, so 1.005 rounds to 1.01 and not to 1.
+    const [mantissa, exponent] = n.toExponential(14).split("e");
+    return Number(`${Math.round(Number(`${mantissa}e${Number(exponent) + digits}`))}e-${digits}`);
+}
+
 // inferred: Unified bid strategy -> SP v3 dynamicBidding.strategy
 const SP_BID_STRATEGY = { SALES_DOWN_ONLY: "LEGACY_FOR_SALES", SALES_UP_AND_DOWN: "AUTO_FOR_SALES", MANUAL: "MANUAL", RULE_BASED: "RULE_BASED" };
 // inferred: Unified placement -> SP v3 placementBidding.placement
@@ -155,15 +207,23 @@ function toLegacyCampaign(product, c) {
         return {
             ...base,
             state: c.state,
+            // SP v3 startDate/endDate are YYYY-MM-DD and the sync stores them as given. Unified sends date-times and
+            // documents no time zone, so the date is taken as written. Converting to the marketplace time zone is
+            // not verified; parity reports start/end differences together with the raw value below.
             startDate: datePart(c.startDateTime),
             endDate: datePart(c.endDateTime),
+            unifiedStartDateTime: c.startDateTime ?? undefined,
+            unifiedEndDateTime: c.endDateTime ?? undefined,
             budget: daily ? { budget: daily.value, budgetType: "DAILY" } : undefined,
             // inferred: auto-created targets are what made a v3 campaign AUTO
             targetingType: c.autoCreationSettings?.autoCreateTargets === true ? "AUTO" : "MANUAL",
             dynamicBidding: bidSettings
                 ? {
                     strategy: SP_BID_STRATEGY[bidSettings.bidStrategy] || bidSettings.bidStrategy,
-                    placementBidding: placements.map((p) => ({ placement: SP_PLACEMENT[p.placement] || p.placement, percentage: p.percentage })),
+                    placementBidding: withoutZeroAdjustments(placements)
+                        .map((p) => ({ placement: SP_PLACEMENT[p.placement] || p.placement, percentage: p.percentage })),
+                    // audienceBidAdjustments -> v3 shopperCohortBidding (AUDIENCE_SEGMENT) is not mapped: no published
+                    // mapping. Parity compares shopperCohortBidding, so a campaign that uses it cannot pass.
                 }
                 : undefined,
         };
@@ -202,7 +262,10 @@ function toLegacyCampaign(product, c) {
 
 function toLegacyAdGroup(product, g) {
     const base = { adGroupId: str(g.adGroupId), campaignId: str(g.campaignId), name: g.name, servingStatus: g.status };
-    if (product === "SP") return { ...base, state: g.state, defaultBid: num(g.bid?.defaultBid) };
+    if (product === "SP") {
+        return { ...base, state: g.state, defaultBid: bidAtMinorUnit(g.bid?.defaultBid, g.bid?.currencyCode),
+            unifiedBidCurrencyCode: g.bid?.currencyCode };
+    }
     if (product === "SB") return { ...base, state: g.state };
     if (product === "SD") {
         return {
@@ -224,13 +287,80 @@ function advertisedProduct(ad) {
     return product || {};
 }
 
+function skuAndAsin(p) {
+    const sku = p.productIdType === "SKU" ? p.productId : p.resolvedProductIdType === "SKU" ? p.resolvedProductId : undefined;
+    const asin = p.productIdType === "ASIN" ? p.productId : p.resolvedProductIdType === "ASIN" ? p.resolvedProductId : undefined;
+    return { sku: str(sku), asin: str(asin) };
+}
+
+// SD component settings that carry the advertised product (SDComponentCreative; products is SDAdvertisedProducts[]).
+const SD_PRODUCT_SETTINGS = ["responsiveEcommerceSettings", "productVideoSettings"];
+
+/**
+ * Whether a Unified ad stands in for a legacy SP or SD product ad, and the SKU and ASIN that record carries.
+ * The one rule for the sync pager (helper/unifiedReadSwitch.js) and for parity, so both keep the same records.
+ *
+ * SP: adType PRODUCT_AD with creative.productCreative.productCreativeSettings.advertisedProduct. SPAdType also has
+ *     COMPONENT, which /sp/productAds/list does not return, so those are out of slice. Unchanged from the mapping
+ *     that passed live parity.
+ * SD: SDAdType has only COMPONENT, and SDCreative is { componentCreative } whose responsiveEcommerceSettings or
+ *     productVideoSettings list products (SDAdvertisedProducts, at most 1: { productId, productIdType ASIN|SKU }).
+ *     Legacy GET /sd/productAds returns asin for sellers and vendors and sku for sellers (SD v3 ProductAd), so a
+ *     record is kept only with exactly one advertised product and an ASIN: the product itself, or the
+ *     resolvedProductId Amazon adds for a SKU (AdvertisedProducts in the ALL spec). A SKU with no ASIN, an
+ *     asset-based (landing page) creative with no product, or any other ad type is not mapped.
+ *
+ * Returns { ok: true, sku, asin } or { ok: false, reason, outOfSlice }. Records that are not ok are never persisted.
+ */
+function productAdIdentity(product, ad) {
+    if (product === "SP") {
+        if (ad?.adType !== "PRODUCT_AD") return { ok: false, outOfSlice: true, reason: `AD_TYPE_${ad?.adType || "MISSING"}` };
+        return { ok: true, ...skuAndAsin(advertisedProduct(ad)) };
+    }
+    if (product === "SD") {
+        if (ad?.adType !== "COMPONENT") return { ok: false, reason: `AD_TYPE_${ad?.adType || "MISSING"}` };
+        const component = ad.creative?.componentCreative;
+        const settings = SD_PRODUCT_SETTINGS.map((key) => component?.[key]).filter((v) => v && typeof v === "object");
+        const products = settings.flatMap((v) => (Array.isArray(v.products) ? v.products : []));
+        if (!products.length) return { ok: false, reason: "NO_ADVERTISED_PRODUCT" };
+        if (products.length > 1) return { ok: false, reason: "MULTIPLE_ADVERTISED_PRODUCTS" };
+        const p = products[0] || {};
+        if (!str(p.productId) || !["ASIN", "SKU"].includes(p.productIdType)) return { ok: false, reason: "UNKNOWN_PRODUCT_ID" };
+        const { sku, asin } = skuAndAsin(p);
+        if (!asin) return { ok: false, reason: "ASIN_NOT_DERIVABLE" };
+        return { ok: true, sku, asin };
+    }
+    throw new Error(`No product ad rule for ${product}`);
+}
+
+/**
+ * Map a page of Unified ads to legacy list items, keeping only what productAdIdentity accepts (SB: every ad).
+ * `unmapped` counts by reason the records that look like product ads but cannot be mapped; they are flagged, not stored.
+ */
+function selectLegacyAds(product, ads) {
+    const items = [];
+    const unmapped = {};
+    const unmappedIds = [];
+    let outOfSlice = 0;
+    for (const ad of ads || []) {
+        if (product === "SB") { items.push(toLegacyAd(product, ad)); continue; }
+        const identity = productAdIdentity(product, ad);
+        if (identity.ok) items.push(toLegacyAd(product, ad));
+        else if (identity.outOfSlice) outOfSlice++;
+        else {
+            unmapped[identity.reason] = (unmapped[identity.reason] || 0) + 1;
+            unmappedIds.push(str(ad?.adId));
+        }
+    }
+    return { items, outOfSlice, unmapped, unmappedIds };
+}
+
 function toLegacyAd(product, a) {
     const base = { adId: str(a.adId), adGroupId: str(a.adGroupId), campaignId: str(a.campaignId), servingStatus: a.status };
     if (product === "SP" || product === "SD") {
-        const p = advertisedProduct(a);
-        const sku = p.productIdType === "SKU" ? p.productId : p.resolvedProductIdType === "SKU" ? p.resolvedProductId : undefined;
-        const asin = p.productIdType === "ASIN" ? p.productId : p.resolvedProductIdType === "ASIN" ? p.resolvedProductId : undefined;
-        return { ...base, state: product === "SD" ? lower(a.state) : a.state, sku, asin };
+        const identity = productAdIdentity(product, a);
+        return { ...base, state: product === "SD" ? lower(a.state) : a.state,
+            sku: identity.ok ? identity.sku : undefined, asin: identity.ok ? identity.asin : undefined };
     }
     if (product === "SB") {
         const settings = sbCreativeSettings(a.creative);
@@ -357,9 +487,10 @@ function toLegacyProductTarget(product, t) {
 }
 
 module.exports = {
-    QUERY_PATH, AD_PRODUCT, LEGACY_STATES,
-    buildHeaders, queryAll,
-    monetaryBudget, datePart,
+    QUERY_PATH, AD_PRODUCT, LEGACY_STATES, MAX_RESULTS, MINOR_UNITS,
+    buildHeaders, queryAll, maxResultsFor,
+    monetaryBudget, datePart, withoutZeroAdjustments, bidAtMinorUnit,
     toLegacyPortfolio, toLegacyCampaign, toLegacyAdGroup, toLegacyAd, toLegacyProductTarget,
+    productAdIdentity, selectLegacyAds,
     sbCreativeAsins, sbCreativeSettings,
 };

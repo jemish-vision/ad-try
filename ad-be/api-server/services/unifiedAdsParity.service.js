@@ -2,15 +2,24 @@
  * Read-only parity between the legacy Ads list endpoints and the Unified read adapter
  * (ADS-05/06/07). Compares the fields the existing consumers read, record by record, keyed by
  * the exact ID string. A slice passes only when both sides have records, every legacy record has
- * a Unified twin with the same ID, nothing extra comes back, and every consumer field agrees.
+ * a Unified twin with the same ID, nothing extra comes back, no Unified record was left unmapped,
+ * and every consumer field agrees.
+ *
+ * A field is either a reader (exact comparison) or { read, equivalent, diagnose }. `equivalent` names a
+ * difference the consumers cannot see (it does not fail the slice but is counted in `normalized`, so it stays
+ * visible); `diagnose` adds evidence to a real difference without changing the result.
  */
 const crypto = require("node:crypto");
+const readAdapter = require("./unifiedAdsRead.service");
 
 const blank = (v) => v === undefined || v === null || v === "";
 const up = (v) => (blank(v) ? undefined : String(v).toUpperCase());
 const id = (v) => (blank(v) ? undefined : String(v));
 const placements = (list) => (Array.isArray(list) && list.length
     ? list.map((p) => `${p.placement}:${Number(p.percentage)}`).sort().join("|")
+    : undefined);
+const cohorts = (list) => (Array.isArray(list) && list.length
+    ? list.map((p) => `${p.shopperCohortType}:${Number(p.percentage)}`).sort().join("|")
     : undefined);
 const predicates = (list) => (Array.isArray(list) && list.length
     ? list.map((e) => `${e.type}${blank(e.value) ? "" : `=${typeof e.value === "object" ? JSON.stringify(e.value) : e.value}`}`).join("|")
@@ -36,16 +45,62 @@ const LEGACY_ONLY_CONSUMERS = Object.freeze({
     ]),
 });
 
+// A 0 % adjustment and a missing one give the sync the same placementModifier (see withoutZeroAdjustments).
+const sameWithoutZeroAdjustments = (format, pick) => (a, b, { legacy, unified: twin }) =>
+    same(format(readAdapter.withoutZeroAdjustments(pick(legacy))), format(readAdapter.withoutZeroAdjustments(pick(twin))));
+
+// Bids equal at the minor unit of the currency the Unified record states (bidAtMinorUnit). No currency: no rule.
+function sameBidAtMinorUnit(a, b, { unified: twin }) {
+    const currency = twin?.unifiedBidCurrencyCode;
+    if (readAdapter.MINOR_UNITS[String(currency || "").toUpperCase()] === undefined) return false;
+    return same(readAdapter.bidAtMinorUnit(a, currency), readAdapter.bidAtMinorUnit(b, currency));
+}
+
+/** Calendar date of an instant in an IANA time zone, or a reason it cannot be worked out. */
+function dateInTimeZone(dateTime, timeZone) {
+    if (blank(dateTime)) return { kind: "NO_UNIFIED_VALUE" };
+    if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(String(dateTime))) return { kind: "NO_OFFSET_IN_VALUE" };
+    if (blank(timeZone)) return { kind: "NO_PROFILE_TIMEZONE" };
+    const instant = new Date(String(dateTime));
+    if (Number.isNaN(instant.getTime())) return { kind: "UNPARSEABLE_VALUE" };
+    try {
+        const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
+            .formatToParts(instant).map((x) => [x.type, x.value]));
+        return { date: `${parts.year}-${parts.month}-${parts.day}` };
+    } catch {
+        return { kind: "INVALID_PROFILE_TIMEZONE" };
+    }
+}
+
+/**
+ * Evidence for an SP start/end date difference. The adapter keeps the date as Unified writes it; the conversion
+ * this checks (the instant's date in the profile's time zone) is not verified, so the difference still fails.
+ */
+const dateEvidence = (rawField) => (a, b, { unified: twin, timezone }) => {
+    const raw = twin?.[rawField];
+    const local = dateInTimeZone(raw, timezone);
+    const kind = local.kind || (local.date === a ? "MATCHES_DATE_IN_PROFILE_TIMEZONE" : "DIFFERS_IN_PROFILE_TIMEZONE");
+    return { kind, unifiedDateTime: raw ?? null, profileTimezone: timezone || null, dateInProfileTimezone: local.date || null };
+};
+
 // Fields each consumer reads from the legacy item. Key = slice name.
 const SLICES = {
     portfolios: { key: "portfolioId", fields: {
         name: (i) => i.name, state: (i) => up(i.state),
         budgetAmount: (i) => i.budget?.amount, budgetCurrency: (i) => i.budget?.currencyCode, budgetPolicy: (i) => i.budget?.policy,
         budgetStartDate: (i) => i.budget?.startDate, budgetEndDate: (i) => i.budget?.endDate } },
+    // campaign.controller fetchSPCampaignPage stores startDate/endDate as given (YYYY-MM-DD) and the whole
+    // dynamicBidding; processSPCampaigs reads strategy, placementBidding and shopperCohortBidding from it.
     "SP.campaigns": { key: "campaignId", fields: {
-        name: (i) => i.name, state: (i) => up(i.state), startDate: (i) => i.startDate, endDate: (i) => i.endDate,
+        name: (i) => i.name, state: (i) => up(i.state),
+        startDate: { read: (i) => i.startDate, diagnose: dateEvidence("unifiedStartDateTime") },
+        endDate: { read: (i) => i.endDate, diagnose: dateEvidence("unifiedEndDateTime") },
         budget: (i) => i.budget?.budget, budgetType: (i) => up(i.budget?.budgetType), targetingType: (i) => up(i.targetingType),
-        bidStrategy: (i) => i.dynamicBidding?.strategy, placementBidding: (i) => placements(i.dynamicBidding?.placementBidding),
+        bidStrategy: (i) => i.dynamicBidding?.strategy,
+        placementBidding: { read: (i) => placements(i.dynamicBidding?.placementBidding),
+            equivalent: sameWithoutZeroAdjustments(placements, (i) => i?.dynamicBidding?.placementBidding) },
+        shopperCohortBidding: { read: (i) => cohorts(i.dynamicBidding?.shopperCohortBidding),
+            equivalent: sameWithoutZeroAdjustments(cohorts, (i) => i?.dynamicBidding?.shopperCohortBidding) },
         portfolioId: (i) => id(i.portfolioId) } },
     "SB.campaigns": { key: "campaignId", fields: {
         name: (i) => i.name, state: (i) => up(i.state), startDate: (i) => i.startDate, endDate: (i) => i.endDate,
@@ -58,7 +113,8 @@ const SLICES = {
         costType: (i) => up(i.costType), budget: (i) => i.budget, budgetType: (i) => up(i.budgetType),
         tactic: (i) => i.tactic, deliveryProfile: (i) => i.deliveryProfile, portfolioId: (i) => id(i.portfolioId) } },
     "SP.adGroups": { key: "adGroupId", fields: {
-        campaignId: (i) => id(i.campaignId), name: (i) => i.name, state: (i) => up(i.state), defaultBid: (i) => i.defaultBid } },
+        campaignId: (i) => id(i.campaignId), name: (i) => i.name, state: (i) => up(i.state),
+        defaultBid: { read: (i) => i.defaultBid, equivalent: sameBidAtMinorUnit } } },
     "SB.adGroups": { key: "adGroupId", fields: {
         campaignId: (i) => id(i.campaignId), name: (i) => i.name, state: (i) => up(i.state) } },
     "SD.adGroups": { key: "adGroupId", fields: {
@@ -105,9 +161,14 @@ function same(a, b) {
     return a === b;
 }
 
-function compareSlice(slice, legacyItems, unifiedItems, { examples = 5 } = {}) {
+/**
+ * `timezone` (the profile's IANA zone) only feeds date evidence. `unmapped` is the reason count of Unified records
+ * the adapter could not map (selectLegacyAds); any of them fails the slice.
+ */
+function compareSlice(slice, legacyItems, unifiedItems, { examples = 5, timezone, unmapped = {} } = {}) {
     const spec = SLICES[slice];
     if (!spec) throw new Error(`Unknown slice: ${slice}`);
+    const fields = Object.entries(spec.fields).map(([name, f]) => (typeof f === "function" ? [name, { read: f }] : [name, f]));
     const index = (items, side) => {
         const map = new Map();
         let missingId = 0;
@@ -124,6 +185,9 @@ function compareSlice(slice, legacyItems, unifiedItems, { examples = 5 } = {}) {
     const unified = index(unifiedItems, "unified");
     const fieldDiffs = {};
     const diffExamples = [];
+    const normalized = {};
+    const normalizedExamples = [];
+    const diagnostics = {};
     let matched = 0;
     const legacyOnly = [];
     const unifiedOnly = [];
@@ -137,14 +201,24 @@ function compareSlice(slice, legacyItems, unifiedItems, { examples = 5 } = {}) {
             continue;
         }
         let clean = true;
-        for (const [field, read] of Object.entries(spec.fields)) {
+        const pair = { legacy: item, unified: twin, timezone };
+        for (const [field, { read, equivalent, diagnose }] of fields) {
             const a = read(item);
             const b = read(twin);
-            if (!same(a, b)) {
-                clean = false;
-                fieldDiffs[field] = (fieldDiffs[field] || 0) + 1;
-                if (diffExamples.length < examples) diffExamples.push({ id: key, field, legacy: a, unified: b });
+            if (same(a, b)) continue;
+            if (equivalent && equivalent(a, b, pair)) {
+                normalized[field] = (normalized[field] || 0) + 1;
+                if (normalizedExamples.length < examples) normalizedExamples.push({ id: key, field, legacy: a, unified: b });
+                continue;
             }
+            clean = false;
+            fieldDiffs[field] = (fieldDiffs[field] || 0) + 1;
+            const detail = diagnose ? diagnose(a, b, pair) : undefined;
+            if (detail) {
+                diagnostics[field] = diagnostics[field] || {};
+                diagnostics[field][detail.kind] = (diagnostics[field][detail.kind] || 0) + 1;
+            }
+            if (diffExamples.length < examples) diffExamples.push({ id: key, field, legacy: a, unified: b, ...(detail ? { detail } : {}) });
         }
         if (clean) matched++;
     }
@@ -155,9 +229,11 @@ function compareSlice(slice, legacyItems, unifiedItems, { examples = 5 } = {}) {
             onlyByState.unified[s] = (onlyByState.unified[s] || 0) + 1;
         }
     }
-    const empty = legacy.map.size === 0 && unified.map.size === 0;
+    const unmappedCount = Object.values(unmapped || {}).reduce((n, x) => n + x, 0);
+    const empty = legacy.map.size === 0 && unified.map.size === 0 && unmappedCount === 0;
     const passed = !empty && legacyOnly.length === 0 && unifiedOnly.length === 0 && Object.keys(fieldDiffs).length === 0
-        && legacy.missingId === 0 && unified.missingId === 0 && legacy.duplicates === 0 && unified.duplicates === 0;
+        && legacy.missingId === 0 && unified.missingId === 0 && legacy.duplicates === 0 && unified.duplicates === 0
+        && unmappedCount === 0;
     return {
         slice,
         status: empty ? "no-data" : passed ? "pass" : "fail",
@@ -171,7 +247,11 @@ function compareSlice(slice, legacyItems, unifiedItems, { examples = 5 } = {}) {
         missingIds: { legacy: legacy.missingId, unified: unified.missingId },
         duplicateIds: { legacy: legacy.duplicates, unified: unified.duplicates },
         fieldDiffs,
+        unmapped: { ...(unmapped || {}) },
+        normalized,
+        diagnostics,
         examples: diffExamples,
+        normalizedExamples,
         legacyOnlyIds: legacyOnly.slice(0, examples),
         unifiedOnlyIds: unifiedOnly.slice(0, examples),
     };
@@ -181,10 +261,13 @@ function compareSlice(slice, legacyItems, unifiedItems, { examples = 5 } = {}) {
 function redactSlice(result, salt) {
     const h = (v) => (blank(v) ? v : `#${crypto.createHash("sha256").update(`${salt}:${v}`).digest("hex").slice(0, 10)}`);
     const sensitive = new Set(["name", "campaignId", "adGroupId", "portfolioId", "sku", "asin", "asins", "expression"]);
+    const example = (e) => ({ id: h(e.id), field: e.field,
+        legacy: sensitive.has(e.field) ? h(e.legacy) : e.legacy, unified: sensitive.has(e.field) ? h(e.unified) : e.unified,
+        ...(e.detail ? { detail: e.detail } : {}) });
     return {
         ...result,
-        examples: result.examples.map((e) => ({ id: h(e.id), field: e.field,
-            legacy: sensitive.has(e.field) ? h(e.legacy) : e.legacy, unified: sensitive.has(e.field) ? h(e.unified) : e.unified })),
+        examples: result.examples.map(example),
+        normalizedExamples: (result.normalizedExamples || []).map(example),
         legacyOnlyIds: result.legacyOnlyIds.map(h),
         unifiedOnlyIds: result.unifiedOnlyIds.map(h),
     };
@@ -231,4 +314,28 @@ function createReadOnlyAdsReader({ http, credentials, authUrl = "https://api.ama
     };
 }
 
-module.exports = { SLICES, LEGACY_ONLY_CONSUMERS, compareSlice, redactSlice, inProductTargetSlice, createReadOnlyAdsReader };
+/**
+ * Unified side of one slice, mapped to the legacy shape. The query (including the per-product page size) and the
+ * ads eligibility rule are the ones the sync pager uses (unifiedAdsRead.service queryAll and selectLegacyAds).
+ * Returns { items, outOfSlice, unmapped } where unmapped counts, by reason, records that were not mapped.
+ */
+async function unifiedSliceItems({ request, baseUrl, headers, slice }) {
+    if (!SLICES[slice]) throw new Error(`Unknown slice: ${slice}`);
+    const [product, entity] = slice === "portfolios" ? [null, "portfolios"] : slice.split(".");
+    const query = (name) => readAdapter.queryAll({ request, baseUrl, headers, entity: name, adProduct: product && readAdapter.AD_PRODUCT[product] });
+    if (entity === "portfolios") return { items: (await query("portfolios")).map(readAdapter.toLegacyPortfolio), outOfSlice: 0, unmapped: {} };
+    if (entity === "campaigns") return { items: (await query("campaigns")).map((c) => readAdapter.toLegacyCampaign(product, c)), outOfSlice: 0, unmapped: {} };
+    if (entity === "adGroups") return { items: (await query("adGroups")).map((g) => readAdapter.toLegacyAdGroup(product, g)), outOfSlice: 0, unmapped: {} };
+    if (entity === "ads") {
+        const { items, outOfSlice, unmapped } = readAdapter.selectLegacyAds(product, await query("ads"));
+        return { items, outOfSlice, unmapped };
+    }
+    if (entity === "productTargets") {
+        const mapped = (await query("targets")).map((t) => readAdapter.toLegacyProductTarget(product, t));
+        return { items: mapped.filter(Boolean), outOfSlice: mapped.filter((m) => !m).length, unmapped: {} };
+    }
+    throw new Error(`Unknown slice: ${slice}`);
+}
+
+module.exports = { SLICES, LEGACY_ONLY_CONSUMERS, compareSlice, redactSlice, inProductTargetSlice, createReadOnlyAdsReader,
+    unifiedSliceItems, dateInTimeZone };

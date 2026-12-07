@@ -83,13 +83,14 @@ test("SB and SD campaigns use their legacy casing and date formats", () => {
 
 test("ad groups and ads keep bids, IDs and advertised products", () => {
     assert.deepEqual(u.toLegacyAdGroup("SP", { adGroupId: "9", campaignId: BIG_ID, name: "g", state: "ENABLED", bid: { defaultBid: 0.75 } }),
-        { adGroupId: "9", campaignId: BIG_ID, name: "g", servingStatus: undefined, state: "ENABLED", defaultBid: 0.75 });
+        { adGroupId: "9", campaignId: BIG_ID, name: "g", servingStatus: undefined, state: "ENABLED", defaultBid: 0.75, unifiedBidCurrencyCode: undefined });
     const sd = u.toLegacyAdGroup("SD", { adGroupId: "9", campaignId: "1", name: "g", state: "PAUSED", bid: { defaultBid: 1 }, creativeType: "IMAGE" });
     assert.deepEqual([sd.state, sd.defaultBid, sd.creativeType], ["paused", 1, "IMAGE"]);
     const ad = u.toLegacyAd("SP", { adId: "3", adGroupId: "9", campaignId: "1", state: "ENABLED", adType: "PRODUCT_AD",
         creative: { productCreative: { productCreativeSettings: { advertisedProduct: { productIdType: "SKU", productId: "SKU-1", resolvedProductIdType: "ASIN", resolvedProductId: "B000TEST01" } } } } });
     assert.deepEqual([ad.sku, ad.asin], ["SKU-1", "B000TEST01"]);
-    const sdAd = u.toLegacyAd("SD", { adId: "4", state: "ARCHIVED", creative: { productCreative: { productCreativeSettings: { advertisedProduct: { productIdType: "ASIN", productId: "B000TEST02" } } } } });
+    const sdAd = u.toLegacyAd("SD", { adId: "4", state: "ARCHIVED", adType: "COMPONENT",
+        creative: { componentCreative: { responsiveEcommerceSettings: { products: [{ productIdType: "ASIN", productId: "B000TEST02" }] } } } });
     assert.deepEqual([sdAd.state, sdAd.sku, sdAd.asin], ["archived", undefined, "B000TEST02"]);
 });
 
@@ -243,4 +244,215 @@ test("SB ads: servingStatusDetails compare by name whether Amazon sends strings 
     assert.equal(compareSlice("SB.ads", [asString], [other]).fieldDiffs.servingStatusDetails, 1);
     const moderated = legacySbAd({ moderationStatus: "REJECTED" });
     assert.equal(compareSlice("SB.ads", [moderated], [legacySbAd()]).fieldDiffs.moderationStatus, 1);
+});
+
+// ---- round 11: per-product page size, placements, dates, bids, SD product ads ---------------
+
+const { unifiedSliceItems, dateInTimeZone } = require("../../api-server/services/unifiedAdsParity.service");
+
+// Serves `records` in pages of whatever maxResults the caller asks for (never more than `cap`), like Amazon.
+function pagedAmazon(entity, records, cap) {
+    const calls = [];
+    const request = async ({ url, data }) => {
+        calls.push({ url, data: JSON.parse(JSON.stringify(data)) });
+        if (data.maxResults > cap) return Promise.reject(Object.assign(new Error("400"), { response: { status: 400 } }));
+        const start = data.nextToken ? Number(data.nextToken.slice(1)) : 0;
+        const end = start + data.maxResults;
+        return { status: 200, data: { [entity]: records.slice(start, end), ...(end < records.length ? { nextToken: `n${end}` } : {}) } };
+    };
+    return { request, calls };
+}
+const sbGroups = (n) => Array.from({ length: n }, (_, i) => ({ adGroupId: `61${String(i).padStart(4, "0")}`, campaignId: "51", name: `g${i}`, state: i % 3 ? "ENABLED" : "ARCHIVED" }));
+
+test("page size follows each ad product's own limit: SB and SD 100, SP 1000, targets per product", async () => {
+    assert.equal(u.maxResultsFor("adGroups", "SPONSORED_BRANDS"), 100);
+    assert.equal(u.maxResultsFor("campaigns", "SPONSORED_BRANDS"), 100);
+    assert.equal(u.maxResultsFor("ads", "SPONSORED_BRANDS"), 100);
+    assert.equal(u.maxResultsFor("ads", "SPONSORED_DISPLAY"), 100);
+    assert.equal(u.maxResultsFor("adGroups", "SPONSORED_PRODUCTS"), 1000);
+    assert.equal(u.maxResultsFor("targets", "SPONSORED_PRODUCTS"), 1000);
+    assert.equal(u.maxResultsFor("targets", "SPONSORED_BRANDS"), 5000);
+    assert.equal(u.maxResultsFor("portfolios"), 1000);
+    assert.throws(() => u.maxResultsFor("keywords", "SPONSORED_PRODUCTS"), /No maxResults limit/);
+    // An explicit larger request is clamped, a smaller one kept.
+    const big = pagedAmazon("adGroups", sbGroups(3), 100);
+    await u.queryAll({ request: big.request, baseUrl: "", headers: {}, entity: "adGroups", adProduct: "SPONSORED_BRANDS", maxResults: 1000 });
+    assert.equal(big.calls[0].data.maxResults, 100);
+    const small = pagedAmazon("adGroups", sbGroups(3), 100);
+    await u.queryAll({ request: small.request, baseUrl: "", headers: {}, entity: "adGroups", adProduct: "SPONSORED_BRANDS", maxResults: 2 });
+    assert.deepEqual(small.calls.map((c) => c.data.maxResults), [2, 2]);
+});
+
+test("SB ad groups: the parity script's Unified read asks for 100 per page and collects every page", async () => {
+    const records = sbGroups(250);
+    const amazon = pagedAmazon("adGroups", records, 100);
+    const { items, outOfSlice, unmapped } = await unifiedSliceItems({ request: amazon.request, baseUrl: "https://ads.example", headers: {}, slice: "SB.adGroups" });
+    assert.equal(amazon.calls.length, 3);
+    assert.deepEqual(amazon.calls.map((c) => c.data.maxResults), [100, 100, 100]);
+    assert.deepEqual(amazon.calls.map((c) => c.data.nextToken), [undefined, "n100", "n200"]);
+    assert.ok(amazon.calls.every((c) => c.url === "https://ads.example/adsApi/v1/query/adGroups"));
+    assert.deepEqual(items.map((g) => g.adGroupId), records.map((g) => g.adGroupId));
+    assert.equal(items.filter((g) => g.state === "ARCHIVED").length, 84);
+    assert.deepEqual([outOfSlice, unmapped], [0, {}]);
+    const result = compareSlice("SB.adGroups", records, items);
+    assert.equal(result.status, "pass", JSON.stringify(result.fieldDiffs));
+});
+
+const spCampaign = (over = {}) => ({ campaignId: "41", name: "c", state: "ENABLED", startDateTime: "2026-03-01T00:00:00Z", budgets: [money(10)], ...over });
+const bidSettings = (list, extra = {}) => ({ optimizations: { bidSettings: { bidStrategy: "MANUAL", bidAdjustments: { placementBidAdjustments: list, ...extra } } } });
+const legacySpCampaign = (placementBidding, over = {}) => ({ campaignId: "41", name: "c", state: "ENABLED", startDate: "2026-03-01",
+    budget: { budget: 10, budgetType: "DAILY" }, targetingType: "MANUAL", dynamicBidding: { strategy: "MANUAL", placementBidding }, ...over });
+
+test("SP campaigns: 0 % placement defaults are dropped from the mapped record; other placements are kept", () => {
+    const c = u.toLegacyCampaign("SP", spCampaign(bidSettings([{ placement: "TOP_OF_SEARCH", percentage: 35 }, { placement: "PRODUCT_PAGE", percentage: 0 },
+        { placement: "REST_OF_SEARCH", percentage: 0 }, { placement: "SITE_AMAZON_BUSINESS", percentage: 0 }])));
+    assert.deepEqual(c.dynamicBidding.placementBidding, [{ placement: "PLACEMENT_TOP", percentage: 35 }]);
+    assert.equal(compareSlice("SP.campaigns", [legacySpCampaign([{ placement: "PLACEMENT_TOP", percentage: 35 }])], [c]).status, "pass");
+    const allZero = u.toLegacyCampaign("SP", spCampaign(bidSettings([{ placement: "TOP_OF_SEARCH", percentage: 0 }])));
+    assert.deepEqual(allZero.dynamicBidding.placementBidding, []);
+});
+
+test("SP campaigns parity: 0 % entries on either side are equivalent but counted; a real placement difference fails", () => {
+    const twin = u.toLegacyCampaign("SP", spCampaign(bidSettings([{ placement: "TOP_OF_SEARCH", percentage: 35 }])));
+    // Legacy lists explicit 0 % entries the Unified record does not have: same placementModifier for every placement.
+    const zeros = compareSlice("SP.campaigns", [legacySpCampaign([{ placement: "PLACEMENT_TOP", percentage: 35 }, { placement: "PLACEMENT_PRODUCT_PAGE", percentage: 0 }])], [twin]);
+    assert.equal(zeros.status, "pass", JSON.stringify(zeros));
+    assert.deepEqual(zeros.normalized, { placementBidding: 1 });
+    assert.equal(zeros.normalizedExamples[0].field, "placementBidding");
+    // A non-zero difference is material and stays a failure.
+    const other = compareSlice("SP.campaigns", [legacySpCampaign([{ placement: "PLACEMENT_TOP", percentage: 40 }])], [twin]);
+    assert.deepEqual([other.status, other.fieldDiffs], ["fail", { placementBidding: 1 }]);
+    const missing = compareSlice("SP.campaigns", [legacySpCampaign([{ placement: "PLACEMENT_TOP", percentage: 35 }, { placement: "PLACEMENT_PRODUCT_PAGE", percentage: 10 }])], [twin]);
+    assert.deepEqual(missing.fieldDiffs, { placementBidding: 1 });
+});
+
+test("SP campaigns parity: audience (shopper cohort) adjustments the sync reads cannot pass unmapped; 0 % ones are equivalent", () => {
+    const twin = u.toLegacyCampaign("SP", spCampaign(bidSettings([], { audienceBidAdjustments: [{ audienceId: "aud-1", percentage: 30 }] })));
+    const cohort = (percentage) => legacySpCampaign([], { dynamicBidding: { strategy: "MANUAL", placementBidding: [],
+        shopperCohortBidding: [{ shopperCohortType: "AUDIENCE_SEGMENT", percentage, audienceSegments: [{ audienceId: "aud-1", audienceSegmentType: "SPONSORED_ADS_AMC" }] }] } });
+    assert.deepEqual(compareSlice("SP.campaigns", [cohort(30)], [twin]).fieldDiffs, { shopperCohortBidding: 1 });
+    const zero = compareSlice("SP.campaigns", [cohort(0)], [twin]);
+    assert.deepEqual([zero.status, zero.normalized], ["pass", { shopperCohortBidding: 1 }]);
+});
+
+test("SP campaigns: start dates keep the date as written; a difference fails and carries time-zone evidence", () => {
+    // 2026-03-02 00:00 in Tokyo is 2026-03-01T15:00Z. The adapter does not convert (no documented time zone).
+    const tokyo = u.toLegacyCampaign("SP", spCampaign({ startDateTime: "2026-03-01T15:00:00Z" }));
+    assert.equal(tokyo.startDate, "2026-03-01");
+    assert.equal(tokyo.unifiedStartDateTime, "2026-03-01T15:00:00Z");
+    const legacy = legacySpCampaign([], { startDate: "2026-03-02", dynamicBidding: { strategy: "MANUAL", placementBidding: [] } });
+    const twin = { ...tokyo, dynamicBidding: { ...tokyo.dynamicBidding, strategy: "MANUAL" } };
+    const result = compareSlice("SP.campaigns", [legacy], [twin], { timezone: "Asia/Tokyo" });
+    assert.deepEqual([result.status, result.fieldDiffs], ["fail", { startDate: 1 }], "evidence never turns a difference into a pass");
+    assert.deepEqual(result.diagnostics, { startDate: { MATCHES_DATE_IN_PROFILE_TIMEZONE: 1 } });
+    assert.deepEqual(result.examples[0].detail, { kind: "MATCHES_DATE_IN_PROFILE_TIMEZONE", unifiedDateTime: "2026-03-01T15:00:00Z",
+        profileTimezone: "Asia/Tokyo", dateInProfileTimezone: "2026-03-02" });
+    assert.deepEqual(compareSlice("SP.campaigns", [legacy], [twin], { timezone: "America/Los_Angeles" }).diagnostics,
+        { startDate: { DIFFERS_IN_PROFILE_TIMEZONE: 1 } });
+    assert.deepEqual(compareSlice("SP.campaigns", [legacy], [twin]).diagnostics, { startDate: { NO_PROFILE_TIMEZONE: 1 } });
+    assert.equal(dateInTimeZone("2026-03-01T00:00:00", "UTC").kind, "NO_OFFSET_IN_VALUE");
+    assert.equal(dateInTimeZone("2026-03-01T23:30:00-08:00", "America/Los_Angeles").date, "2026-03-01");
+    assert.equal(dateInTimeZone("2026-03-01T00:00:00Z", "Not/AZone").kind, "INVALID_PROFILE_TIMEZONE");
+    // Same date on both sides: no evidence needed, pass.
+    const same = compareSlice("SP.campaigns", [legacySpCampaign([])], [u.toLegacyCampaign("SP", spCampaign(bidSettings([])))]);
+    assert.equal(same.status, "pass", JSON.stringify(same));
+});
+
+test("SP ad groups: defaultBid is rounded to the currency's minor unit; anything beyond it stays a difference", () => {
+    const group = (defaultBid, currencyCode = "USD") => u.toLegacyAdGroup("SP", { adGroupId: "71", campaignId: "41", name: "g", state: "ENABLED", bid: { defaultBid, currencyCode } });
+    assert.equal(group(26.864).defaultBid, 26.86);
+    assert.equal(group(5.13999).defaultBid, 5.14);
+    assert.equal(group(1.005).defaultBid, 1.01, "decimal half-up, not binary");
+    assert.equal(group(0.02).defaultBid, 0.02);
+    assert.equal(group(120.4, "JPY").defaultBid, 120);
+    assert.equal(group(26.864, null).defaultBid, 26.864, "no currency: kept as sent");
+    assert.equal(group(26.864, "MXP").defaultBid, 26.864, "currency without a listed minor unit: kept as sent");
+    const legacy = (defaultBid) => [{ adGroupId: "71", campaignId: "41", name: "g", state: "ENABLED", defaultBid }];
+    assert.equal(compareSlice("SP.adGroups", legacy(26.86), [group(26.864)]).status, "pass");
+    assert.equal(compareSlice("SP.adGroups", legacy(5.14), [group(5.13999)]).status, "pass");
+    // Legacy carrying the float noise is equivalent under the same rule, and counted.
+    const noisy = compareSlice("SP.adGroups", legacy(5.13999), [group(5.14)]);
+    assert.deepEqual([noisy.status, noisy.normalized], ["pass", { defaultBid: 1 }]);
+    // Material: a cent apart, or no currency to apply the rule with.
+    assert.deepEqual(compareSlice("SP.adGroups", legacy(26.86), [group(26.87)]).fieldDiffs, { defaultBid: 1 });
+    assert.deepEqual(compareSlice("SP.adGroups", legacy(26.86), [group(26.866)]).fieldDiffs, { defaultBid: 1 });
+    assert.deepEqual(compareSlice("SP.adGroups", legacy(26.86), [group(26.864, null)]).fieldDiffs, { defaultBid: 1 });
+    assert.deepEqual(compareSlice("SP.adGroups", legacy(26.864), [group(26.864)]).normalized, { defaultBid: 1 });
+});
+
+const sdComponentAd = (adId, settings, over = {}) => ({ adId, adGroupId: "81", campaignId: "91", state: "ENABLED", adType: "COMPONENT",
+    creative: { componentCreative: settings }, ...over });
+const rec = (products) => ({ responsiveEcommerceSettings: { headlines: "h", products } });
+
+test("SD product ads: one eligibility rule derives SKU and ASIN from the documented COMPONENT creative", () => {
+    const id = (ad) => u.productAdIdentity("SD", ad);
+    assert.deepEqual(id(sdComponentAd("1", rec([{ productId: "B000TEST11", productIdType: "ASIN" }]))), { ok: true, sku: undefined, asin: "B000TEST11" });
+    assert.deepEqual(id(sdComponentAd("2", rec([{ productId: "SKU-12", productIdType: "SKU", resolvedProductId: "B000TEST12", resolvedProductIdType: "ASIN" }]))),
+        { ok: true, sku: "SKU-12", asin: "B000TEST12" });
+    assert.deepEqual(id(sdComponentAd("3", { productVideoSettings: { videos: [{}], untranslatedVideos: [{}], products: [{ productId: "B000TEST13", productIdType: "ASIN" }] } })),
+        { ok: true, sku: undefined, asin: "B000TEST13" });
+    assert.deepEqual(id(sdComponentAd("4", rec([{ productId: "SKU-14", productIdType: "SKU" }]))), { ok: false, reason: "ASIN_NOT_DERIVABLE" });
+    assert.deepEqual(id(sdComponentAd("5", { assetBasedCreativeSettings: { headlines: ["h"], landingPage: {} } })), { ok: false, reason: "NO_ADVERTISED_PRODUCT" });
+    assert.deepEqual(id(sdComponentAd("6", rec([]))), { ok: false, reason: "NO_ADVERTISED_PRODUCT" });
+    assert.deepEqual(id(sdComponentAd("7", rec([{ productId: "B000TEST17", productIdType: "ASIN" }, { productId: "B000TEST18", productIdType: "ASIN" }]))),
+        { ok: false, reason: "MULTIPLE_ADVERTISED_PRODUCTS" });
+    assert.deepEqual(id(sdComponentAd("8", { ...rec([{ productId: "B000TEST19", productIdType: "ASIN" }]), productVideoSettings: { products: [{ productId: "B000TEST19", productIdType: "ASIN" }] } })),
+        { ok: false, reason: "MULTIPLE_ADVERTISED_PRODUCTS" });
+    assert.deepEqual(id(sdComponentAd("9", rec([{ productId: "X", productIdType: "GTIN" }]))), { ok: false, reason: "UNKNOWN_PRODUCT_ID" });
+    // PRODUCT_AD is not an SD ad type (SDAdType: COMPONENT only): flagged, not mapped.
+    assert.deepEqual(id({ adId: "10", adType: "PRODUCT_AD", creative: { productCreative: { productCreativeSettings: { advertisedProduct: { productIdType: "ASIN", productId: "B000TEST20" } } } } }),
+        { ok: false, reason: "AD_TYPE_PRODUCT_AD" });
+    // A mapped record that is not eligible never carries a half identity.
+    const sku = u.toLegacyAd("SD", sdComponentAd("4", rec([{ productId: "SKU-14", productIdType: "SKU" }])));
+    assert.deepEqual([sku.sku, sku.asin], [undefined, undefined]);
+});
+
+test("SP product ads: PRODUCT_AD mapping unchanged; COMPONENT ads are out of slice, not unmapped", () => {
+    const productAd = { adId: "1", adGroupId: "2", campaignId: "3", state: "PAUSED", adType: "PRODUCT_AD",
+        creative: { productCreative: { productCreativeSettings: { advertisedProduct: { productIdType: "SKU", productId: "SKU-1", resolvedProductIdType: "ASIN", resolvedProductId: "B000TEST01" } } } } };
+    const vendorAd = { ...productAd, adId: "4", creative: { productCreative: { productCreativeSettings: { advertisedProduct: { productIdType: "ASIN", productId: "B000TEST04" } } } } };
+    const component = { adId: "5", adGroupId: "2", campaignId: "3", state: "ENABLED", adType: "COMPONENT", creative: { componentCreative: {} } };
+    const selected = u.selectLegacyAds("SP", [productAd, component, vendorAd]);
+    assert.deepEqual(selected.items.map((a) => [a.adId, a.state, a.sku, a.asin]), [["1", "PAUSED", "SKU-1", "B000TEST01"], ["4", "PAUSED", undefined, "B000TEST04"]]);
+    assert.deepEqual([selected.outOfSlice, selected.unmapped, selected.unmappedIds], [1, {}, []]);
+});
+
+test("SD product ads parity uses the same rule as the sync pager; unmapped records fail the slice", async () => {
+    const { createUnifiedPager } = require("../../api-server/helper/unifiedReadSwitch");
+    const ads = [
+        sdComponentAd("101", rec([{ productId: "B000TEST21", productIdType: "ASIN" }])),
+        sdComponentAd("102", rec([{ productId: "SKU-22", productIdType: "SKU", resolvedProductId: "B000TEST22", resolvedProductIdType: "ASIN" }]), { state: "ARCHIVED" }),
+        sdComponentAd("103", rec([{ productId: "SKU-23", productIdType: "SKU" }])),
+        sdComponentAd("104", { assetBasedCreativeSettings: { headlines: ["h"], landingPage: {} } }),
+    ];
+    const parity = await unifiedSliceItems({ request: pagedAmazon("ads", ads, 100).request, baseUrl: "", headers: {}, slice: "SD.ads" });
+    const flagged = [];
+    const pager = createUnifiedPager({ slice: "SD.ads", mode: "index", request: pagedAmazon("ads", ads, 100).request, baseUrl: "", headers: {}, onUnmapped: (x) => flagged.push(x) });
+    const runtime = (await pager(0)).items;
+    assert.deepEqual(runtime, parity.items, "runtime and parity keep and map the same records");
+    assert.deepEqual(parity.items.map((a) => [a.adId, a.state, a.sku, a.asin]), [["101", "enabled", undefined, "B000TEST21"], ["102", "archived", "SKU-22", "B000TEST22"]]);
+    assert.deepEqual(parity.unmapped, { ASIN_NOT_DERIVABLE: 1, NO_ADVERTISED_PRODUCT: 1 });
+    assert.deepEqual(flagged, [{ slice: "SD.ads", unmapped: { ASIN_NOT_DERIVABLE: 1, NO_ADVERTISED_PRODUCT: 1 }, adIds: ["103", "104"] }]);
+    const legacy = [
+        { adId: 101, adGroupId: 81, campaignId: 91, state: "enabled", asin: "B000TEST21" },
+        { adId: 102, adGroupId: 81, campaignId: 91, state: "archived", sku: "SKU-22", asin: "B000TEST22" },
+    ];
+    const result = compareSlice("SD.ads", legacy, parity.items, { unmapped: parity.unmapped });
+    assert.deepEqual([result.status, result.matched, result.fieldDiffs], ["fail", 2, {}], "every mapped record agrees, but unmapped ones still fail");
+    assert.equal(compareSlice("SD.ads", legacy, parity.items, { unmapped: {} }).status, "pass");
+});
+
+test("redaction also covers equivalent-difference examples and keeps date evidence", () => {
+    const result = compareSlice("SP.adGroups", [{ adGroupId: "9001", campaignId: "1", name: "Secret", state: "ENABLED", defaultBid: 5.13999 }],
+        [u.toLegacyAdGroup("SP", { adGroupId: "9001", campaignId: "1", name: "Secret", state: "ENABLED", bid: { defaultBid: 5.14, currencyCode: "USD" } })]);
+    const text = JSON.stringify(redactSlice(result, "salt"));
+    assert.ok(!text.includes("9001") && !text.includes("Secret"));
+    assert.ok(text.includes("5.13999"), "bid values are not identifiers and are kept");
+});
+
+test("the parity script reads the Unified side only through the shared unifiedSliceItems (same page size and ads rule as the sync)", () => {
+    const source = require("node:fs").readFileSync(require("node:path").join(__dirname, "../../scripts/unified-ads-read-parity.js"), "utf8");
+    assert.match(source, /unifiedSliceItems\(\{ request, baseUrl: profile\.amazonUrl, headers: unifiedHeaders, slice \}\)/);
+    assert.doesNotMatch(source, /unified\.queryAll|maxResults: 1000|adType ===|toLegacyAd\(/, "no second Unified query or eligibility rule in the script");
+    assert.match(source, /compareSlice\(slice, legacy, items, \{ timezone: profile\.timezone, unmapped \}\)/);
 });
