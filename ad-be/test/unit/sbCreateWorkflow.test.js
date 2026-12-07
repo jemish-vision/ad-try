@@ -96,7 +96,12 @@ function fakeAccount({ latency = 0 } = {}) {
         return { status: 207, data: { ads: { success: [{ index: 0, adId: rec.adId }], error: [] } } };
     };
     const handlers = {
-        "/sb/v4/campaigns": (r) => { const rec = { ...r.data.campaigns[0], campaignId: id(), state: "ENABLED" }; db.campaigns.push(rec);
+        "/sb/v4/campaigns": (r) => {
+            const bidding = r.data.campaigns[0].bidding;
+            if (bidding?.bidOptimization === false && !bidding.bidAdjustmentsByPlacement?.length) { // as the live API answered
+                return { status: 207, data: { campaigns: { success: [], error: [{ index: 0, errors: [{ errorType: "biddingError", errorValue: { biddingError: { message: "Bid adjustments by placement are required when bid optimization is off", reason: "INVALID_ARGUMENT" } } }] }] } } };
+            }
+            const rec = { ...r.data.campaigns[0], campaignId: id(), state: "ENABLED" }; db.campaigns.push(rec);
             return { status: 207, data: { campaigns: { success: [{ index: 0, campaignId: rec.campaignId }], error: [] } } }; },
         "/sb/v4/adGroups": (r) => { const g = r.data.adGroups[0]; const rec = { adGroupId: id(), campaignId: String(g.campaignId), name: g.name, state: "ENABLED" }; db.adGroups.push(rec);
             return { status: 207, data: { adGroups: { success: [{ index: 0, adGroupId: rec.adGroupId }], error: [] } } }; },
@@ -181,7 +186,7 @@ function setup({ latency = 0 } = {}) {
     return env;
 }
 const request = (extra = {}) => ({ config: { configId: "c" }, body: {
-    profileId: 1, campaignName: "Acme SB 1", dailyBudget: "25", startDate: "20261210", siteType: "AMAZON", placements: {},
+    profileId: 1, campaignName: "Acme SB 1", dailyBudget: "25", startDate: "20261210", siteType: "AMAZON", placements: { topOfSearch: "25", restOfSearch: "0" },
     adFormat: "manualCollection", landingPageType: "productList", creative: creative({ title: "Acme kitchen picks" }),
     sbTargetType: "keyword", sbKeywordTargeting: [{ keyword: "mug", matchType: "EXACT", bid: "1.2" }],
     negativeKeywords: [{ keyword: "cheap", matchType: "NEGATIVE_EXACT" }], negativeProducts: [{ product: { asin: "B000000009" } }],
@@ -203,7 +208,7 @@ test("all steps confirmed: lookups precede each create, spec bodies and media ty
     assert.deepEqual(env.account.paths().slice(0, 6), ["/sb/v4/campaigns/list", "/sb/v4/campaigns", "/sb/v4/adGroups/list", "/sb/v4/adGroups", "/sb/v4/ads/list", "/sb/v4/ads/manualCollection"]);
     const campaign = env.account.calls.find((x) => x.url.endsWith("/sb/v4/campaigns"));
     assert.equal(campaign.headers["Content-Type"], "application/vnd.sbcampaignresource.v4+json");
-    assert.deepEqual(campaign.data.campaigns[0], { name: "Acme SB 1", budget: 25, budgetType: "DAILY", startDate: "2026-12-10", state: "ENABLED", bidding: { bidOptimization: false } });
+    assert.deepEqual(campaign.data.campaigns[0], { name: "Acme SB 1", budget: 25, budgetType: "DAILY", startDate: "2026-12-10", state: "ENABLED", bidding: { bidOptimization: false, bidAdjustmentsByPlacement: [{ percentage: 25, placement: "TOP_OF_SEARCH" }, { percentage: 0, placement: "OTHER" }] } });
     const adGroup = env.account.calls.find((x) => x.url.endsWith("/sb/v4/adGroups"));
     assert.equal(adGroup.headers["Content-Type"], "application/vnd.sbadgroupresource.v4+json");
     assert.deepEqual(adGroup.data.adGroups[0], { campaignId: env.db.campaigns[0].campaignId, name: "Acme SB 1", state: "ENABLED" });
@@ -966,4 +971,46 @@ test("the 207 ad parser itself counts only valid ad IDs as created", () => {
     }
     const ok = mc.parseManualCollectionResponse({ ads: { success: [{ index: 0, adId: BIG }], error: [] } }, 1);
     assert.deepEqual([ok.ok, ok.created[0].adId], [true, BIG]);
+});
+
+// ---- live finding: manual placement bidding needs a placement adjustment ---------------------------------------
+
+test("regression: a campaign without placement adjustments is refused before any Amazon write (Amazon rejects bidOptimization false without them)", async () => {
+    const env = setup();
+    for (const placements of [undefined, null, {}, { topOfSearch: "", restOfSearch: null }]) {
+        const res = await env.run(request({ placements }));
+        assert.equal(res.statusCode, 400, JSON.stringify(placements));
+        assert.deepEqual(res.body.errors.map((e) => e.field), ["placements"], JSON.stringify(placements));
+    }
+    for (const [placements, fields] of [
+        [{ topOfSearch: "-100" }, ["placements.topOfSearch"]],
+        [{ topOfSearch: "10", restOfSearch: 901 }, ["placements.restOfSearch"]],
+        [{ topOfSearch: "ten" }, ["placements.topOfSearch"]],
+        [[25, 0], ["placements"]],
+        ["25", ["placements"]],
+    ]) {
+        const res = await env.run(request({ placements }));
+        assert.deepEqual([res.statusCode, res.body.errors.map((e) => e.field)], [400, fields], JSON.stringify(placements));
+    }
+    assert.deepEqual([env.account.calls.length, env.model.docs.size], [0, 0], "no Amazon call, no record");
+});
+
+test("placement adjustments are sent with manual bidding: either one, 0 included, and the -99/900 limits", async () => {
+    for (const [placements, expected] of [
+        [{ topOfSearch: "0" }, [{ percentage: 0, placement: "TOP_OF_SEARCH" }]],
+        [{ restOfSearch: -99 }, [{ percentage: -99, placement: "OTHER" }]],
+        [{ topOfSearch: "900", restOfSearch: "12.5" }, [{ percentage: 900, placement: "TOP_OF_SEARCH" }, { percentage: 12.5, placement: "OTHER" }]],
+    ]) {
+        const env = setup();
+        const res = await env.run(request({ placements }));
+        assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+        assert.deepEqual(env.account.calls.find((c) => c.url.endsWith("/sb/v4/campaigns")).data.campaigns[0].bidding, { bidOptimization: false, bidAdjustmentsByPlacement: expected });
+    }
+});
+
+test("the fake account refuses manual bidding without adjustments as the live API did, so no test path sends it unnoticed", async () => {
+    const env = setup();
+    const res = await env.account.axios({ url: "https://ads.example/sb/v4/campaigns", data: { campaigns: [{ name: "x", budget: 1, bidding: { bidOptimization: false } }] } });
+    assert.equal(res.data.campaigns.error.length, 1);
+    assert.equal(env.db.campaigns.length, 0);
 });

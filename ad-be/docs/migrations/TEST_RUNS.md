@@ -1,8 +1,38 @@
 # Amazon API migration: test runs and live-check list
 
-Rounds 2–8, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is commit `6aab6a6`; round 8 is the next commit on this branch. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
+Rounds 2–9, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is commit `6aab6a6`; round 8 is commit `891cf11`; round 9 is the next commit on this branch. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
 
 Runtime: Node `v22.23.5`, `node:test`. Commands run from `ad-be/`.
+
+## 0000. Round 9 (live finding: placement adjustments)
+
+**Live result reported by the reviewer** (authorized seller account, application workflow with a paused API adapter and a local operation store; the evidence file is kept outside this repository):
+
+- One campaign, one ad group and one Manual Collection ad were created, all `PAUSED`. Readback showed the ad as `MANUAL_COLLECTION` with the three intended ASINs.
+- Resending the same request returned the same IDs with zero Amazon writes.
+- An exact-name lookup found one campaign.
+- **Defect:** the first attempt sent `bidOptimization: false` without placement adjustments. Amazon refused it and created nothing. The retry passed with placement values taken from an existing campaign.
+- **Not covered:** the deployed controller, targeting and negative writes.
+
+**Fix:** a request needs `placements.topOfSearch` or `placements.restOfSearch` (−99 to 900; 0 means no adjustment), or it is refused with `400` before any Amazon call. The campaign body always carries the adjustments with `bidOptimization: false`. The fake account now refuses the combination as the live API did, so no test path can send it unnoticed.
+
+Same focused command as section 0. Result: **132 tests, 132 pass, 0 fail, 0 cancelled**. `sbCreateWorkflow.test.js` has 49 tests (round 8: 46); the default test request now carries placements, as callers did before the migration.
+
+New tests:
+
+- **No placements** (missing, `null`, `{}`, blanks) gives `400` on `placements`, with zero Amazon calls and no record.
+- **Bad placements** give `400` on the right field:
+  - out of range (`-100`, `901`);
+  - not a number;
+  - not an object (an array or a string).
+- **Accepted values:** `topOfSearch` alone (`0` included), `restOfSearch` alone at `-99`, and both at `900`/`12.5` are each sent exactly.
+- **The fake refuses manual bidding without adjustments.**
+
+Mutation checks: removing the "at least one adjustment" check, or the range check, fails the regression test.
+
+Deployment suite (`npm test` command in section 2): **801 tests, 790 pass, 5 fail, 6 cancelled**. The 5 failing files and 6 cancelled tests are the same as the pre-migration baseline `928bc56` (fix or waiver needed before deployment).
+
+`git diff --check` / `--cached --check`: no output. Practice Orders: not in this environment.
 
 ## 000. Round 8 (SB IDs as exact text)
 

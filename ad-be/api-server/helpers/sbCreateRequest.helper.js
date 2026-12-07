@@ -18,6 +18,8 @@ const recovery = require("./sbCreationRecovery.helper");
 
 const FORMATS = Object.freeze({ manualCollection: "manualCollection", productCollection: "manualCollection", storeSpotlight: "storeSpotlight", video: "video" });
 const ASIN = /^[A-Z0-9]{10}$/;
+const PLACEMENT_MIN = -99; // BidAdjustmentByPlacement.percentage, SB v4
+const PLACEMENT_MAX = 900;
 const DATE = /^20[1-9][0-9]-(0[1-9]|1[012])-(0[1-9]|[12][0-9]|3[01])$/;
 const KEYWORD_MATCH = { broad: "broad", exact: "exact", phrase: "phrase" };
 const NEGATIVE_MATCH = { negative_exact: "negativeExact", negativeexact: "negativeExact", negative_phrase: "negativePhrase", negativephrase: "negativePhrase" };
@@ -67,11 +69,25 @@ function validateCampaign(body, errors) {
     let siteRestrictions;
     if (siteType === "AMAZON_BUSINESS") siteRestrictions = ["AMAZON_BUSINESS"];
     else if (!["", "AMAZON", "AMAZON_HAUL"].includes(siteType)) errors.push({ field: "siteType", message: "siteType must be AMAZON, AMAZON_BUSINESS or AMAZON_HAUL." });
+    // The campaign is sent with bidding.bidOptimization false (manual placement bidding, as before the migration).
+    // Amazon refuses that without a placement adjustment (live, ASG Mart test: nothing was created), although
+    // the v4 schema allows an empty list. So at least one is required here, within the schema's -99..900 range.
     const adjustments = [];
-    for (const [key, placement] of [["topOfSearch", "TOP_OF_SEARCH"], ["restOfSearch", "OTHER"]]) {
-        const n = optionalNumber(body.placements?.[key]);
-        if (!n.ok) errors.push({ field: `placements.${key}`, message: `placements.${key} must be a number.` });
-        else if (n.value !== undefined) adjustments.push({ percentage: n.value, placement });
+    if (body.placements !== undefined && body.placements !== null && (typeof body.placements !== "object" || Array.isArray(body.placements))) {
+        errors.push({ field: "placements", message: "placements must be an object: { topOfSearch, restOfSearch }." });
+    } else {
+        let invalid = false;
+        for (const [key, placement] of [["topOfSearch", "TOP_OF_SEARCH"], ["restOfSearch", "OTHER"]]) {
+            const n = optionalNumber(body.placements?.[key]);
+            if (!n.ok) { invalid = true; errors.push({ field: `placements.${key}`, message: `placements.${key} must be a number.` }); }
+            else if (n.value !== undefined && (n.value < PLACEMENT_MIN || n.value > PLACEMENT_MAX)) {
+                invalid = true;
+                errors.push({ field: `placements.${key}`, message: `placements.${key} must be between ${PLACEMENT_MIN} and ${PLACEMENT_MAX} (percent).` });
+            } else if (n.value !== undefined) adjustments.push({ percentage: n.value, placement });
+        }
+        if (!invalid && !adjustments.length) {
+            errors.push({ field: "placements", message: "Set placements.topOfSearch or placements.restOfSearch (a bid adjustment in percent, 0 for none): Amazon refuses a campaign with manual placement bidding and no placement adjustment." });
+        }
     }
     for (const key of ["brandEntityId", "portfolioId"]) {
         if (body[key] !== undefined && body[key] !== null && body[key] !== "" && typeof body[key] !== "string" && typeof body[key] !== "number") {

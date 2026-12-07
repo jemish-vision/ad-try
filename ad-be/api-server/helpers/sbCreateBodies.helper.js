@@ -22,6 +22,8 @@ function exactNumber(v) {
 
 /** POST /sb/v4/campaigns item, from the normalized campaign (sbCreateRequest.helper.js). */
 function buildCampaignBody(campaign) {
+    // bidOptimization false needs at least one placement adjustment: Amazon refuses the campaign otherwise.
+    // validateSBCreateRequest refuses a request without one before anything is sent.
     return {
         name: campaign.name,
         budget: campaign.budget,
@@ -31,7 +33,7 @@ function buildCampaignBody(campaign) {
         state: "ENABLED",
         bidding: {
             bidOptimization: false,
-            ...(campaign.bidAdjustmentsByPlacement?.length && { bidAdjustmentsByPlacement: campaign.bidAdjustmentsByPlacement }),
+            bidAdjustmentsByPlacement: campaign.bidAdjustmentsByPlacement,
         },
         ...(campaign.siteRestrictions && { siteRestrictions: campaign.siteRestrictions }),
         ...(campaign.brandEntityId && { brandEntityId: campaign.brandEntityId }),
