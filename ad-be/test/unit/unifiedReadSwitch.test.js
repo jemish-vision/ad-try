@@ -132,3 +132,158 @@ test("the SP ad group sync stays on legacy by default and reads Unified only whe
     const p2 = await getPage(p1.nextToken);
     assert.deepEqual([p2.adGroups.map((g) => [g.adGroupId, g.status]), p2.nextToken], [[["3", "PAUSED"]], null]);
 });
+
+// ---- the four other wired fetchers: same persisted records on both paths, over several pages ----
+
+const CONTROLLERS = path.join(__dirname, "../../api-server/controllers");
+function loadFetcher(file, fnName, endMarker, env, { legacyPages, unifiedPages, unifiedEntity }) {
+    const source = fs.readFileSync(path.join(CONTROLLERS, file), "utf8").replace(/\r\n/g, "\n");
+    const a = source.indexOf(`async function ${fnName}(`);
+    const b = source.indexOf(endMarker, a);
+    assert.ok(a > -1 && b > a, `${fnName} not found`);
+    const legacyCalls = [];
+    const unified = fakeAmazon({ [unifiedEntity]: unifiedPages });
+    const switchForTest = { ...sw,
+        useUnifiedRead: (slice, consumer) => sw.useUnifiedRead(slice, consumer, env),
+        pagerForSync: (opts) => sw.pagerForSync({ ...opts, http: unified.request, retry: (fn) => fn() }) };
+    const ctx = {
+        process: { env: { BATCH: "2" } }, Number, String, Object, Array,
+        unifiedReadSwitch: switchForTest,
+        getProfile: async () => ({ amazonUrl: "https://ads.example" }),
+        retryWithBackoff: (fn) => fn(),
+        amazonAxios: async (req) => { legacyCalls.push(req); return { status: 200, data: legacyPages(req) }; },
+        out: null,
+    };
+    vm.runInNewContext(`${source.slice(a, b)}\nout = ${fnName};`, ctx);
+    return { fetch: ctx.out, legacyCalls, unifiedCalls: unified.calls };
+}
+const fetchArgs = { configId: "cfg", profileId: "123", checkConfigAds: { adsClientId: "client", adsAccessToken: "tok" }, currencyCode: "USD", timezone: "America/Los_Angeles" };
+
+// Drain a token-paged getPage the way the process* loops do.
+async function drainTokens(getPage, listKey) {
+    const out = [];
+    let token = null;
+    let pages = 0;
+    do {
+        const page = await getPage(token);
+        out.push(page[listKey]);
+        token = page.nextToken;
+        assert.ok(++pages < 20, "runaway paging");
+    } while (token);
+    return out;
+}
+// Drain an index-paged getPage the way processSDProductAds does (stop on an empty page).
+async function drainIndex(getPage, listKey) {
+    const out = [];
+    for (let i = 0; i < 20; i++) {
+        const page = await getPage(i);
+        if (!page[listKey].length) return out;
+        out.push(page[listKey]);
+    }
+    throw new Error("runaway paging");
+}
+// v3 token paging over a fixed record list, BATCH = 2.
+const v3Pages = (key, records) => (req) => {
+    const start = req.data?.nextToken ? Number(req.data.nextToken) : 0;
+    return { [key]: records.slice(start, start + 2), ...(start + 2 < records.length ? { nextToken: String(start + 2) } : {}) };
+};
+const plain = (x) => JSON.parse(JSON.stringify(x));
+
+async function bothPaths(spec) {
+    const legacy = loadFetcher(spec.file, spec.fn, spec.end, {}, spec);
+    const legacyOut = await spec.drain(await legacy.fetch(fetchArgs), spec.listKey);
+    assert.equal(legacy.unifiedCalls.length, 0, "default: legacy only");
+    const on = loadFetcher(spec.file, spec.fn, spec.end, ON(spec.slice), spec);
+    const unifiedOut = await spec.drain(await on.fetch(fetchArgs), spec.listKey);
+    assert.equal(on.legacyCalls.length, 0, "switched: no legacy call");
+    assert.equal(on.unifiedCalls.length, spec.unifiedPages.length, "every Unified page read once");
+    assert.equal(on.unifiedCalls[1].data.nextToken, "u1", "second Unified page asked for with the first page's token");
+    return { legacyOut: plain(legacyOut), unifiedOut: plain(unifiedOut), on };
+}
+
+test("SP campaigns: the persisted campaign records are identical on both paths across pages", async () => {
+    const v3 = [
+        { campaignId: "900719925474099312", name: "Brand - Exact", state: "ENABLED", startDate: "2026-03-01", budget: { budget: 25.5, budgetType: "DAILY" },
+            targetingType: "MANUAL", dynamicBidding: { strategy: "LEGACY_FOR_SALES", placementBidding: [{ placement: "PLACEMENT_TOP", percentage: 50 }] } },
+        { campaignId: "2", name: "Auto", state: "PAUSED", startDate: "2026-01-05", endDate: "2026-12-31", budget: { budget: 10, budgetType: "DAILY" },
+            targetingType: "AUTO", dynamicBidding: { strategy: "AUTO_FOR_SALES", placementBidding: [] } },
+        { campaignId: "3", name: "Old", state: "ARCHIVED", startDate: "2025-01-01", budget: { budget: 5, budgetType: "DAILY" }, targetingType: "MANUAL",
+            dynamicBidding: { strategy: "MANUAL", placementBidding: [{ placement: "PLACEMENT_PRODUCT_PAGE", percentage: 20 }] } },
+    ];
+    const daily = (v) => [{ recurrenceTimePeriod: "DAILY", budgetValue: { monetaryBudgetValue: { monetaryBudget: { value: v, currencyCode: "USD" } } } }];
+    const u1 = [
+        { campaignId: "900719925474099312", name: "Brand - Exact", state: "ENABLED", startDateTime: "2026-03-01T00:00:00-08:00", budgets: daily(25.5),
+            optimizations: { bidSettings: { bidStrategy: "SALES_DOWN_ONLY", bidAdjustments: { placementBidAdjustments: [{ placement: "TOP_OF_SEARCH", percentage: 50 }] } } } },
+        { campaignId: "2", name: "Auto", state: "PAUSED", startDateTime: "2026-01-05T00:00:00-08:00", endDateTime: "2026-12-31T23:59:59-08:00", budgets: daily(10),
+            autoCreationSettings: { autoCreateTargets: true }, optimizations: { bidSettings: { bidStrategy: "SALES_UP_AND_DOWN", bidAdjustments: { placementBidAdjustments: [] } } } },
+    ];
+    const u2 = [{ campaignId: "3", name: "Old", state: "ARCHIVED", startDateTime: "2025-01-01T00:00:00Z", budgets: daily(5),
+        optimizations: { bidSettings: { bidStrategy: "MANUAL", bidAdjustments: { placementBidAdjustments: [{ placement: "PRODUCT_PAGE", percentage: 20 }] } } } }];
+    const { legacyOut, unifiedOut, on } = await bothPaths({ file: "campaign.controller.js", fn: "fetchSPCampaignPage", end: "\nasync function processSBCampaigs(",
+        slice: "SP.campaigns", listKey: "campaigns", drain: drainTokens, legacyPages: v3Pages("campaigns", v3),
+        unifiedEntity: "campaigns", unifiedPages: [{ campaigns: u1, nextToken: "u1" }, { campaigns: u2 }] });
+    assert.deepEqual(unifiedOut, legacyOut);
+    assert.deepEqual(unifiedOut.map((p) => p.length), [2, 1], "BATCH-size chunks, like the legacy pages");
+    assert.deepEqual(Object.keys(unifiedOut[0][0]).sort(), ["budget", "budgetType", "campaignId", "configId", "currencyCode", "dynamicBidding",
+        "endDate", "name", "profileId", "startDate", "status", "targetingType", "timezone", "type"]);
+    assert.deepEqual(unifiedOut.flat().map((c) => [c.campaignId, c.status, c.targetingType]),
+        [["900719925474099312", "ENABLED", "MANUAL"], ["2", "PAUSED", "AUTO"], ["3", "ARCHIVED", "MANUAL"]]);
+    assert.deepEqual(on.unifiedCalls[0].data.adProductFilter, { include: ["SPONSORED_PRODUCTS"] });
+});
+
+test("SB ad groups: identical persisted records on both paths, archived kept", async () => {
+    const v3 = [
+        { adGroupId: "11", campaignId: "5", name: "g1", state: "ENABLED" },
+        { adGroupId: "12", campaignId: "5", name: "g2", state: "PAUSED" },
+        { adGroupId: "13", campaignId: "6", name: "g3", state: "ARCHIVED" },
+    ];
+    const { legacyOut, unifiedOut, on } = await bothPaths({ file: "adGroups.controller.js", fn: "fetchSBAdGroupsPage", end: "\nasync function fetchSDAdGroupsPage(",
+        slice: "SB.adGroups", listKey: "adGroups", drain: drainTokens, legacyPages: v3Pages("adGroups", v3),
+        unifiedEntity: "adGroups", unifiedPages: [{ adGroups: v3.slice(0, 1), nextToken: "u1" }, { adGroups: v3.slice(1) }] });
+    assert.deepEqual(unifiedOut, legacyOut);
+    assert.deepEqual(Object.keys(unifiedOut[0][0]).sort(), ["adGroupId", "campaignId", "configId", "currencyCode", "name", "profileId", "status", "timezone", "type"]);
+    assert.deepEqual(unifiedOut.flat().map((g) => g.status), ["ENABLED", "PAUSED", "ARCHIVED"]);
+    assert.deepEqual(on.unifiedCalls[0].data.adProductFilter, { include: ["SPONSORED_BRANDS"] });
+});
+
+const productAd = (adId, state, product) => ({ adId, adGroupId: "21", campaignId: "5", state,
+    creative: { productCreative: { productCreativeSettings: { advertisedProduct: product } } } });
+
+test("SP product ads: identical persisted records (sku, asin) on both paths", async () => {
+    const v3 = [
+        { adId: "31", adGroupId: "21", campaignId: "5", state: "ENABLED", sku: "SKU-1", asin: "B000TEST01" },
+        { adId: "32", adGroupId: "21", campaignId: "5", state: "PAUSED", sku: "SKU-2", asin: "B000TEST02" },
+        { adId: "33", adGroupId: "21", campaignId: "5", state: "ARCHIVED", sku: "SKU-3", asin: "B000TEST03" },
+    ];
+    const u = (n, state) => productAd(`3${n}`, state, { productIdType: "SKU", productId: `SKU-${n}`, resolvedProductIdType: "ASIN", resolvedProductId: `B000TEST0${n}` });
+    const { legacyOut, unifiedOut } = await bothPaths({ file: "productAds.controller.js", fn: "fetchSPProductAdsPage", end: "\nasync function fetchSDProductAdsPage(",
+        slice: "SP.ads", listKey: "productAds", drain: drainTokens, legacyPages: v3Pages("productAds", v3),
+        unifiedEntity: "ads", unifiedPages: [{ ads: [u(1, "ENABLED"), u(2, "PAUSED")], nextToken: "u1" }, { ads: [u(3, "ARCHIVED")] }] });
+    assert.deepEqual(unifiedOut, legacyOut);
+    assert.deepEqual(Object.keys(unifiedOut[0][0]).sort(), ["adGroupId", "adId", "asins", "campaignId", "configId", "currencyCode", "profileId", "sku", "status", "timezone", "type"]);
+    assert.deepEqual(unifiedOut.flat().map((a) => [a.adId, a.sku, a.asins, a.status]),
+        [["31", "SKU-1", "B000TEST01", "ENABLED"], ["32", "SKU-2", "B000TEST02", "PAUSED"], ["33", "SKU-3", "B000TEST03", "ARCHIVED"]]);
+});
+
+test("SD product ads: identical persisted records on both paths with startIndex paging", async () => {
+    const v3 = [
+        { adId: 41, adGroupId: 21, campaignId: 5, state: "enabled", asin: "B000TEST04" },
+        { adId: 42, adGroupId: 21, campaignId: 5, state: "paused", asin: "B000TEST05" },
+        { adId: 43, adGroupId: 21, campaignId: 5, state: "archived", sku: "SKU-6", asin: "B000TEST06" },
+    ];
+    const legacyPages = (req) => { const start = Number(/startIndex=(\d+)/.exec(req.url)[1]); return v3.slice(start, start + 2); };
+    const ads = [
+        productAd("41", "ENABLED", { productIdType: "ASIN", productId: "B000TEST04" }),
+        productAd("42", "PAUSED", { productIdType: "ASIN", productId: "B000TEST05" }),
+        productAd("43", "ARCHIVED", { productIdType: "SKU", productId: "SKU-6", resolvedProductIdType: "ASIN", resolvedProductId: "B000TEST06" }),
+    ];
+    const { legacyOut, unifiedOut } = await bothPaths({ file: "productAds.controller.js", fn: "fetchSDProductAdsPage", end: "\nexports.manualListProductAdsFromAmazon",
+        slice: "SD.ads", listKey: "productAds", drain: drainIndex, legacyPages,
+        unifiedEntity: "ads", unifiedPages: [{ ads: ads.slice(0, 2), nextToken: "u1" }, { ads: ads.slice(2) }] });
+    // Legacy SD returns numeric IDs; Unified returns strings. Mongo casts both to the Number schema type,
+    // so the stored values are equal; everything else is identical.
+    const asStored = (pages) => pages.map((p) => p.map((a) => ({ ...a, adId: Number(a.adId), adGroupId: Number(a.adGroupId), campaignId: Number(a.campaignId) })));
+    assert.deepEqual(asStored(unifiedOut), asStored(legacyOut));
+    assert.deepEqual(unifiedOut.flat().map((a) => [a.adId, a.status, a.sku, a.asins]),
+        [["41", "ENABLED", null, "B000TEST04"], ["42", "PAUSED", null, "B000TEST05"], ["43", "ARCHIVED", "SKU-6", "B000TEST06"]]);
+});

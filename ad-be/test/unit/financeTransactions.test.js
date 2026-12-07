@@ -112,8 +112,53 @@ test("regression: a USD 42 v0 adjustment with no v2024 transactions does not pas
     assert.deepEqual(result.summary.nonOrderBucketsFailing, ["adjustments:unmapped"]);
     const mapped = compareWindow(usd42, [], { nonOrderMap: adjustmentMap });
     assert.equal(mapped.summary.passed, false);
-    assert.deepEqual(mapped.summary.nonOrderBucketsFailing, ["adjustments:currency-differs"], "USD 42 against nothing");
+    assert.deepEqual(mapped.summary.nonOrderBucketsFailing, ["adjustments:missing-in-v2024"], "USD 42 against nothing");
 });
+
+// Reviewer reproductions: each of these returned passed: true with zero v2024 transactions.
+const oneCent = { AdjustmentEventList: [{ AdjustmentType: "ReserveDebit", AdjustmentAmount: money(0.01, "USD") }] };
+const offsetting = { AdjustmentEventList: [{ AdjustmentType: "ReserveCredit", AdjustmentAmount: money(42, "USD") },
+    { AdjustmentType: "ReserveDebit", AdjustmentAmount: money(-42, "USD") }] };
+const missingAmount = { AdjustmentEventList: [{ AdjustmentType: "ReserveDebit", AdjustmentAmount: { CurrencyCode: "USD" } }] };
+
+test("regression: one-cent, offsetting and missing-amount v0 adjustments with zero v2024 transactions never pass", () => {
+    for (const [label, events] of [["one cent", oneCent], ["offsetting", offsetting], ["missing amount", missingAmount]]) {
+        const unmapped = compareWindow(events, []);
+        assert.equal(unmapped.summary.passed, false, `${label}: default map`);
+        assert.deepEqual(unmapped.summary.nonOrderBucketsFailing, ["adjustments:unmapped"], label);
+        const mapped = compareWindow(events, [], { nonOrderMap: adjustmentMap });
+        assert.equal(mapped.summary.passed, false, `${label}: reviewed map`);
+        assert.deepEqual(mapped.summary.nonOrderBucketsFailing, ["adjustments:missing-in-v2024"], label);
+    }
+    const bad = compareWindow(missingAmount, [], { nonOrderMap: adjustmentMap });
+    assert.equal(bad.summary.v0InvalidAmounts, 1);
+    assert.deepEqual(bad.v0InvalidAmounts, [{ where: "AdjustmentEventList", field: "AdjustmentAmount", problem: "missing-amount" }]);
+    assert.equal(compareWindow({ AdjustmentEventList: [{ AdjustmentAmount: { CurrencyAmount: 5 } }] }, []).summary.v0InvalidAmounts, 1, "no currency");
+});
+
+test("coverage before tolerance: a one-cent difference fails, offsetting money needs offsetting evidence", () => {
+    const adj = (id, amount, extra = {}) => ({ ...tx(id, null, amount, { type: "Adjustment", ...extra }), totalAmount: cur(amount, "USD") });
+    const centOff = compareWindow(usd42, [adj("C1", 42.01)], { nonOrderMap: adjustmentMap });
+    assert.deepEqual(centOff.summary.nonOrderBucketsFailing, ["adjustments:amount-differs"], "one cent is a difference");
+    const oneCentMatched = compareWindow(oneCent, [adj("C2", 0.01)], { nonOrderMap: adjustmentMap });
+    assert.equal(oneCentMatched.summary.passed, true, JSON.stringify(oneCentMatched.summary));
+    const offsetMatched = compareWindow(offsetting, [adj("C3", 42), adj("C4", -42)], { nonOrderMap: adjustmentMap });
+    assert.equal(offsetMatched.summary.passed, true, JSON.stringify(offsetMatched.summary));
+    const offsetOtherCurrency = compareWindow(offsetting, [{ ...adj("C5", 0), totalAmount: cur(0, "EUR") }], { nonOrderMap: adjustmentMap });
+    assert.deepEqual(offsetOtherCurrency.summary.nonOrderBucketsFailing, ["adjustments:currency-differs"], "a zero net still has a currency");
+    // v2024 non-order money with no v0 event is not silently accepted either.
+    const extra = compareWindow({ ...v0Only42 }, [adj("C6", 42), adj("C7", 0.01)], { nonOrderMap: { ...adjustmentMap, serviceFees: { ...adjustmentMap.serviceFees, v2024Types: ["ServiceFee"] } } });
+    assert.equal(extra.summary.passed, true, JSON.stringify(extra.summary));
+    const stray = compareWindow(v0Only42, [adj("C8", 42.01), { ...tx("C9", null, 0, { type: "ServiceFee" }), totalAmount: cur(0, "USD") }],
+        { nonOrderMap: { ...adjustmentMap, serviceFees: { ...adjustmentMap.serviceFees, v2024Types: ["ServiceFee"] } } });
+    assert.deepEqual(stray.summary.nonOrderBucketsFailing, ["serviceFees:v2024-only"]);
+    const unclaimedZero = compareWindow(v0Only42, [adj("C10", 42.01), { ...tx("C11", null, 0, { type: "Retrocharge" }), totalAmount: cur(0, "USD") }], { nonOrderMap: adjustmentMap });
+    assert.deepEqual(unclaimedZero.summary.v2024UnexplainedNonOrderTypes, ["Retrocharge"], "an unclaimed type counts even at 0.00");
+    // A v2024 transaction without a currency is invalid too.
+    const noCurrency = compareWindow(usd42, [{ ...adj("C12", 42), totalAmount: { currencyAmount: 42 } }], { nonOrderMap: adjustmentMap });
+    assert.deepEqual([noCurrency.summary.v2024MissingCurrencies, noCurrency.summary.passed], [1, false]);
+});
+const v0Only42 = { AdjustmentEventList: [{ AdjustmentType: "ReserveDebit", AdjustmentAmount: money(42.01, "USD") }] };
 
 test("non-order buckets compare by currency and applicable status", () => {
     const eur = compareWindow(usd42, [tx("A1", null, 42, { type: "Adjustment" })].map((t) => ({ ...t, totalAmount: cur(42, "EUR") })), { nonOrderMap: adjustmentMap });

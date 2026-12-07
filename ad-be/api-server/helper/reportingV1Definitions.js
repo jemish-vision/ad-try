@@ -58,6 +58,20 @@ const NO_CONSUMER = /^(purchases|sales)(1d|30d)$|^retailer$/;
 // names, statuses, dates, match types, placements) is compared as an exact string.
 const METRIC_COLUMN = /^(impressions|clicks|cost|spend|costPerClick|clickThroughRate|topOfSearchImpressionShare|campaignBudgetAmount|keywordBid|purchases|sales|unitsSoldClicks)(1d|7d|14d|30d)?$/;
 const isMetricColumn = (column) => METRIC_COLUMN.test(column);
+
+/**
+ * Columns a row may leave blank, because the importer accepts a blank there (evidence, 2026-12-07):
+ *   keywordBid                  reportExtendedEntities.helper.js sets it only when not null/undefined
+ *   topOfSearchImpressionShare  reportExtendedEntities.helper.js sets it only when defined
+ *   campaignBudgetAmount        reportNormalization.helper.js keeps undefined; reportExtendedEntities sets it only when defined
+ *   advertisedAsin              reportNormalization.helper.js writes `|| ""`
+ *   costPerClick, clickThroughRate  not read by the importers; derived metrics are recomputed (calcMetrics)
+ * Everything else the importer reads strictly: date (YYYY-MM-DD), impressions, clicks, cost/spend,
+ * purchases{7d|14d}, sales{7d|14d} go through parseStrictMetric, which throws on a missing value.
+ * Whether Amazon's v1 report can legitimately leave these blank is part of the pending field mapping.
+ */
+const OPTIONAL_COLUMNS = Object.freeze(["keywordBid", "topOfSearchImpressionShare", "campaignBudgetAmount", "advertisedAsin", "costPerClick", "clickThroughRate"]);
+const optionalColumns = (columns) => columns.filter((c) => OPTIONAL_COLUMNS.includes(c));
 const metricColumns = (columns) => columns.filter(isMetricColumn);
 
 function columnsFor(flow, accountType) {
@@ -113,5 +127,5 @@ function flowStatus(env = process.env) {
     });
 }
 
-module.exports = { FLOWS, columnsFor, dropOnV1, consumedColumns, readyForV1, V1_FIELDS, isMetricColumn, metricColumns,
+module.exports = { FLOWS, columnsFor, dropOnV1, consumedColumns, readyForV1, V1_FIELDS, isMetricColumn, metricColumns, OPTIONAL_COLUMNS, optionalColumns,
     enabledV1Flows, reportingProviderFor, flowStatus };

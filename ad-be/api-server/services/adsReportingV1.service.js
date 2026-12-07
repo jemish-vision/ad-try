@@ -191,36 +191,62 @@ function toImporterRows(rows, fieldMap) {
  * sides have rows, keys match one to one, and no column differs.
  */
 /**
- * Compare v3 and v1 importer rows. Tolerance applies only to the columns listed in `metrics`; every other column
- * (IDs, names, statuses, dates) is compared as an exact string, so "9007199254740992" never equals
- * "9007199254740993" and "1" never equals "1.0".
+ * Compare v3 and v1 importer rows.
+ *
+ * Row validity comes first, on each side separately: every key column must be present (a date key must be
+ * YYYY-MM-DD), and every declared metric must be a finite number unless it is listed in `optional`. A row that
+ * fails is counted as invalid and never matched, even when the other side is blank in the same way.
+ * Then, for valid rows: tolerance applies only to the columns listed in `metrics`; every other column (IDs,
+ * names, statuses, dates) is compared as an exact string, so "9007199254740992" never equals
+ * "9007199254740993" and "1" never equals "1.0". An optional column may be blank on both sides.
  */
-function compareReportRows(v3Rows, v1Rows, { keyColumns, columns, metrics = [], tolerance = 0.005 }) {
+function compareReportRows(v3Rows, v1Rows, { keyColumns, columns, metrics = [], optional = [], tolerance = 0.005 }) {
     const metricSet = new Set(metrics);
-    const unknown = [...metricSet].filter((c) => !columns.includes(c));
-    if (unknown.length) throw new Error(`Metric columns not in the compared columns: ${unknown.join(", ")}`);
-    const keyOf = (row) => keyColumns.map((c) => String(row?.[c] ?? "")).join("|");
-    const index = (rows) => {
+    const optionalSet = new Set(optional);
+    const unknown = [...metricSet, ...optionalSet].filter((c) => !columns.includes(c) && !keyColumns.includes(c));
+    if (unknown.length) throw new Error(`Metric or optional columns not in the compared columns: ${unknown.join(", ")}`);
+    const optionalKeys = keyColumns.filter((c) => optionalSet.has(c));
+    if (optionalKeys.length) throw new Error(`Key columns cannot be optional: ${optionalKeys.join(", ")}`);
+    const blank = (v) => v === undefined || v === null || (typeof v === "string" && v.trim() === "");
+    const finite = (v) => !blank(v) && typeof v !== "boolean" && typeof v !== "object" && Number.isFinite(Number(v));
+    const problemsOf = (row) => {
+        const problems = [];
+        for (const c of keyColumns) {
+            if (blank(row?.[c])) problems.push(`${c}: missing key`);
+            else if (c === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(String(row[c]))) problems.push(`date: not YYYY-MM-DD`);
+        }
+        for (const c of metricSet) {
+            if (optionalSet.has(c) && blank(row?.[c])) continue;
+            if (!finite(row?.[c])) problems.push(`${c}: ${blank(row?.[c]) ? "missing metric" : "not a number"}`);
+        }
+        return problems;
+    };
+    const keyOf = (row) => keyColumns.map((c) => String(row[c])).join("|");
+    const invalidExamples = [];
+    const index = (rows, side) => {
         const map = new Map();
         let duplicates = 0;
-        for (const row of rows || []) {
+        let invalid = 0;
+        (rows || []).forEach((row, i) => {
+            const problems = problemsOf(row);
+            if (problems.length) {
+                invalid++;
+                if (invalidExamples.length < 5) invalidExamples.push({ side, row: i, problems });
+                return;
+            }
             const key = keyOf(row);
             if (map.has(key)) duplicates++;
             map.set(key, row);
-        }
-        return { map, duplicates };
+        });
+        return { map, duplicates, invalid };
     };
-    const blank = (v) => v === undefined || v === null || v === "";
     const exact = (x, y) => String(x ?? "") === String(y ?? "");
     const metricEqual = (x, y) => {
-        if (blank(x) || blank(y)) return blank(x) && blank(y); // a missing metric is never read as 0
-        const nx = Number(x);
-        const ny = Number(y);
-        if (!Number.isFinite(nx) || !Number.isFinite(ny)) return exact(x, y);
-        return Math.abs(nx - ny) <= tolerance;
+        if (blank(x) || blank(y)) return blank(x) && blank(y); // only reachable for optional metrics
+        return Math.abs(Number(x) - Number(y)) <= tolerance;
     };
-    const a = index(v3Rows);
-    const b = index(v1Rows);
+    const a = index(v3Rows, "v3");
+    const b = index(v1Rows, "v1");
     const columnDiffs = {};
     const examples = [];
     let matched = 0;
@@ -239,12 +265,14 @@ function compareReportRows(v3Rows, v1Rows, { keyColumns, columns, metrics = [], 
                 if (examples.length < 5) examples.push({ key, column, v3: x, v1: y });
             }
         }
-    if (clean) matched++;
+        if (clean) matched++;
     }
     const v1Only = [...b.map.keys()].filter((key) => !a.map.has(key)).length;
-    const empty = a.map.size === 0 && b.map.size === 0;
-    const passed = !empty && v3Only === 0 && v1Only === 0 && a.duplicates === 0 && b.duplicates === 0 && Object.keys(columnDiffs).length === 0;
+    const empty = a.map.size === 0 && b.map.size === 0 && a.invalid === 0 && b.invalid === 0;
+    const passed = !empty && a.invalid === 0 && b.invalid === 0 && v3Only === 0 && v1Only === 0 && a.duplicates === 0 && b.duplicates === 0
+        && Object.keys(columnDiffs).length === 0;
     return { status: empty ? "no-data" : passed ? "pass" : "fail", passed, v3Rows: a.map.size, v1Rows: b.map.size, matched, v3Only, v1Only,
+        invalidRows: { v3: a.invalid, v1: b.invalid }, invalidExamples,
         duplicateKeys: { v3: a.duplicates, v1: b.duplicates }, columnDiffs, examples };
 }
 

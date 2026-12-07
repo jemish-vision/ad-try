@@ -130,8 +130,9 @@ test("report comparison: IDs and labels are exact strings; tolerance applies onl
     assert.deepEqual(r.compareReportRows([base], [{ ...base, keywordId: "100.0" }], opts).columnDiffs, { keywordId: 1 });
     // Metrics still accept string/number and sub-tolerance differences, but a missing metric is not zero.
     assert.equal(r.compareReportRows([base], [{ ...base, impressions: "10", cost: "1.502" }], opts).passed, true);
-    assert.deepEqual(r.compareReportRows([base], [{ ...base, sales7d: undefined }], opts).columnDiffs, { sales7d: 1 });
-    assert.deepEqual(r.compareReportRows([{ ...base, sales7d: 0 }], [{ ...base, sales7d: null }], opts).columnDiffs, { sales7d: 1 });
+    const missing = r.compareReportRows([base], [{ ...base, sales7d: undefined }], opts);
+    assert.deepEqual([missing.passed, missing.invalidRows, missing.invalidExamples[0].problems], [false, { v3: 0, v1: 1 }, ["sales7d: missing metric"]]);
+    assert.deepEqual(r.compareReportRows([{ ...base, sales7d: 0 }], [{ ...base, sales7d: null }], opts).invalidRows, { v3: 0, v1: 1 });
     // With no metrics declared, nothing gets a tolerance.
     assert.deepEqual(r.compareReportRows([base], [{ ...base, cost: 1.501 }], { keyColumns: ["date"], columns }).columnDiffs, { cost: 1 });
     // A metric that is not a compared column is a caller error, not a silent pass.
@@ -190,4 +191,40 @@ test("incomplete v1 data is refused, never filled with zero", () => {
     assert.throws(() => r.toImporterRows([{ "date.value": "2026-11-01", "campaign.id": "1" }], map), /Row 0 has no metric\.impressions/);
     const rows = r.toImporterRows([{ "date.value": "2026-11-01", "campaign.id": "1", "metric.impressions": 0 }], map);
     assert.deepEqual(rows, [{ date: "2026-11-01", campaignId: "1", impressions: 0 }], "a real zero is kept");
+});
+
+test("regression: a row with a null key part and a null required metric on BOTH sides never passes", () => {
+    const opts = { keyColumns: ["date", "campaignId"], columns: ["campaignName", "impressions", "clicks"], metrics: ["impressions", "clicks"] };
+    const row = { date: "2026-11-01", campaignId: null, campaignName: "A", impressions: 10, clicks: null };
+    const result = r.compareReportRows([row], [{ ...row }], opts);
+    assert.equal(result.passed, false);
+    assert.equal(result.status, "fail");
+    assert.deepEqual(result.invalidRows, { v3: 1, v1: 1 });
+    assert.deepEqual(result.invalidExamples[0].problems, ["campaignId: missing key", "clicks: missing metric"]);
+    assert.equal(result.matched, 0);
+    // Each problem alone is enough; an empty string, a bad date and a non-number count too.
+    const ok = { date: "2026-11-01", campaignId: "1", campaignName: "A", impressions: 10, clicks: 2 };
+    for (const bad of [{ campaignId: "" }, { date: "11/01/2026" }, { clicks: "n/a" }, { impressions: true }, { clicks: "   " }]) {
+        const one = r.compareReportRows([{ ...ok, ...bad }], [{ ...ok, ...bad }], opts);
+        assert.equal(one.passed, false, JSON.stringify(bad));
+    }
+    assert.equal(r.compareReportRows([ok], [{ ...ok }], opts).passed, true);
+});
+
+test("an optional column the importer accepts blank may be blank on both sides; one-sided blanks still differ", () => {
+    const defs = require("../../api-server/helper/reportingV1Definitions");
+    const flow = defs.FLOWS.find((f) => f.id === "sp-targeting");
+    const columns = defs.consumedColumns(flow, "seller");
+    assert.deepEqual(defs.optionalColumns(columns), ["campaignBudgetAmount", "keywordBid", "topOfSearchImpressionShare"]);
+    const opts = { keyColumns: ["date", "campaignId", "targeting"], columns: ["impressions", "clicks", "keywordBid", "topOfSearchImpressionShare"],
+        metrics: ["impressions", "clicks", "keywordBid", "topOfSearchImpressionShare"], optional: ["keywordBid", "topOfSearchImpressionShare"] };
+    // An auto-targeting clause has no keyword bid, and a row with no top-of-search impressions has no share.
+    const auto = { date: "2026-11-01", campaignId: "1", targeting: "close-match", impressions: 4, clicks: 0, keywordBid: null, topOfSearchImpressionShare: undefined };
+    assert.equal(r.compareReportRows([auto], [{ ...auto }], opts).passed, true);
+    assert.deepEqual(r.compareReportRows([auto], [{ ...auto, keywordBid: 0.75 }], opts).columnDiffs, { keywordBid: 1 });
+    // Optional does not mean any value: a present optional metric must still be a number.
+    assert.deepEqual(r.compareReportRows([auto], [{ ...auto, keywordBid: "high" }], opts).invalidRows, { v3: 0, v1: 1 });
+    // A required metric is never optional, and a key column cannot be declared optional.
+    assert.equal(r.compareReportRows([{ ...auto, clicks: null }], [{ ...auto, clicks: null }], opts).passed, false);
+    assert.throws(() => r.compareReportRows([auto], [auto], { ...opts, optional: ["campaignId"] }), /Key columns cannot be optional/);
 });

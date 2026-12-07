@@ -12,7 +12,7 @@
  */
 const fs = require("node:fs");
 const zlib = require("node:zlib");
-const { FLOWS, consumedColumns, dropOnV1, readyForV1, V1_FIELDS, metricColumns } = require("../api-server/helper/reportingV1Definitions");
+const { FLOWS, consumedColumns, dropOnV1, readyForV1, V1_FIELDS, metricColumns, optionalColumns } = require("../api-server/helper/reportingV1Definitions");
 const { toImporterRows, compareReportRows } = require("../api-server/services/adsReportingV1.service");
 
 const arg = (name, fallback = null) => {
@@ -52,8 +52,8 @@ function main() {
     const v1Rows = toImporterRows(load(arg("v1")), fieldMap);
     const keyColumns = KEY_COLUMNS.filter((c) => columns.includes(c));
     // Tolerance only on declared metrics; IDs, names and statuses must match as exact strings.
-    const result = compareReportRows(v3Rows, v1Rows, { keyColumns, columns, metrics: metricColumns(columns) });
-    console.log(`${flow.id}: ${result.status.toUpperCase()}  v3 ${result.v3Rows}  v1 ${result.v1Rows}  matched ${result.matched}  v3-only ${result.v3Only}  v1-only ${result.v1Only}`
+    const result = compareReportRows(v3Rows, v1Rows, { keyColumns, columns, metrics: metricColumns(columns), optional: optionalColumns(columns) });
+    console.log(`${flow.id}: ${result.status.toUpperCase()}  v3 ${result.v3Rows}  v1 ${result.v1Rows}  matched ${result.matched}  v3-only ${result.v3Only}  v1-only ${result.v1Only}  invalid v3/v1 ${result.invalidRows.v3}/${result.invalidRows.v1}`
         + (Object.keys(result.columnDiffs).length ? `  column diffs ${JSON.stringify(result.columnDiffs)}` : ""));
     // Examples carry entity IDs: keep the output file local.
     fs.writeFileSync(arg("out", `reporting-v1-compare-${flow.id}.json`), JSON.stringify({ flow: flow.id, account, ...result }, null, 2));

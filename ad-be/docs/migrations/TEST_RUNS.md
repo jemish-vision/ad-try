@@ -1,24 +1,24 @@
 # Amazon API migration: test runs and live-check list
 
-Round 2, December 7, 2026. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
+Rounds 2 and 3, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is staged, not committed or pushed. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
 
 Runtime: Node `v22.23.5`, `node:test`. Commands run from `ad-be/`.
 
-## 1. Round 2 targeted tests
+## 1. Targeted tests (round 3)
 
 ```bash
 node --test test/unit/sbManualCollection.test.js test/unit/financeTransactions.test.js test/unit/unifiedAdsRead.test.js test/unit/unifiedReadSwitch.test.js test/unit/adsReportingV1.test.js test/unit/catalogItems.test.js test/unit/feesEstimateBatch.test.js
 ```
 
-Result: 68 tests, 68 pass, 0 fail.
+Result: **81 tests, 81 pass, 0 fail, 0 cancelled** (round 2: 68 tests, 68 pass).
 
 | File | Tests | Covers |
 |---|---|---|
-| `test/unit/sbManualCollection.test.js` | 10 | ADS-01 body for Store and product-list landing pages, input errors, 207 parsing, controller flow with Amazon mocked |
-| `test/unit/financeTransactions.test.js` | 13 | SP-02 comparison, including the USD 42 non-order false-pass regression |
+| `test/unit/sbManualCollection.test.js` | 15 | ADS-01 body and input errors; controller flow against a stateful fake Amazon: ad rejected after campaign and ad group, blind resubmit refused, resume without duplicates, timeout after Amazon accepted the campaign or the ad, targeting rejected or unclear after the ad, success without an ID, throttling, malformed or unknown resume |
+| `test/unit/financeTransactions.test.js` | 15 | SP-02 comparison: one-cent adjustment, offsetting adjustments and a missing v0 amount, each with zero v2024 transactions; coverage before tolerance; the USD 42 regression |
 | `test/unit/unifiedAdsRead.test.js` | 16 | Unified adapter and parity, including the SB ads diagnostics-field regression |
-| `test/unit/unifiedReadSwitch.test.js` | 5 | Legacy-default switch and pager, and the real SP ad group fetcher on both paths |
-| `test/unit/adsReportingV1.test.js` | 13 | Reporting v1 client, provider stamping, setting, incomplete data, 2^53 ID regression |
+| `test/unit/unifiedReadSwitch.test.js` | 9 | Legacy-default switch and pager; all five wired fetchers (SP campaigns, SP and SB ad groups, SP and SD product ads) run over multiple pages on both paths, with identical persisted documents and exact persisted key sets |
+| `test/unit/adsReportingV1.test.js` | 15 | Reporting v1 client, provider stamping, setting, 2^53 ID regression; the null-ID/null-metric row on both sides fails; an optional column blank on both sides passes |
 | `test/unit/catalogItems.test.js` | 5 | Catalog aliases and both entry points (`checkASIN`, `productSearchOnAmazon`) |
 | `test/unit/feesEstimateBatch.test.js` | 6 | Fee ordering, mixed success, failed items, 429, cache isolation by currency |
 
@@ -29,6 +29,14 @@ Mutation checks: each guard below was reverted and its tests were seen to fail, 
 - SB ads diagnostics fields in parity (4 tests failed)
 - Exact-string report comparison (1 test failed)
 - Report provider stamping hook (1 test failed)
+
+Round 3 mutation checks:
+
+- SB name lookup before create removed (2 tests failed)
+- SB hold after an unclear targeting outcome removed (1 test failed)
+- Finance bucket coverage gate removed (2 tests failed)
+- Reporting invalid-row rejection removed (3 tests failed)
+- Unified adapter `targetingType` or `asin` broken (4 tests failed)
 
 ## 2. Full suites, baseline versus final
 
@@ -52,7 +60,8 @@ The first command is `npm test`, which `predeploy` also runs. It is the deployme
 |---|---|---|---|
 | Baseline `928bc56` (before the migration work) | 669 tests, 658 pass, 5 fail, 6 cancelled | did not finish in 600 s (`not ok 79` Redis auth primitives, `not ok 80` distributed concurrency) | 1 fail |
 | Pre-round `dd18d98` (round 1, as pushed) | 707 tests, 696 pass, 5 fail, 6 cancelled | did not finish in 600 s (same two failures) | 1 fail |
-| Final (round 2, staged) | **737 tests, 726 pass, 5 fail, 6 cancelled** | did not finish in 600 s (same two failures) | 1 fail |
+| Round 2 (`c1df7a0`) | 737 tests, 726 pass, 5 fail, 6 cancelled | did not finish in 600 s (same two failures) | 1 fail |
+| Round 3 (staged) | **750 tests, 739 pass, 5 fail, 6 cancelled** | did not finish in 600 s (same two failures) | 1 fail |
 
 The 5 failing files are the same in all three trees:
 
@@ -66,7 +75,7 @@ rulesProcessor fails identically on all three trees under the same runner: `Type
 
 The root suite needs Redis, which is not available here. It hangs after the two Redis tests on every tree.
 
-This round adds 30 tests (707 → 737), introduces no new failures and skips no tests. The 6 cancelled tests are the same ones in every tree.
+Round 2 added 30 tests (707 → 737) and round 3 adds 13 (737 → 750). Neither round introduces a new failure or skips a test. The 6 cancelled tests are the same ones in every tree.
 
 ## 3. Static checks
 
@@ -74,7 +83,7 @@ This round adds 30 tests (707 → 737), introduces no new failures and skips no 
 git diff --cached --check
 ```
 
-Result: no output, exit 0. The changes are staged, not committed, not pushed.
+Result: no output, exit 0 (round 2 and round 3). `git diff --check` on the working tree: no output, exit 0.
 
 ```bash
 node --check <each changed .js file>
@@ -105,6 +114,13 @@ Read-only throughout. Use a read-only Mongo user, keep outputs redacted (the def
   - The title is never truncated.
   - Nothing switches to Auto Collection.
 - **Fail:** anything else. Note the deadline: January 2027.
+- **Recovery cases (round 3; contract in [SB_CREATE_API.md](SB_CREATE_API.md)):**
+  5. Case 4 again, then the same body resent with no `resume`. Expected: 409 `conflict` naming the existing campaign ID. No second campaign appears in `POST /sb/v4/campaigns/list`.
+  6. The case 4 body with a valid ASIN list and the `resume` object from case 4's response. Expected: 200, the same `campaignId` and `adGroupId`, one new ad, and exactly one campaign, ad group and ad of that name in the list operations.
+  7. A keyword-targeted request with one keyword Amazon rejects (for example, a bid below the minimum). Expected: 203 with `failedStep: "targeting"`, and every confirmed ID including `adId`. A resume after fixing the bid creates the keyword only, and no second ad.
+  8. Exact-name lookup timing: create a campaign, then immediately call `POST /sb/v4/campaigns/list` with `nameFilter` `EXACT_MATCH`. Record how long the new campaign takes to appear. Reconciliation after a timeout depends on it.
+  9. Record whether `/sb/keywords` returns an array or an object for a 207 with one rejected keyword. If it returns an array, case 7 is reported as success today: this is a pre-existing gap and a release gate.
+- **Recovery pass:** no duplicate campaign, ad group or ad in any case, and every failed response lists exactly the IDs that exist in Amazon.
 
 ### 4.2 Unified reads (ADS-05/06/07)
 
@@ -148,6 +164,7 @@ node scripts/finance-transactions-compare.js --config <configId> --profile <prof
 - **Pass:**
   - `passed: true` under a reviewed non-order map (`--non-order-map map.json`), with every v2024 transaction type in the map backed by a v0 event in the same window.
   - `nonOrderBucketsFailing`, `v2024UnexplainedNonOrderTypes` and `v0UnmappedEventTypes` are all empty.
+  - `v0InvalidAmounts`, `v2024MissingAmounts` and `v2024MissingCurrencies` are all 0. Amounts are compared to the cent, so a one-cent difference fails.
 - **Fail:**
   - an empty or incomplete window
   - any currency, status or amount difference
@@ -171,6 +188,7 @@ node scripts/reporting-v1-compare.js --list
   - IDs and names equal as exact strings
   - metrics within 0.005
   - no missing metric read as 0
+  - `invalidRows` is 0 on both sides (no missing key part, malformed date, or missing required metric, even when both sides are blank)
 - **Fail:** anything else.
 
 ### 4.5 Seller smoke (SP-03, SP-04)

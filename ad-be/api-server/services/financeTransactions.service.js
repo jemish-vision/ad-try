@@ -12,7 +12,9 @@
  */
 
 const MAX_PAGES = 10_000;
-const TOLERANCE = 0.01;
+// Amounts are compared to the cent: rounded to two decimals, then equal. A one-cent difference is a difference.
+const cents = (value) => Math.round(Number(value) * 100);
+const sameCents = (a, b) => cents(a) === cents(b);
 
 const toAmount = (currency) => {
     if (currency?.currencyAmount === undefined || currency?.currencyAmount === null) return null;
@@ -112,34 +114,45 @@ function normalizeTransaction(tx) {
 
 // ---------------------------------------------------------------- Finance v0 (current writer)
 
-const amountOf = (value) => {
-    const n = Number(value?.CurrencyAmount);
-    return Number.isFinite(n) ? n : 0;
-};
+/** A v0 money object is usable only with a finite CurrencyAmount and a CurrencyCode. */
+function moneyProblem(money) {
+    if (!money || typeof money !== "object") return "missing";
+    const raw = money.CurrencyAmount;
+    if (raw === undefined || raw === null || raw === "" || !Number.isFinite(Number(raw))) return "missing-amount";
+    if (typeof money.CurrencyCode !== "string" || !money.CurrencyCode) return "missing-currency";
+    return null;
+}
+const amountOf = (value) => Number(value.CurrencyAmount);
 
-/** Adds every money value in `list[key]` into `bucket` (currency -> amount). */
-function addMoney(bucket, list, key) {
+/**
+ * Adds every money value in `list[key]` into `bucket` (currency -> amount). A money object that is present
+ * but unusable is recorded in `issues` (never counted as 0). An absent money object is not an error here:
+ * order-level lists carry only the charge types that apply.
+ */
+function addMoney(bucket, list, key, issues, where) {
     for (const entry of list || []) {
         const money = entry?.[key];
-        if (!money || money.CurrencyAmount === undefined || money.CurrencyAmount === null) continue;
-        const code = money.CurrencyCode || "UNKNOWN";
-        bucket[code] = (bucket[code] || 0) + amountOf(money);
+        if (money === undefined || money === null) continue;
+        const problem = moneyProblem(money);
+        if (problem) { issues?.push({ where, field: key, problem }); continue; }
+        bucket[money.CurrencyCode] = (bucket[money.CurrencyCode] || 0) + amountOf(money);
     }
 }
 
 /** Net of one Shipment or Refund event per currency: charges, fees, promotions and withheld tax. */
-function shipmentNet(event, adjusted) {
+function shipmentNet(event, adjusted, issues) {
     const net = {};
+    const where = `${adjusted ? "RefundEventList" : "ShipmentEventList"}:${event.AmazonOrderId || "?"}`;
     for (const item of (adjusted ? event.ShipmentItemAdjustmentList : event.ShipmentItemList) || []) {
-        addMoney(net, adjusted ? item.ItemChargeAdjustmentList : item.ItemChargeList, "ChargeAmount");
-        addMoney(net, adjusted ? item.ItemFeeAdjustmentList : item.ItemFeeList, "FeeAmount");
-        addMoney(net, adjusted ? item.PromotionAdjustmentList : item.PromotionList, "PromotionAmount");
-        for (const withheld of item.ItemTaxWithheldList || []) addMoney(net, withheld.TaxesWithheld, "ChargeAmount");
+        addMoney(net, adjusted ? item.ItemChargeAdjustmentList : item.ItemChargeList, "ChargeAmount", issues, where);
+        addMoney(net, adjusted ? item.ItemFeeAdjustmentList : item.ItemFeeList, "FeeAmount", issues, where);
+        addMoney(net, adjusted ? item.PromotionAdjustmentList : item.PromotionList, "PromotionAmount", issues, where);
+        for (const withheld of item.ItemTaxWithheldList || []) addMoney(net, withheld.TaxesWithheld, "ChargeAmount", issues, where);
     }
-    addMoney(net, adjusted ? event.OrderChargeAdjustmentList : event.OrderChargeList, "ChargeAmount");
-    addMoney(net, adjusted ? event.ShipmentFeeAdjustmentList : event.ShipmentFeeList, "FeeAmount");
-    addMoney(net, adjusted ? event.OrderFeeAdjustmentList : event.OrderFeeList, "FeeAmount");
-    addMoney(net, event.DirectPaymentList, "DirectPaymentAmount");
+    addMoney(net, adjusted ? event.OrderChargeAdjustmentList : event.OrderChargeList, "ChargeAmount", issues, where);
+    addMoney(net, adjusted ? event.ShipmentFeeAdjustmentList : event.ShipmentFeeList, "FeeAmount", issues, where);
+    addMoney(net, adjusted ? event.OrderFeeAdjustmentList : event.OrderFeeList, "FeeAmount", issues, where);
+    addMoney(net, event.DirectPaymentList, "DirectPaymentAmount", issues, where);
     return net;
 }
 
@@ -159,13 +172,26 @@ function summarizeV0(financialEvents) {
         return orders.get(orderId);
     };
     const nonOrder = { serviceFees: {}, advertising: {}, adjustments: {}, safet: {} };
+    // Per bucket: how many events, and which currencies they carry, whether or not they net to zero.
+    const nonOrderStats = Object.fromEntries(Object.keys(nonOrder).map((k) => [k, { events: 0, currencies: new Set() }]));
+    const issues = [];
     const safetClaims = [];
     let events = 0;
+
+    // One event that must carry its money in `key`: counted in its bucket even when the amount is unusable.
+    const nonOrderEvent = (bucket, eventType, event, key) => {
+        nonOrderStats[bucket].events++;
+        const money = event?.[key];
+        const problem = moneyProblem(money);
+        if (problem) { issues.push({ where: eventType, field: key, problem }); return; }
+        nonOrderStats[bucket].currencies.add(money.CurrencyCode);
+        nonOrder[bucket][money.CurrencyCode] = (nonOrder[bucket][money.CurrencyCode] || 0) + amountOf(money);
+    };
 
     for (const event of financialEvents.ShipmentEventList || []) {
         events++;
         const entry = order(event.AmazonOrderId);
-        const net = shipmentNet(event, false);
+        const net = shipmentNet(event, false, issues);
         mergeInto(entry.net, net);
         entry.kinds.shipment = mergeInto(entry.kinds.shipment || {}, net);
         for (const item of event.ShipmentItemList || []) if (item.OrderItemId) entry.itemIds.add(String(item.OrderItemId));
@@ -173,34 +199,41 @@ function summarizeV0(financialEvents) {
     for (const event of financialEvents.RefundEventList || []) {
         events++;
         const entry = order(event.AmazonOrderId);
-        const net = shipmentNet(event, true);
+        const net = shipmentNet(event, true, issues);
         mergeInto(entry.net, net);
         entry.kinds.refund = mergeInto(entry.kinds.refund || {}, net);
     }
     for (const event of financialEvents.ServiceFeeEventList || []) {
         events++;
         const net = {};
-        addMoney(net, event.FeeList, "FeeAmount");
+        const fees = event.FeeList || [];
+        addMoney(net, fees, "FeeAmount", issues, "ServiceFeeEventList");
+        if (!fees.length) issues.push({ where: "ServiceFeeEventList", field: "FeeList", problem: "missing" });
         if (event.AmazonOrderId) {
             const entry = order(event.AmazonOrderId);
             mergeInto(entry.net, net);
             entry.kinds.serviceFee = mergeInto(entry.kinds.serviceFee || {}, net);
-        } else mergeInto(nonOrder.serviceFees, net);
+        } else {
+            nonOrderStats.serviceFees.events++;
+            for (const fee of fees) if (!moneyProblem(fee?.FeeAmount)) nonOrderStats.serviceFees.currencies.add(fee.FeeAmount.CurrencyCode);
+            mergeInto(nonOrder.serviceFees, net);
+        }
     }
     // Only the event's total value is counted, never its parts too.
-    for (const event of financialEvents.ProductAdsPaymentEventList || []) { events++; addMoney(nonOrder.advertising, [event], "transactionValue"); }
-    for (const event of financialEvents.AdjustmentEventList || []) { events++; addMoney(nonOrder.adjustments, [event], "AdjustmentAmount"); }
+    for (const event of financialEvents.ProductAdsPaymentEventList || []) { events++; nonOrderEvent("advertising", "ProductAdsPaymentEventList", event, "transactionValue"); }
+    for (const event of financialEvents.AdjustmentEventList || []) { events++; nonOrderEvent("adjustments", "AdjustmentEventList", event, "AdjustmentAmount"); }
     for (const event of financialEvents.SAFETReimbursementEventList || []) {
         events++;
-        addMoney(nonOrder.safet, [event], "ReimbursedAmount");
-        safetClaims.push({ claimId: event.SAFETClaimId ? String(event.SAFETClaimId) : null, amount: amountOf(event.ReimbursedAmount),
+        nonOrderEvent("safet", "SAFETReimbursementEventList", event, "ReimbursedAmount");
+        const usable = !moneyProblem(event.ReimbursedAmount);
+        safetClaims.push({ claimId: event.SAFETClaimId ? String(event.SAFETClaimId) : null, amount: usable ? amountOf(event.ReimbursedAmount) : null,
             currencyCode: event.ReimbursedAmount?.CurrencyCode || null, postedDate: event.PostedDate || null, reasonCode: event.ReasonCode || null });
     }
     const otherEventTypes = Object.entries(financialEvents)
         .filter(([key, value]) => !V0_HANDLED.includes(key) && Array.isArray(value) && value.length)
         .map(([key, value]) => ({ eventType: key, count: value.length }));
     events += otherEventTypes.reduce((sum, entry) => sum + entry.count, 0);
-    return { orders, nonOrder, safetClaims, otherEventTypes, events };
+    return { orders, nonOrder, nonOrderStats, issues, safetClaims, otherEventTypes, events };
 }
 
 // ---------------------------------------------------------------- comparison
@@ -235,13 +268,15 @@ const NON_ORDER_BUCKETS = Object.freeze({
     safet: { v0Source: "SAFETReimbursementEventList (ReimbursedAmount)", v2024Types: [], statuses: ["RELEASED", "DEFERRED_RELEASED"] },
 });
 
-const nonZero = (map) => Object.fromEntries(Object.entries(map || {}).filter(([, v]) => Math.abs(round2(v)) > TOLERANCE));
-
-function compareMoney(oldNet, newNet) {
-    const oldCodes = Object.keys(oldNet).sort();
-    const newCodes = Object.keys(newNet).sort();
-    if (oldCodes.join() !== newCodes.join()) return "currency-differs";
-    return oldCodes.every((code) => Math.abs(round2(oldNet[code]) - round2(newNet[code])) <= TOLERANCE) ? "match" : "amount-differs";
+/**
+ * Currencies first (every currency either side carries, even one that nets to zero), then amounts to the cent.
+ * `oldCodes` / `newCodes` default to the currencies present in the totals.
+ */
+function compareMoney(oldNet, newNet, oldCodes = Object.keys(oldNet), newCodes = Object.keys(newNet)) {
+    const a = [...new Set(oldCodes)].sort();
+    const b = [...new Set(newCodes)].sort();
+    if (a.join() !== b.join()) return "currency-differs";
+    return a.every((code) => sameCents(oldNet[code] || 0, newNet[code] || 0)) ? "match" : "amount-differs";
 }
 
 /**
@@ -258,10 +293,19 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
     const statusCounts = {};
     const breakdownInventory = {};
     let missingAmounts = 0;
+    let missingCurrencies = 0;
+    const nonOrderCounts = {}; // type -> status -> { count, currencies }
     for (const tx of normalized) {
         const status = tx.transactionStatus || "UNKNOWN";
         statusCounts[status] = (statusCounts[status] || 0) + 1;
         if (tx.totalAmount === null) missingAmounts++;
+        if (!tx.currencyCode) missingCurrencies++;
+        if (!tx.orderId) {
+            const type = tx.transactionType || "UNKNOWN";
+            const slot = ((nonOrderCounts[type] ||= {})[status] ||= { count: 0, currencies: new Set() });
+            slot.count++;
+            if (tx.currencyCode) slot.currencies.add(tx.currencyCode);
+        }
         for (const b of [...tx.breakdowns, ...tx.items.flatMap((item) => item.breakdowns.map((x) => ({ ...x, path: `item:${x.path}` })))]) {
             const key = `${tx.transactionType}|${b.path}|${b.currencyCode}`;
             const entry = breakdownInventory[key] ||= { transactionType: tx.transactionType, path: b.path, currencyCode: b.currencyCode, count: 0, sum: 0, missing: 0 };
@@ -316,38 +360,51 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
 
     const safetClaims = v0.safetClaims.map((claim) => {
         const hits = claim.claimId ? normalized.filter((tx) => tx.tokens.has(claim.claimId)) : [];
-        const sameAmount = hits.some((tx) => tx.currencyCode === claim.currencyCode && tx.totalAmount !== null
-            && Math.abs(round2(tx.totalAmount) - round2(claim.amount)) <= TOLERANCE);
+        const sameAmount = claim.amount !== null && hits.some((tx) => tx.currencyCode === claim.currencyCode && tx.totalAmount !== null
+            && sameCents(tx.totalAmount, claim.amount));
         return { ...claim, foundInV2024: hits.length > 0, amountMatches: sameAmount, v2024TransactionTypes: [...new Set(hits.map((tx) => tx.transactionType))] };
     });
 
-    // Non-order money, bucket by bucket, per currency and applicable status.
+    // Non-order money, bucket by bucket. Coverage first: a bucket with any v0 event (even one that nets to
+    // zero) needs v2024 transactions of its mapped types in an applicable status, in the same currencies.
+    // Only then are the amounts compared, to the cent.
     const claimedTypes = new Set();
     const nonOrderBuckets = Object.entries(nonOrderMap).map(([bucket, spec]) => {
-        const v0Money = nonZero(v0.nonOrder[bucket]);
+        const stats = v0.nonOrderStats[bucket] || { events: 0, currencies: new Set() };
         const types = spec.v2024Types || [];
         types.forEach((t) => claimedTypes.add(t));
         const counted = {};
+        const countedCurrencies = new Set();
+        let countedTransactions = 0;
         const otherStatuses = {};
         for (const type of types) {
             for (const [status, money] of Object.entries(nonOrderByTypeStatus[type] || {})) {
                 const target = (spec.statuses || []).includes(status) ? counted : (otherStatuses[status] ||= {});
                 mergeInto(target, money);
             }
+            for (const [status, slot] of Object.entries(nonOrderCounts[type] || {})) {
+                if (!(spec.statuses || []).includes(status)) continue;
+                countedTransactions += slot.count;
+                slot.currencies.forEach((c) => countedCurrencies.add(c));
+            }
         }
-        const v2024Money = nonZero(counted);
+        const v0Populated = stats.events > 0;
         let status;
-        if (!types.length) status = Object.keys(v0Money).length ? "unmapped" : "none";
-        else if (!Object.keys(v0Money).length && !Object.keys(v2024Money).length) status = "none";
-        else status = compareMoney(v0Money, v2024Money);
+        if (!types.length) status = v0Populated ? "unmapped" : "none";
+        else if (!v0Populated && countedTransactions === 0) status = "none";
+        else if (v0Populated && countedTransactions === 0) status = "missing-in-v2024";
+        else if (!v0Populated) status = "v2024-only";
+        else status = compareMoney(v0.nonOrder[bucket], counted, [...stats.currencies], [...countedCurrencies]);
         return { bucket, v0Source: spec.v0Source, v2024Types: types, statuses: spec.statuses || [], status,
-            v0: roundMap(v0Money), v2024: roundMap(v2024Money),
+            v0Events: stats.events, v2024Transactions: countedTransactions,
+            v0: roundMap(v0.nonOrder[bucket] || {}), v2024: roundMap(counted),
             v2024OtherStatuses: Object.fromEntries(Object.entries(otherStatuses).map(([k, v]) => [k, roundMap(v)])) };
     });
-    // v2024 non-order money of a type no bucket accounts for is unexplained.
-    const unexplainedNonOrder = Object.entries(nonOrderByType)
-        .filter(([type, money]) => !claimedTypes.has(type) && Object.keys(nonZero(money)).length)
-        .map(([type, money]) => ({ transactionType: type, money: roundMap(money) }));
+    // Any v2024 non-order transaction of a type no bucket accounts for is unexplained, whatever its amount.
+    const unexplainedNonOrder = Object.entries(nonOrderCounts)
+        .filter(([type]) => !claimedTypes.has(type))
+        .map(([type, byStatus]) => ({ transactionType: type, transactions: Object.values(byStatus).reduce((n, s) => n + s.count, 0),
+            money: roundMap(nonOrderByType[type] || {}) }));
 
     const allItemIds = orders.flatMap((order) => order.itemIdentity);
     const count = (status) => orders.filter((order) => order.status === status).length;
@@ -357,6 +414,8 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
         match: count("match"), amountDiffers: count("amount-differs"), currencyDiffers: count("currency-differs"),
         mixedDeferredReleased: count("mixed-deferred-released"), v0Only: count("v0-only"), v2024Only: count("v2024-only"),
         v2024MissingAmounts: missingAmounts,
+        v2024MissingCurrencies: missingCurrencies,
+        v0InvalidAmounts: v0.issues.length,
         safetClaims: safetClaims.length, safetClaimsFound: safetClaims.filter((claim) => claim.foundInV2024 && claim.amountMatches).length,
         v0OrderItemIds: allItemIds.length, v0OrderItemIdsMatched: allItemIds.filter((entry) => entry.matchedAs).length,
         nonOrderBucketsFailing: nonOrderBuckets.filter((b) => b.status !== "match" && b.status !== "none").map((b) => `${b.bucket}:${b.status}`),
@@ -364,7 +423,7 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
         v0UnmappedEventTypes: v0.otherEventTypes.map((e) => e.eventType),
         empty,
     };
-    summary.passed = !empty && missingAmounts === 0 && orders.every((order) => order.status === "match")
+    summary.passed = !empty && missingAmounts === 0 && missingCurrencies === 0 && v0.issues.length === 0 && orders.every((order) => order.status === "match")
         && summary.safetClaimsFound === summary.safetClaims && summary.v0OrderItemIdsMatched === summary.v0OrderItemIds
         && summary.nonOrderBucketsFailing.length === 0 && unexplainedNonOrder.length === 0 && v0.otherEventTypes.length === 0;
     return {
@@ -374,6 +433,7 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
             v2024ByType: Object.fromEntries(Object.entries(nonOrderByType).map(([k, v]) => [k, roundMap(v)])),
             buckets: nonOrderBuckets, unexplained: unexplainedNonOrder },
         safetClaims,
+        v0InvalidAmounts: v0.issues,
         statusCounts,
         v0OtherEventTypes: v0.otherEventTypes,
         breakdownInventory: Object.values(breakdownInventory).map((entry) => ({ ...entry, sum: round2(entry.sum) }))
@@ -449,5 +509,5 @@ function createReadOnlySpReader({ http, credentials, authUrl = "https://api.amaz
 
 module.exports = {
     fetchTransactions, normalizeTransaction, flattenBreakdowns, summarizeV0, compareWindow, mergeV0Pages, exactTokens,
-    redactReport, createReadOnlySpReader, TOLERANCE, NON_ORDER_BUCKETS,
+    redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS, sameCents,
 };
