@@ -24,10 +24,10 @@ const answer = (request, status = "Success", amount = 1.5) => ({
     FeesEstimateIdentifier: { SellerInputIdentifier: request.FeesEstimateRequest.Identifier, IdValue: request.IdValue },
     ...(status === "Success" ? { FeesEstimate: fee(amount) } : { Error: { Code: "InvalidParameterValue", Message: "Bad ASIN" } }),
 });
-async function call(items) {
+async function call(items, extra = {}) {
     let body;
     const res = { status: () => res, send: (b) => { body = b; return res; } };
-    await getFeesEstimate({ body: { configId: "c", profileId: 1, items }, headers: {} }, res);
+    await getFeesEstimate({ body: { configId: "c", profileId: 1, items, ...extra }, headers: {} }, res);
     return body;
 }
 beforeEach(() => { state.cache.clear(); state.calls.length = 0; state.logs.length = 0; });
@@ -80,4 +80,21 @@ test("helpers: batch size limit and duplicate or unknown identifiers are ignored
     assert.ok(map.get("a").result);
     assert.equal(map.size, 1);
     assert.match(matchFeesResults(entries, { errors: [] }).get("a").error, /no fee estimates/);
+});
+
+test("the same price in two currencies is estimated and cached separately", async () => {
+    state.respond = ({ data }) => ({ data: data.map((r) => answer(r, "Success", r.FeesEstimateRequest.PriceToEstimateFees.ListingPrice.CurrencyCode === "EUR" ? 2 : 3)) });
+    const usd = await call([{ asin: "B000000001", price: 10 }], { currency: "usd" });
+    const eur = await call([{ asin: "B000000001", price: 10 }], { currency: "EUR" });
+    assert.equal(state.calls.length, 2, "the EUR request is not served from the USD cache entry");
+    assert.equal(state.calls[0].data[0].FeesEstimateRequest.PriceToEstimateFees.ListingPrice.CurrencyCode, "USD", "currency is normalized");
+    assert.deepEqual([usd.data[0].fees.total, eur.data[0].fees.total], [3, 2]);
+    assert.ok([...state.cache.keys()].some((k) => k.includes("_USD_")) && [...state.cache.keys()].some((k) => k.includes("_EUR_")));
+});
+
+test("a 429 from Amazon is reported per item and nothing is cached", async () => {
+    state.respond = () => { throw Object.assign(new Error("Request failed with status code 429"), { response: { status: 429, data: { errors: [{ code: "QuotaExceeded", message: "You exceeded your quota" }] } } }); };
+    const body = await call([{ asin: "B000000001", price: 10 }, { asin: "B000000002", price: 12 }]);
+    assert.deepEqual(body.data.map((r) => [r.fees, r.error]), [[null, "You exceeded your quota"], [null, "You exceeded your quota"]]);
+    assert.equal(state.cache.size, 0);
 });

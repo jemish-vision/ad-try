@@ -1,6 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { fetchTransactions, normalizeTransaction, compareWindow, mergeV0Pages } = require("../../api-server/services/financeTransactions.service");
+const { fetchTransactions, normalizeTransaction, compareWindow, mergeV0Pages, redactReport, createReadOnlySpReader } = require("../../api-server/services/financeTransactions.service");
 
 const money = (amount, code = "INR") => ({ CurrencyAmount: amount, CurrencyCode: code });
 const cur = (amount, code = "INR") => ({ currencyAmount: amount, currencyCode: code });
@@ -39,31 +39,99 @@ test("normalize keeps identifiers, item context, nested breakdowns and missing a
     assert.equal(normalizeTransaction({ totalAmount: null }).totalAmount, null);
 });
 
-test("comparison matches order net totals, flags differences, and reports SAFE-T and item identity coverage", () => {
+test("comparison matches order totals per currency, flags differences, and checks SAFE-T and item identity exactly", () => {
     const transactions = [
         tx("T1", "O-1", 100, { body: { items: [{ relatedIdentifiers: [{ itemRelatedIdentifierName: "ORDER_ADJUSTMENT_ITEM_ID", itemRelatedIdentifierValue: "11" }] }] } }),
         tx("T2", "O-1", -88, { type: "Refund" }),
         tx("T3", "O-2", 49.5),
         tx("T4", "O-3", 10, { status: "DEFERRED" }),
         tx("T5", null, -11.8, { type: "ProductAdsPayment" }),
-        tx("T6", null, 40, { type: "Adjustment", body: { description: "SAFE-T claim CLAIM-9" } }),
+        tx("T6", null, 40, { type: "Adjustment", body: { description: "SAFE-T claim CLAIM-9 reimbursed" } }),
     ];
     const result = compareWindow(v0, transactions);
     const byId = Object.fromEntries(result.orders.map((o) => [o.orderId, o]));
     assert.equal(byId["O-1"].status, "match"); // 100 + 18 - 12 - 5 - 1 - 100 + 12 = 12 ; 100 - 88 = 12
-    assert.equal(byId["O-1"].v0Net, 12);
+    assert.deepEqual(byId["O-1"].v0Net, { INR: 12 });
+    assert.deepEqual(byId["O-1"].itemIdentity, [{ orderItemId: "11", matchedAs: "ORDER_ADJUSTMENT_ITEM_ID" }]);
     assert.equal(byId["O-2"].status, "amount-differs");
-    assert.equal(byId["O-2"].diff, -0.5);
+    assert.deepEqual(byId["O-2"].itemIdentity, [{ orderItemId: "22", matchedAs: null }]);
     assert.equal(byId["O-3"].status, "v2024-only");
-    assert.deepEqual(result.summary.safetClaims, 2);
+    assert.equal(result.summary.safetClaims, 2);
     assert.equal(result.summary.safetClaimsFound, 1);
     assert.equal(result.safetClaims.find((c) => c.claimId === "CLAIM-8").foundInV2024, false);
-    assert.equal(result.nonOrder.v0.safet, 55, "SAFE-T uses ReimbursedAmount only, not the item charges too");
-    assert.equal(result.nonOrder.v0.advertising, -11.8, "ads use transactionValue only");
-    assert.equal(result.nonOrder.v0.serviceFees, -7);
-    assert.deepEqual(result.summary.v0OrderItemIdsFoundInV2024, 1);
+    assert.deepEqual(result.nonOrder.v0.safet, { INR: 55 }, "SAFE-T uses ReimbursedAmount only, not the item charges too");
+    assert.deepEqual(result.nonOrder.v0.advertising, { INR: -11.8 }, "ads use transactionValue only");
+    assert.deepEqual(result.nonOrder.v0.serviceFees, { INR: -7 });
+    assert.equal(result.summary.v0OrderItemIdsMatched, 1);
     assert.deepEqual(result.v0OtherEventTypes, [{ eventType: "RetrochargeEventList", count: 1 }]);
     assert.equal(result.statusCounts.DEFERRED, 1);
+    assert.equal(result.summary.passed, false);
+});
+
+test("no false matches: different currency, substring IDs, item IDs from another order, mixed deferred/released", () => {
+    const events = { ShipmentEventList: [{ AmazonOrderId: "O-1", ShipmentItemList: [{ OrderItemId: "123", ItemChargeList: [{ ChargeType: "Principal", ChargeAmount: money(10, "USD") }] }] },
+        { AmazonOrderId: "O-2", ShipmentItemList: [{ ItemChargeList: [{ ChargeType: "Principal", ChargeAmount: money(20) }] }] }],
+        SAFETReimbursementEventList: [{ SAFETClaimId: "777", ReimbursedAmount: money(5) }] };
+    const transactions = [
+        { ...tx("A", "O-1", 10), totalAmount: cur(10, "EUR") },                       // same number, other currency
+        tx("B", "O-2", 15, { status: "DEFERRED" }), tx("C", "O-2", 5, { status: "RELEASED" }), // sums to 20, but deferred + released
+        tx("D", "O-9", 1, { body: { description: "claim 17770 and 4123", items: [{ relatedIdentifiers: [{ itemRelatedIdentifierName: "ORDER_ADJUSTMENT_ITEM_ID", itemRelatedIdentifierValue: "123" }] }] } }),
+    ];
+    const result = compareWindow(events, transactions);
+    const byId = Object.fromEntries(result.orders.map((o) => [o.orderId, o]));
+    assert.equal(byId["O-1"].status, "currency-differs");
+    assert.equal(byId["O-1"].itemIdentity[0].matchedAs, null, "item 123 on another order does not count");
+    assert.equal(byId["O-2"].status, "mixed-deferred-released");
+    assert.equal(result.safetClaims[0].foundInV2024, false, "777 inside 17770 is not a match");
+    assert.equal(result.summary.passed, false);
+});
+
+test("a SAFE-T claim needs the exact ID and the same amount and currency", () => {
+    const events = { SAFETReimbursementEventList: [{ SAFETClaimId: "C-1", ReimbursedAmount: money(5) }] };
+    const wrongAmount = compareWindow(events, [tx("S", null, 6, { type: "Adjustment", body: { description: "C-1" } })]);
+    assert.deepEqual([wrongAmount.safetClaims[0].foundInV2024, wrongAmount.safetClaims[0].amountMatches], [true, false]);
+    assert.equal(wrongAmount.summary.safetClaimsFound, 0);
+    const right = compareWindow(events, [tx("S", null, 5, { type: "Adjustment", body: { description: "C-1" } })]);
+    assert.equal(right.summary.safetClaimsFound, 1);
+    assert.equal(right.summary.passed, true);
+});
+
+test("empty windows and transactions without amounts never pass", () => {
+    const empty = compareWindow({}, []);
+    assert.deepEqual([empty.summary.empty, empty.summary.passed], [true, false]);
+    const missing = compareWindow({}, [{ transactionId: "x", transactionType: "Shipment", relatedIdentifiers: [] }]);
+    assert.deepEqual([missing.summary.v2024MissingAmounts, missing.summary.passed], [1, false]);
+});
+
+test("redaction replaces order, item and claim IDs with stable hashes", () => {
+    const result = compareWindow(v0, [tx("T1", "O-1", 12)]);
+    const redacted = redactReport(result, "salt");
+    const text = JSON.stringify(redacted);
+    for (const raw of ["O-1", "O-2", "CLAIM-9", "\"11\""]) assert.equal(text.includes(raw), false, raw);
+    assert.equal(redactReport(result, "salt").orders[0].orderId, redacted.orders[0].orderId);
+});
+
+test("read-only reader exchanges the token in memory, spaces calls, retries 429 and re-exchanges once on 403", async () => {
+    const calls = [];
+    let now = 0;
+    const sleeps = [];
+    const responses = [{ status: 429 }, { status: 403 }, null];
+    const http = async (options) => {
+        calls.push(options);
+        if (options.url.includes("o2/token")) return { data: { access_token: `tok${calls.filter((c) => c.url.includes("o2/token")).length}`, expires_in: 3600 } };
+        const next = responses.shift();
+        if (next) throw Object.assign(new Error(`HTTP ${next.status}`), { response: next });
+        return { data: { ok: options.headers["x-amz-access-token"] } };
+    };
+    const reader = createReadOnlySpReader({ http, credentials: { clientId: "c", clientSecret: "s", refreshToken: "r" },
+        sleep: async (ms) => { sleeps.push(ms); now += ms; }, clock: () => now });
+    const result = await reader({ url: "https://sp/finances/2024-06-19/transactions" });
+    assert.equal(result.data.ok, "tok2", "a 403 triggers one fresh in-memory exchange");
+    assert.equal(calls.filter((c) => c.url.includes("o2/token")).length, 2);
+    assert.ok(sleeps.length >= 2, "429 backs off and calls are spaced");
+    const forbidden = createReadOnlySpReader({ http: async (o) => (o.url.includes("o2/token") ? { data: { access_token: "t" } } : Promise.reject(Object.assign(new Error("no"), { response: { status: 403 } }))),
+        credentials: {}, sleep: async () => {} });
+    await assert.rejects(forbidden({ url: "https://sp/x" }), /no/);
 });
 
 test("fetch pages with the same arguments plus nextToken, and stops on a repeated token", async () => {

@@ -169,7 +169,7 @@ exports.getFeesEstimate = async (req, res) => {
         if (!marketplaceConfig?.endPoint) return res.status(200).send({ isSuccess: false, message: "Marketplace configuration not found" });
 
         const { endPoint, marketPlaceId } = marketplaceConfig;
-        const currency = req.body?.currency || profile.currencyCode || "USD";
+        const currency = String(req.body?.currency || profile.currencyCode || "USD").trim().toUpperCase();
         const results = [];
         const misses = [];
 
@@ -185,7 +185,8 @@ exports.getFeesEstimate = async (req, res) => {
                 continue;
             }
 
-            const cacheKey = `feesEstimate_${marketPlaceId}_${asin}_${price.toFixed(2)}_${shipping.toFixed(2)}_${isFba ? "fba" : "fbm"}`;
+            // Currency is part of the key: the same price in another currency is a different estimate.
+            const cacheKey = `feesEstimate_${marketPlaceId}_${currency}_${asin}_${price.toFixed(2)}_${shipping.toFixed(2)}_${isFba ? "fba" : "fbm"}`;
             const cached = safeParse(await getCacheWithLog(cacheKey));
             if (cached) {
                 results.push({ asin, price, isFba, fees: cached });
