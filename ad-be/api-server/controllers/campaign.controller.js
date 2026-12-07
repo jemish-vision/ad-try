@@ -10,6 +10,7 @@ const sbManualCollection = require("../helpers/sbManualCollection.helper");
 const sbCreationRecovery = require("../helpers/sbCreationRecovery.helper");
 const sbCreateWorkflow = require("../helpers/sbCreateWorkflow.helper");
 const sbCreateOperationStore = require("../helpers/sbCreateOperation.store");
+const sbCreateBodies = require("../helpers/sbCreateBodies.helper");
 const { Buffer } = require("buffer");
 const pLimit = require("p-limit").default;
 const limit = pLimit(Number(process.env.PROCESS_LIMIT) || 10);
@@ -5066,21 +5067,7 @@ const sbHeaders = (profileId, checkConfigAds, media) => ({
 
 // Step 1: campaign, from the validated values (helpers/sbCreateRequest.helper.js).
 const createSBCampaign = async (campaign, profileId, getAccount, checkConfigAds) => {
-  const campaignBody = {
-    name: campaign.name,
-    budget: campaign.budget,
-    budgetType: campaign.budgetType,
-    ...(campaign.startDate && { startDate: campaign.startDate }), // YYYY-MM-DD
-    ...(campaign.endDate && { endDate: campaign.endDate }),
-    state: "ENABLED",
-    bidding: {
-      bidOptimization: false,
-      ...(campaign.bidAdjustmentsByPlacement.length && { bidAdjustmentsByPlacement: campaign.bidAdjustmentsByPlacement }),
-    },
-    ...(campaign.siteRestrictions && { siteRestrictions: campaign.siteRestrictions }),
-    ...(campaign.brandEntityId && { brandEntityId: campaign.brandEntityId }),
-    ...(campaign.portfolioId && { portfolioId: campaign.portfolioId }),
-  };
+  const campaignBody = sbCreateBodies.buildCampaignBody(campaign); // the body recovery compares against
   const response = await axios({
     method: "POST",
     url: `${getAccount.amazonUrl}/sb/v4/campaigns`,
@@ -5096,7 +5083,7 @@ const createSBAdGroup = async ({ campaignId, name }, profileId, getAccount, chec
     method: "POST",
     url: `${getAccount.amazonUrl}/sb/v4/adGroups`,
     headers: sbHeaders(profileId, checkConfigAds, "application/vnd.sbadgroupresource.v4+json"),
-    data: { adGroups: [{ campaignId, name, state: "ENABLED" }] },
+    data: { adGroups: [sbCreateBodies.buildAdGroupBody({ campaignId, name })] },
   });
   return sbCreationRecovery.confirmedId(response.data, "adGroups", "adGroupId");
 };
@@ -5119,44 +5106,8 @@ const findSBEntities = async (kind, query, profileId, getAccount, checkConfigAds
 // with an adId counts as created. Anything else is rejected (an error entry) or unconfirmed.
 const createSBAd = async ({ format, campaignId, adGroupId, body }, profileId, getAccount, checkConfigAds) => {
   const { creative = {}, landingPageType, storePageUrl } = body;
-  let path;
-  let ad;
-  if (format === "manualCollection") {
-    path = sbManualCollection.PATH;
-    ad = sbManualCollection.buildManualCollectionBody({ adGroupId, creative, landingPageType, storePageUrl }).ads[0];
-  } else if (format === "storeSpotlight") {
-    path = "/sb/v4/ads/storeSpotlight";
-    ad = {
-      adGroupId,
-      name: creative.name,
-      state: "ENABLED",
-      creative: {
-        brandName: creative.brandName,
-        brandLogoAssetID: creative.brandLogoAssetID,
-        headline: creative.headline,
-        subpages: creative.asins.map((asin) => ({ pageTitle: creative.name, asin, url: storePageUrl })),
-      },
-      landingPage: landingPageType === "store"
-        ? { pageType: "STORE", url: storePageUrl }
-        : { pageType: "PRODUCT_LIST", asins: creative.asins },
-    };
-  } else if (format === "video") {
-    path = "/sb/v4/ads/video";
-    ad = {
-      adGroupId,
-      name: creative.name,
-      state: "ENABLED",
-      creative: {
-        ...(creative.brandName && { brandName: creative.brandName }),
-        ...(creative.brandLogoAssetID && { brandLogoAssetID: creative.brandLogoAssetID }),
-        ...(creative.headline && { headline: creative.headline }),
-        videoAssetIds: Array.isArray(creative.videoAssetIds) ? creative.videoAssetIds : [creative.videoAssetId],
-        ...(Array.isArray(creative.asins) && creative.asins.length && { asins: creative.asins }),
-      },
-    };
-  } else {
-    throw new Error(`Unsupported SB ad format reached Amazon call: ${format}`); // validation refuses it earlier
-  }
+  // The same builder recovery uses to decide whether a found ad is this one.
+  const { path, ad } = sbCreateBodies.buildAdBody({ format, adGroupId, creative, landingPageType, storePageUrl });
   const response = await axios({
     method: "POST",
     url: `${getAccount.amazonUrl}${path}`,

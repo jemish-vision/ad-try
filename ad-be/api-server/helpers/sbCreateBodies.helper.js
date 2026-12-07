@@ -1,0 +1,123 @@
+/**
+ * Sponsored Brands create: the exact request bodies, and the check that a resource Amazon returns is the one such a
+ * body creates.
+ *
+ * The controller sends what these builders return, and recovery compares a lookup candidate against the same
+ * objects. So "every field this request sent" is literally the body that was (or would be) sent, logo and crop
+ * included, not a hand-picked list. Pure functions: no Amazon calls.
+ */
+const mc = require("./sbManualCollection.helper");
+
+/** POST /sb/v4/campaigns item, from the normalized campaign (sbCreateRequest.helper.js). */
+function buildCampaignBody(campaign) {
+    return {
+        name: campaign.name,
+        budget: campaign.budget,
+        budgetType: campaign.budgetType,
+        ...(campaign.startDate && { startDate: campaign.startDate }), // YYYY-MM-DD
+        ...(campaign.endDate && { endDate: campaign.endDate }),
+        state: "ENABLED",
+        bidding: {
+            bidOptimization: false,
+            ...(campaign.bidAdjustmentsByPlacement?.length && { bidAdjustmentsByPlacement: campaign.bidAdjustmentsByPlacement }),
+        },
+        ...(campaign.siteRestrictions && { siteRestrictions: campaign.siteRestrictions }),
+        ...(campaign.brandEntityId && { brandEntityId: campaign.brandEntityId }),
+        ...(campaign.portfolioId && { portfolioId: campaign.portfolioId }),
+    };
+}
+
+/** POST /sb/v4/adGroups item. */
+function buildAdGroupBody({ campaignId, name }) {
+    return { campaignId, name, state: "ENABLED" };
+}
+
+const AD_PATH = Object.freeze({ manualCollection: mc.PATH, storeSpotlight: "/sb/v4/ads/storeSpotlight", video: "/sb/v4/ads/video" });
+
+/** POST /sb/v4/ads/{format} item, from the validated request body. Returns { path, ad }. */
+function buildAdBody({ format, adGroupId, creative = {}, landingPageType, storePageUrl }) {
+    if (format === "manualCollection") {
+        return { path: AD_PATH.manualCollection, ad: mc.buildManualCollectionBody({ adGroupId, creative, landingPageType, storePageUrl }).ads[0] };
+    }
+    if (format === "storeSpotlight") {
+        return { path: AD_PATH.storeSpotlight, ad: {
+            adGroupId,
+            name: creative.name,
+            state: "ENABLED",
+            creative: {
+                brandName: creative.brandName,
+                brandLogoAssetID: creative.brandLogoAssetID,
+                headline: creative.headline,
+                subpages: creative.asins.map((asin) => ({ pageTitle: creative.name, asin, url: storePageUrl })),
+            },
+            landingPage: landingPageType === "store"
+                ? { pageType: "STORE", url: storePageUrl }
+                : { pageType: "PRODUCT_LIST", asins: creative.asins },
+        } };
+    }
+    if (format === "video") {
+        return { path: AD_PATH.video, ad: {
+            adGroupId,
+            name: creative.name,
+            state: "ENABLED",
+            creative: {
+                ...(creative.brandName && { brandName: creative.brandName }),
+                ...(creative.brandLogoAssetID && { brandLogoAssetID: creative.brandLogoAssetID }),
+                ...(creative.headline && { headline: creative.headline }),
+                videoAssetIds: Array.isArray(creative.videoAssetIds) ? creative.videoAssetIds : [creative.videoAssetId],
+                ...(Array.isArray(creative.asins) && creative.asins.length && { asins: creative.asins }),
+            },
+        } };
+    }
+    throw new Error(`Unsupported SB ad format: ${format}`); // validation refuses it earlier
+}
+
+const absent = (v) => v === undefined || v === null || v === "";
+const isPlain = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+/** A field of `obj` by name; Amazon spells some names differently across schemas (brandLogoAssetID / brandLogoAssetId). */
+function field(obj, key) {
+    if (!isPlain(obj)) return undefined;
+    if (Object.prototype.hasOwnProperty.call(obj, key)) return obj[key];
+    const k = Object.keys(obj).find((x) => x.toLowerCase() === key.toLowerCase());
+    return k === undefined ? undefined : obj[k];
+}
+
+/**
+ * Compare what was sent with what Amazon returned. Every leaf that was sent must be present and equal: scalars by
+ * value (numbers numerically), lists of scalars as sets, lists of objects element by element (order-free), objects
+ * key by key. Fields Amazon adds are ignored. Returns { differs: [paths], missing: [paths] }.
+ */
+function compareSent(sent, actual, path = "", out = { differs: [], missing: [] }) {
+    if (absent(sent)) return out;
+    if (absent(actual)) { out.missing.push(path); return out; }
+    if (Array.isArray(sent)) {
+        if (!Array.isArray(actual)) { out.differs.push(path); return out; }
+        if (sent.every((v) => !isPlain(v) && !Array.isArray(v))) {
+            const a = new Set(actual.map(String));
+            const s = new Set(sent.map(String));
+            if (a.size !== s.size || [...s].some((v) => !a.has(v))) out.differs.push(path);
+            return out;
+        }
+        if (sent.length !== actual.length) { out.differs.push(path); return out; }
+        const used = new Set();
+        sent.forEach((item, i) => {
+            const results = actual.map((cand, j) => (used.has(j) ? null : compareSent(item, cand, `${path}[${i}]`)));
+            const exact = results.findIndex((r) => r && !r.differs.length && !r.missing.length);
+            if (exact > -1) { used.add(exact); return; }
+            const partial = results.find((r) => r && !r.differs.length);
+            if (partial) out.missing.push(...partial.missing);
+            else out.differs.push(`${path}[${i}]`);
+        });
+        return out;
+    }
+    if (isPlain(sent)) {
+        if (!isPlain(actual)) { out.differs.push(path); return out; }
+        for (const [k, v] of Object.entries(sent)) compareSent(v, field(actual, k), path ? `${path}.${k}` : k, out);
+        return out;
+    }
+    const equal = typeof sent === "number" || typeof actual === "number" ? Number(sent) === Number(actual) : String(sent) === String(actual);
+    if (!equal) out.differs.push(path);
+    return out;
+}
+
+module.exports = { AD_PATH, buildCampaignBody, buildAdGroupBody, buildAdBody, compareSent, field };

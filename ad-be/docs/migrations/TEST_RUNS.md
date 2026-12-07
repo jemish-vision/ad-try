@@ -1,8 +1,40 @@
 # Amazon API migration: test runs and live-check list
 
-Rounds 2–6, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is the next commit on this branch. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
+Rounds 2–7, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is the next commit on this branch. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
 
 Runtime: Node `v22.23.5`, `node:test`. Commands run from `ad-be/`.
+
+## 00. Round 7 (SB adoption validator)
+
+Same focused command as section 0. Result: **124 tests, 124 pass, 0 fail, 0 cancelled**; `sbCreateWorkflow.test.js` has 41 tests (round 6: 34), and the other files are unchanged.
+
+New SB tests. Every failing case also asserts zero targeting writes.
+
+- **Reported: different brand logo.** A pending Manual Collection ad and a listed ad with another `brandLogoAssetID` give 409 `conflict` with `differs: ["creative.brandLogoAssetID"]`. The ad is sent once, nothing is adopted.
+- **Reported: listed ad without `adId`.** A matching listed ad with `adId` missing, `null`, `""`, `"undefined"`, `"abc"`, `"12a"`, `0`, `-5` or `1.5` gives 202 `pending` with `adId` in `missingEvidence`. No `adId` is returned.
+- **Crop.** A different `brandLogoCrop` gives 409. A crop missing from the lookup gives 202. The same crop with numbers as strings is adopted. A crop the request never sent is ignored.
+- **Fresh adoption** goes through the same validator. An existing same-name ad with another logo, another title or the Video type gives 409. One with no `adId` or no logo gives 202 with nothing pending. A full match is adopted, and no ad is created in any case.
+- **Campaign recovery** compares the whole sent body. A different placement adjustment or end date gives 409. A missing `campaignId` or a missing `bidding` gives 202. A full match is adopted, with one create.
+- **Create IDs.** A 207 success with `adId: "undefined"` is pending.
+- **Comparison helper.** Scalar lists compare as sets and subpages in any order; Amazon's extra fields are ignored; `brandLogoAssetId` is read as `brandLogoAssetID`.
+
+The round 6 workflow (`de8d120`) run against these tests fails 6 of them, including both reported cases.
+
+Mutation checks (each restored; all caught):
+
+| Mutation | Failing tests |
+|---|---|
+| Logo and crop left out of the ad comparison | 3 |
+| Valid-ID check dropped from evidence | 3 |
+| Fresh path adopts any single same-name resource | 1 |
+| Valid-ID check dropped from create results | 1 |
+| Missing fields treated as equal | 5 |
+| Scalar lists compared by overlap only | 2 |
+| Round 6 and round 5 sets re-run | all still caught (the round 6 old-matcher entry no longer applies: that code was replaced) |
+
+Deployment suite (`npm test` command in section 2): **793 tests, 782 pass, 5 fail, 6 cancelled**. The 5 failing files and 6 cancelled tests are the same as on the pre-migration baseline `928bc56` (section 2), and they remain a deployment gate that needs a fix or a waiver.
+
+`git diff --check` and `git diff --cached --check`: no output. `node --check` on changed files: all parse. Practice Orders tests: not in this environment (the reviewer reports 5 passing).
 
 ## 0. Round 6 (SB review fixes)
 

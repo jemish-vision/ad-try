@@ -138,6 +138,7 @@ function controllerFor(env) {
         exports: {}, console: { log() {} }, JSON, Object, String, Number, Array, Set, Map, Boolean, Error, Promise, parseFloat,
         sbManualCollection: mc, sbCreationRecovery: recovery, sbCreateWorkflow: workflow,
         sbCreateOperationStore: { getDefaultStore: () => env.store },
+        sbCreateBodies: require("../../api-server/helpers/sbCreateBodies.helper"),
         write_logs: (l) => env.logs.push(l),
         getProfile: async () => ({ amazonUrl: "https://ads.example" }),
         getAccessToken: async () => ({ adsClientId: "client", adsAccessToken: "token" }),
@@ -616,7 +617,7 @@ test("regression: a pending Manual Collection ad is never adopted from a same-na
 test("a pending ad is adopted only on positive evidence: type, creative and landing page; missing evidence keeps it pending", async () => {
     const mcAd = (env, extra = {}, creativeExtra = {}) => ({ adId: "9901", adGroupId: env.db.adGroups[0].adGroupId, campaignId: env.db.campaigns[0].campaignId,
         name: "Kitchen collection", state: "ENABLED", landingPage: { pageType: "PRODUCT_LIST" },
-        creative: { type: "MANUAL_COLLECTION", brandName: "Acme", asins: [...ASINS], title: "Acme kitchen picks", ...creativeExtra }, ...extra });
+        creative: { type: "MANUAL_COLLECTION", brandName: "Acme", brandLogoAssetID: "amzn1.assetlibrary.asset1.logo", asins: [...ASINS], title: "Acme kitchen picks", ...creativeExtra }, ...extra });
     const cases = [
         ["different title", {}, { title: "Other picks" }, 409],
         ["different ASINs", {}, { asins: ["B000000001", "B000000002", "B000000004"] }, 409],
@@ -710,4 +711,124 @@ test("regression: a restart after any save of a confirmed campaign retry keeps t
         assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1], `k=${k}`);
     }
     assert.ok(boundaries >= 8, `crash points covered: ${boundaries}`);
+});
+
+// ---- round 7: one adoption validator, valid IDs, every sent field ----------------------------------------
+
+const TARGETING_PATHS = ["/sb/keywords", "/sb/targets", "/sb/negativeKeywords", "/sb/negativeTargets"];
+const targetingWrites = (env) => TARGETING_PATHS.reduce((n, p) => n + env.account.sent(p), 0);
+const CROP = { top: 0, left: 0, width: 400, height: 400 };
+// A Manual Collection ad as the v4 list returns it for request(), under env's confirmed ad group.
+const listedAd = (env, { creative: c = {}, ...extra } = {}) => ({ adId: "9901", adGroupId: env.db.adGroups[0].adGroupId, campaignId: env.db.campaigns[0].campaignId,
+    name: "Kitchen collection", state: "ENABLED", landingPage: { pageType: "PRODUCT_LIST" },
+    creative: { type: "MANUAL_COLLECTION", brandName: "Acme", brandLogoAssetID: "amzn1.assetlibrary.asset1.logo", asins: [...ASINS], title: "Acme kitchen picks", ...c }, ...extra });
+async function pendingManualCollection(extra = {}) {
+    const env = setup();
+    env.account.hooks["/sb/v4/ads/manualCollection"] = [async () => { throw timeout(); }]; // never reached Amazon
+    const first = await env.run(request(extra));
+    assert.deepEqual([first.statusCode, first.body.pending.step], [202, "ad"]);
+    return env;
+}
+
+test("regression: a pending Manual Collection ad is not adopted from an ad with a different brand logo; no targeting is sent", async () => {
+    const env = await pendingManualCollection();
+    env.db.ads.push(listedAd(env, { creative: { brandLogoAssetID: "amzn1.assetlibrary.asset1.OTHER" } }));
+    const res = await env.run(request());
+    assert.deepEqual([res.statusCode, res.body.outcome, res.body.pending.step, res.body.details.differs], [409, "conflict", "ad", ["creative.brandLogoAssetID"]]);
+    assert.deepEqual([env.account.sent("/sb/v4/ads/manualCollection"), targetingWrites(env)], [1, 0]);
+    assert.equal(res.body.confirmed.adId, undefined);
+});
+
+test("regression: a matching lookup record without a valid adId is never adopted; the ad stays pending and no targeting is sent", async () => {
+    for (const adId of [undefined, null, "", "undefined", "abc", "12a", 0, -5, 1.5]) {
+        const env = await pendingManualCollection();
+        env.db.ads.push(listedAd(env, { adId }));
+        const res = await env.run(request());
+        assert.deepEqual([res.statusCode, res.body.outcome, res.body.pending?.step], [202, "pending", "ad"], `adId ${JSON.stringify(adId)}: ${JSON.stringify(res.body)}`);
+        assert.ok(res.body.details.missingEvidence.includes("adId"), `adId ${JSON.stringify(adId)}`);
+        assert.equal(res.body.confirmed.adId, undefined);
+        assert.deepEqual([env.account.sent("/sb/v4/ads/manualCollection"), targetingWrites(env)], [1, 0], `adId ${JSON.stringify(adId)}`);
+    }
+});
+
+test("the logo crop, when sent, must come back equal; a lookup without it keeps the ad pending", async () => {
+    const withCrop = { creative: creative({ title: "Acme kitchen picks", brandLogoCrop: CROP }) };
+    for (const [label, listed, status] of [
+        ["different crop", { creative: { brandLogoCrop: { ...CROP, width: 300 } } }, 409],
+        ["no crop in the lookup", {}, 202],
+        ["same crop (numbers as strings)", { creative: { brandLogoCrop: { top: "0", left: "0", width: "400", height: "400" } } }, 200],
+    ]) {
+        const env = await pendingManualCollection(withCrop);
+        env.db.ads.push(listedAd(env, listed));
+        const res = await env.run(request(withCrop));
+        assert.equal(res.statusCode, status, `${label}: ${JSON.stringify(res.body)}`);
+        assert.equal(targetingWrites(env), status === 200 ? 3 : 0, label);
+        assert.equal(env.account.sent("/sb/v4/ads/manualCollection"), 1, label);
+    }
+    // A crop Amazon returns that the request never sent is not evidence either way.
+    const env = await pendingManualCollection();
+    env.db.ads.push(listedAd(env, { creative: { brandLogoCrop: CROP } }));
+    assert.equal((await env.run(request())).statusCode, 200);
+});
+
+test("fresh adoption uses the same validator: an existing same-name ad must match every sent field and carry a valid adId", async () => {
+    for (const [label, listed, status] of [
+        ["different logo", { creative: { brandLogoAssetID: "amzn1.assetlibrary.asset1.OTHER" } }, 409],
+        ["different title", { creative: { title: "Other" } }, 409],
+        ["Video ad", { creative: { type: "VIDEO" } }, 409],
+        ["no adId", { adId: undefined }, 202],
+        ["no logo in the lookup", { creative: { brandLogoAssetID: undefined } }, 202],
+        ["full match", {}, 200],
+    ]) {
+        const env = setup();
+        // The ad already exists in the confirmed ad group before this request's ad step (no write of ours pending).
+        env.account.hooks["/sb/v4/adGroups"] = [async (req, apply) => { const r = await apply(); env.db.ads.push(listedAd(env, listed)); return r; }];
+        const res = await env.run(request());
+        assert.equal(res.statusCode, status, `${label}: ${JSON.stringify(res.body)}`);
+        assert.equal(env.account.sent("/sb/v4/ads/manualCollection"), 0, `${label}: never created`);
+        if (status !== 200) {
+            assert.equal(targetingWrites(env), 0, label);
+            assert.equal(res.body.pending, undefined, `${label}: nothing of ours is pending`);
+            if (status === 202) assert.ok(res.body.details.missingEvidence.length, label);
+        } else {
+            assert.deepEqual([res.body.adId, res.body.reconciled], ["9901", ["ad"]]);
+        }
+    }
+});
+
+test("recovery compares every field the campaign and ad group bodies sent, and needs their IDs", async () => {
+    const env = setup();
+    env.account.hooks["/sb/v4/campaigns"] = [async () => { throw timeout(); }];
+    await env.run(request({ placements: { topOfSearch: "20" }, endDate: "20261231" }));
+    const listed = { campaignId: "700", name: "Acme SB 1", budget: 25, budgetType: "DAILY", startDate: "2026-12-10", endDate: "2026-12-31", state: "ENABLED",
+        bidding: { bidOptimization: false, bidAdjustmentsByPlacement: [{ percentage: 20, placement: "TOP_OF_SEARCH" }] } };
+    for (const [label, candidate, status] of [
+        ["different placement adjustment", { ...listed, bidding: { bidOptimization: false, bidAdjustmentsByPlacement: [{ percentage: 30, placement: "TOP_OF_SEARCH" }] } }, 409],
+        ["different end date", { ...listed, endDate: "2027-01-31" }, 409],
+        ["no campaignId", { ...listed, campaignId: undefined }, 202],
+        ["no bidding in the lookup", { ...listed, bidding: undefined }, 202],
+    ]) {
+        env.db.campaigns.splice(0, env.db.campaigns.length, candidate);
+        const res = await env.run(request({ placements: { topOfSearch: "20" }, endDate: "20261231" }));
+        assert.equal(res.statusCode, status, `${label}: ${JSON.stringify(res.body)}`);
+        assert.equal(env.account.sent("/sb/v4/adGroups"), 0, label);
+    }
+    env.db.campaigns.splice(0, env.db.campaigns.length, listed);
+    const ok = await env.run(request({ placements: { topOfSearch: "20" }, endDate: "20261231" }));
+    assert.deepEqual([ok.statusCode, ok.body.campaignId, env.account.sent("/sb/v4/campaigns")], [200, "700", 1]);
+});
+
+test("a create Amazon reports as successful with an invalid ID is pending, not adopted, and no targeting is sent", async () => {
+    const env = setup();
+    env.account.hooks["/sb/v4/ads/manualCollection"] = [async () => ({ status: 207, data: { ads: { success: [{ index: 0, adId: "undefined" }], error: [] } } })];
+    const res = await env.run(request());
+    assert.deepEqual([res.statusCode, res.body.outcome, res.body.pending.step, res.body.confirmed.adId, targetingWrites(env)], [202, "pending", "ad", undefined, 0]);
+});
+
+test("the sent-body comparison: sets for scalar lists, order-free objects, Amazon's extra fields ignored, ID-spelling variants read", () => {
+    const { compareSent } = require("../../api-server/helpers/sbCreateBodies.helper");
+    const sent = { name: "A", creative: { brandLogoAssetID: "L", asins: ["1", "2"], subpages: [{ asin: "1", url: "u" }, { asin: "2", url: "u" }] } };
+    assert.deepEqual(compareSent(sent, { name: "A", extra: 1, creative: { brandLogoAssetId: "L", asins: ["2", "1"], subpages: [{ asin: "2", url: "u", pageTitle: "t" }, { asin: "1", url: "u" }] } }), { differs: [], missing: [] });
+    assert.deepEqual(compareSent(sent, { name: "A", creative: { brandLogoAssetID: "L", asins: ["1"], subpages: [{ asin: "1", url: "u" }, { asin: "2", url: "v" }] } }).differs, ["creative.asins", "creative.subpages[1]"]);
+    assert.deepEqual(compareSent(sent, { name: "A", creative: { asins: ["1", "2"], subpages: [{ asin: "1" }, { asin: "2", url: "u" }] } }).missing, ["creative.brandLogoAssetID", "creative.subpages[0].url"]);
 });

@@ -19,7 +19,7 @@
 const recovery = require("./sbCreationRecovery.helper");
 const { validateSBCreateRequest } = require("./sbCreateRequest.helper");
 const { operationKey } = require("./sbCreateOperation.store");
-const mc = require("./sbManualCollection.helper");
+const bodies = require("./sbCreateBodies.helper");
 
 const ENTITY_STEPS = Object.freeze(["campaign", "adGroup", "ad"]);
 const STATUS = Object.freeze({ rejected: 203, pending: 202, in_progress: 202, conflict: 409, inputs_changed: 409, not_found: 409, lookup_failed: 502, store_unavailable: 503 });
@@ -50,7 +50,6 @@ function parseResume(resume) {
     return { errors, confirm: errors.length ? undefined : resume.confirmPendingWrite };
 }
 
-const sameSet = (a, b) => a.length === b.length && [...a].sort().join() === [...b].sort().join();
 
 /** Changes to work that is already confirmed, or to a write that may already have happened. */
 function bindingProblems(op, hashes) {
@@ -179,66 +178,50 @@ function createRun({ opKey, owner, op, store, amazon, request, hashes, confirm, 
         : step === "adGroup" ? { id: state.ids.adGroupId, campaignId: state.ids.campaignId }
             : { id: state.ids.adId, adGroupId: state.ids.adGroupId });
 
+    /** The body this request sends for an entity step (the same builder the controller sends), without `state`. */
+    function sentBody(step) {
+        if (step === "campaign") {
+            const { state: _s, ...body } = bodies.buildCampaignBody(request.campaign);
+            return body;
+        }
+        if (step === "adGroup") {
+            const { state: _s, ...body } = bodies.buildAdGroupBody({ campaignId: state.ids.campaignId, name: request.adGroupName });
+            return body;
+        }
+        const { creative: c, landingPage, adGroupId, name } = bodies.buildAdBody({ format: request.format, adGroupId: state.ids.adGroupId,
+            creative: request.body.creative, landingPageType: request.ad.landingPageType, storePageUrl: request.ad.storePageUrl }).ad;
+        // Manual Collection sends its landing page inside the creative; the v4 `Ad` returns it at the ad level.
+        const { landingPage: creativeLanding, ...creative } = c;
+        return { adGroupId, campaignId: state.ids.campaignId, name, creative: { ...creative, type: AD_TYPE[request.format] },
+            landingPage: landingPage || creativeLanding };
+    }
+
     /**
-     * Does a resource Amazon returned match this attempt and its confirmed parent? Positive evidence only:
-     * "match" when every field this request sent is present and equal, "mismatch" when one differs, "unknown" when
-     * the lookup left out a field needed to tell (then nothing is adopted and the write stays pending).
+     * Is a resource Amazon returned the one this request's create makes, under its confirmed parent? Positive evidence
+     * only: a valid Amazon ID, and every field of the sent body present and equal (logo and crop included when sent).
+     * "match", "mismatch" (a field differs) or "unknown" (the lookup left out something needed to tell).
      */
     function evidence(step, x) {
         if (!x || typeof x !== "object") return { result: "unknown", missing: ["resource"] };
-        const checks = [];
-        const need = (field, actual, expected, eq = (a, b) => String(a) === String(b)) => {
-            if (expected !== undefined && expected !== null) checks.push({ field, actual, expected, eq });
-        };
-        if (step === "campaign") {
-            const c = request.campaign;
-            need("name", x.name, c.name);
-            need("budget", x.budget, c.budget, (a, b) => Number(a) === b);
-            need("budgetType", x.budgetType, c.budgetType);
-            need("startDate", x.startDate, c.startDate);
-            need("endDate", x.endDate, c.endDate);
-            need("brandEntityId", x.brandEntityId, c.brandEntityId);
-            need("portfolioId", x.portfolioId, c.portfolioId);
-        } else if (step === "adGroup") {
-            need("name", x.name, request.adGroupName);
-            need("campaignId", x.campaignId, state.ids.campaignId);
-        } else {
-            const cr = request.body?.creative || {};
-            const got = x.creative || {};
-            const landing = x.landingPage || got.landingPage;
-            const set = (a, b) => Array.isArray(a) && sameSet(a.map(String), b.map(String));
-            need("name", x.name, request.ad.name);
-            need("adGroupId", x.adGroupId, state.ids.adGroupId);
-            need("campaignId", x.campaignId, state.ids.campaignId);
-            need("creative.type", got.type, AD_TYPE[request.format]);
-            need("creative.brandName", got.brandName, cr.brandName);
-            if (request.format === "manualCollection" || request.format === "storeSpotlight") {
-                const store = request.format === "storeSpotlight" ? request.ad.landingPageType === "store" : mc.landingPageKind(request.ad.landingPageType) === "STORE";
-                need("landingPage.pageType", landing?.pageType, store ? "STORE" : "PRODUCT_LIST");
-                if (store) need("landingPage.url", landing?.url, request.ad.storePageUrl);
-            }
-            if (request.format === "manualCollection") {
-                need("creative.asins", got.asins, cr.asins, set);
-                need("creative.title", got.title, cr.title ?? undefined);
-            } else if (request.format === "storeSpotlight") {
-                need("creative.headline", got.headline, cr.headline);
-                need("creative.subpages", Array.isArray(got.subpages) ? got.subpages.map((p) => p?.asin) : undefined, cr.asins, set);
-            } else {
-                const assets = Array.isArray(cr.videoAssetIds) ? cr.videoAssetIds : [cr.videoAssetId];
-                need("creative.videoAssetIds", got.videoAssetIds, assets, set);
-                need("creative.headline", got.headline, cr.headline);
-                if (Array.isArray(cr.asins) && cr.asins.length) need("creative.asins", got.asins, cr.asins, set);
-            }
-        }
         const missing = [];
-        for (const c of checks) {
-            const absent = c.actual === undefined || c.actual === null || c.actual === "";
-            if (absent) { missing.push(c.field); continue; }
-            if (!c.eq(c.actual, c.expected)) return { result: "mismatch", field: c.field };
-        }
+        if (!recovery.isId(x[ID_KEY[step]])) missing.push(ID_KEY[step]);
+        const actual = step === "ad" ? { ...x, landingPage: x.landingPage || bodies.field(x.creative, "landingPage") } : x;
+        const cmp = bodies.compareSent(sentBody(step), actual);
+        if (cmp.differs.length) return { result: "mismatch", differs: cmp.differs };
+        missing.push(...cmp.missing);
         return missing.length ? { result: "unknown", missing } : { result: "match" };
     }
-    const matchesAttempt = (step, x) => evidence(step, x).result === "match";
+
+    /** One decision for every adoption, fresh or after an unconfirmed write. */
+    function adoption(step, list) {
+        if (!list.length) return { action: "none" };
+        const candidates = list.map((x) => String(x?.[ID_KEY[step]]));
+        if (list.length > 1) return { action: "conflict", candidates, reason: `Amazon has ${list.length} ${step}s with this name` };
+        const e = evidence(step, list[0]);
+        if (e.result === "match") return { action: "adopt", id: String(list[0][ID_KEY[step]]) };
+        if (e.result === "unknown") return { action: "hold", candidates, missing: e.missing };
+        return { action: "conflict", candidates, differs: e.differs, reason: `Amazon's ${step} with this name differs in ${e.differs.join(", ")}` };
+    }
 
     /** A step completed earlier: it must still exist, under its confirmed parent. */
     async function verify(step) {
@@ -257,24 +240,23 @@ function createRun({ opKey, owner, op, store, amazon, request, hashes, confirm, 
         const pw = state.pendingWrite;
         const found = await lookup(step, byName(step));
         if (!found.ok) return { response: await fail(step, "pending", `The last ${step} write is unconfirmed and the lookup failed (${found.message}). Nothing was sent again.`) };
-        const matching = found.list.filter((x) => matchesAttempt(step, x));
-        if (found.list.length === 1 && matching.length === 1) {
+        const d = adoption(step, found.list);
+        if (d.action === "adopt") {
             // One save: the adopted ID, the completed step with its input hash, and the cleared pending write.
             // A restart can never see the pending write gone without the step completed.
-            state.ids[ID_KEY[step]] = String(matching[0][ID_KEY[step]]);
+            state.ids[ID_KEY[step]] = d.id;
             state.pendingWrite = null;
             state.reconciled.push(step);
             await complete(step);
             return { adopted: true };
         }
-        const unclear = found.list.length === 1 ? evidence(step, found.list[0]) : null;
-        if (unclear?.result === "unknown") {
-            return { response: await fail(step, "pending", `The last ${step} write is unconfirmed. Amazon has one ${step} with this name, but the lookup did not return ${unclear.missing.join(", ")}, so it cannot be confirmed as this request's. Nothing was sent again.`,
-                { details: { candidates: found.list.map((x) => String(x[ID_KEY[step]])), missingEvidence: unclear.missing } }) };
+        if (d.action === "hold") {
+            return { response: await fail(step, "pending", `The last ${step} write is unconfirmed. Amazon has one ${step} with this name, but the lookup did not return ${d.missing.join(", ")}, so it cannot be confirmed as this request's. Nothing was sent again.`,
+                { details: { candidates: d.candidates, missingEvidence: d.missing } }) };
         }
-        if (found.list.length) {
-            return { response: await fail(step, "conflict", `The last ${step} write is unconfirmed and Amazon has ${found.list.length} ${step}(s) with this name, ${matching.length} matching this request. Nothing was sent again.`,
-                { details: { candidates: found.list.map((x) => String(x[ID_KEY[step]])) } }) };
+        if (d.action === "conflict") {
+            return { response: await fail(step, "conflict", `The last ${step} write is unconfirmed. ${d.reason}; it is not adopted. Nothing was sent again.`,
+                { details: { candidates: d.candidates, ...(d.differs ? { differs: d.differs } : {}) } }) };
         }
         if (confirm && confirm === pw.id) {
             // Not saved here: the next save is write()'s, which replaces this pending write with the new attempt.
@@ -306,6 +288,9 @@ function createRun({ opKey, owner, op, store, amazon, request, hashes, confirm, 
             }
             return { response: await fail(step, "pending", result?.message || `Amazon did not confirm the ${step}.`) };
         }
+        if (!recovery.isId(result.id)) {
+            return { response: await fail(step, "pending", `Amazon reported the ${step} as created but its ID (${JSON.stringify(result.id)}) is not a valid Amazon ID. It will be looked up before anything is sent again.`) };
+        }
         state.ids[ID_KEY[step]] = String(result.id);
         state.pendingWrite = null;
         return { id: result.id };
@@ -335,15 +320,21 @@ function createRun({ opKey, owner, op, store, amazon, request, hashes, confirm, 
             const found = await lookup(step, byName(step));
             if (!found.ok) return fail(step, "lookup_failed", `Could not check Amazon before creating the ${step}: ${found.message}`);
             if (found.list.length) {
-                const matching = found.list.filter((x) => matchesAttempt(step, x));
                 // A campaign of this name that this record did not create is someone else's: never adopt it.
-                if (step === "campaign" || found.list.length !== 1 || matching.length !== 1) {
-                    return fail(step, "conflict", step === "campaign"
-                        ? `A Sponsored Brands campaign named "${request.campaign.name}" already exists (campaignId ${found.list.map((x) => x.campaignId).join(", ")}). Nothing was created.`
-                        : `Amazon has ${found.list.length} ${step}(s) named "${byName(step).name}" here, ${matching.length} matching this request. Nothing was created.`,
-                    { details: { candidates: found.list.map((x) => String(x[ID_KEY[step]])) } });
+                if (step === "campaign") {
+                    return fail(step, "conflict", `A Sponsored Brands campaign named "${request.campaign.name}" already exists (campaignId ${found.list.map((x) => x.campaignId).join(", ")}). Nothing was created.`,
+                        { details: { candidates: found.list.map((x) => String(x.campaignId)) } });
                 }
-                state.ids[ID_KEY[step]] = String(matching[0][ID_KEY[step]]);
+                const d = adoption(step, found.list); // the same check as recovery
+                if (d.action === "hold") {
+                    return fail(step, "pending", `Amazon has a ${step} named "${byName(step).name}" here, but the lookup did not return ${d.missing.join(", ")}, so it cannot be confirmed as this request's. Nothing was created.`,
+                        { details: { candidates: d.candidates, missingEvidence: d.missing },
+                            nextAction: `Check the ${step} in Amazon. Send the same request again once the lookup shows it in full, or remove the name clash.` });
+                }
+                if (d.action === "conflict") {
+                    return fail(step, "conflict", `${d.reason}. Nothing was created.`, { details: { candidates: d.candidates, ...(d.differs ? { differs: d.differs } : {}) } });
+                }
+                state.ids[ID_KEY[step]] = d.id;
                 state.reconciled.push(step);
                 await complete(step);
                 return null;

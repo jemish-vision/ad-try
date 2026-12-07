@@ -9,6 +9,7 @@ Applies to `exports.createSBCampaigns` in `api-server/controllers/campaign.contr
 | `api-server/helpers/sbCreateOperation.store.js` + `api-server/models/sbCreateOperation.model.js` | The server-side operation record (MongoDB collection `sbcreateoperations`). |
 | `api-server/helpers/sbCreationRecovery.helper.js` | v4/v3 response parsing, error classification, targeting item requests. |
 | `api-server/helpers/sbManualCollection.helper.js` | Manual Collection creative rules and request body. |
+| `api-server/helpers/sbCreateBodies.helper.js` | The exact campaign, ad group and ad bodies the controller sends, and the comparison recovery uses against them. |
 
 In the frontend checkout that was reviewed (`ad-fe/src`), no caller of this endpoint was found. Callers outside it are unverified, so anything that calls this endpoint must be checked against the changes below.
 
@@ -78,12 +79,14 @@ Records expire 90 days after creation (TTL index).
   So a restart at any point finds either the pending write (and reconciles it, or needs a new confirmation) or the completed step. A record that has a confirmed ID but not the completed step (from before this change) is verified by ID and completed, never created again.
 - **Write-ahead.** `pendingWrite` is saved before every Amazon write. If that save fails, nothing is sent (`503 store_unavailable`). It is cleared only on a definite answer: a confirmed ID, or a definite rejection. A timeout, no response, a 408 or 5xx, a 207 without an ID, a failed lookup, an empty lookup and a process restart all leave it in place.
 - **Reconciling a pending entity write.** On the next attempt the resource is looked up by name inside the confirmed parent:
-  - exactly one result with **positive evidence** that it is this attempt → adopted (`reconciled` in the response). Every field the request sent must be present in the lookup and equal:
-    - campaign: name, budget, budget type, start and end date, brand entity, portfolio;
-    - ad group: name and campaign;
-    - ad: name, ad group, campaign, `creative.type` (`MANUAL_COLLECTION`, `STORE_SPOTLIGHT` or `VIDEO`), brand name; Manual Collection: ASIN set, title, landing page type (and URL for a Store); Store Spotlight: headline, subpage ASINs, landing page type and URL; Video: video asset, headline, ASIN.
-  - one result that lacks a field needed to tell → still `202 pending` with `details.missingEvidence`, nothing sent;
-  - one result where a field differs (for example a Video ad with the same name and ASINs as a pending Manual Collection ad), or several results → `409 conflict`, still pending;
+  - exactly one result with **positive evidence** that it is this attempt → adopted (`reconciled` in the response). One validator (`adoption` in the workflow) decides every adoption, after an unconfirmed write and before a fresh create alike. It needs:
+    - a valid Amazon ID (`campaignId`, `adGroupId`, `adId`: digits);
+    - every field of the body the controller sends (built by `sbCreateBodies.helper.js`, so the comparison cannot drift from the request), present and equal, except `state`: for a campaign that includes budget, dates, `bidding` and its placement adjustments, site restrictions, brand entity and portfolio; for an ad group its name and campaign; for an ad its name, ad group, every creative field sent (brand name, **brand logo asset and crop when sent**, ASINs, title, headline, subpages, video asset) and the landing page;
+    - for an ad, also the confirmed campaign and `creative.type` (`MANUAL_COLLECTION`, `STORE_SPOTLIGHT` or `VIDEO`).
+
+    Lists of values are compared as sets, lists of objects (subpages, placement adjustments) element by element in any order, numbers numerically. Fields Amazon adds, or returns for something the request did not send, are not evidence either way.
+  - one result that lacks the ID or a field needed to tell → still `202 pending` with `details.missingEvidence`, nothing sent;
+  - one result where a field differs (another logo, a Video ad with the same name and ASINs as a pending Manual Collection ad), or several results → `409 conflict` with `details.differs`, still pending;
   - lookup fails → still `202 pending`, nothing sent;
   - results that do not single out a match → `409 conflict` with `details.candidates`, still pending;
   - empty → still `202 pending`, nothing sent. Amazon's list can lag behind a create, so an empty result is not proof.
@@ -95,7 +98,8 @@ Records expire 90 days after creation (TTL index).
   - a new item for a step that already completed → `409 inputs_changed`;
   - a pending (unconfirmed) item that is changed → `409 inputs_changed`, because it may exist;
   - a **rejected** item may be corrected or replaced, and a step that has not completed may get new items.
-- **Before the first create of a fresh operation:** a campaign with the same name in Amazon stops it with `409 conflict` (nothing created). An ad group or ad with the same name inside the confirmed parent is reused only if exactly one exists and it matches the attempt.
+- **Before the first create of a fresh operation:** a campaign with the same name in Amazon stops it with `409 conflict` (nothing created). An ad group or ad with the same name inside the confirmed parent goes through the same validator: adopted on a full match, `202` with `missingEvidence` when the lookup lacks the ID or a field (nothing created, nothing pending), `409` otherwise.
+- **IDs from a create** are used only when they are valid Amazon IDs; a 207 success with another value (for example `"undefined"`) is pending and looked up.
 - **Steps completed earlier** are checked to still exist in their confirmed parent; if not, `409 not_found` (never recreated).
 
 ## Responses
@@ -155,5 +159,5 @@ db.sbcreateoperations.createIndex({ createdAt: 1 }, { expireAfterSeconds: 777600
 - **Keyword response shape:** the v3 spec's 207 schema for `POST /sb/keywords` names a single `SBKeywordResponse`, while its description says the response is an array in request order. The parser accepts an array, or a single object for a one-item request. Any other shape leaves the items unconfirmed. Confirm the real shape on a test account.
 - **ID types:** campaign and ad group IDs are sent to the v3 operations as strings, as before. The spec types them as int64.
 - **Lease length:** 2 minutes, renewed on every save. A single Amazon call that takes longer than that lets another attempt take over; the stalled one is then fenced out and cannot record or continue, and the new one reconciles its pending write.
-- **Ad evidence depends on the list response:** the v4 `Ad` schema returns `creative.type`, the creative fields and an ad-level `landingPage`. If Amazon leaves any of them out for a format, an unconfirmed ad of that format stays pending until someone resolves it; it is never adopted on name alone.
+- **Evidence depends on the list response:** the v4 `Ad` schema returns `creative.type`, the creative fields (`brandLogoAssetID`, `brandLogoCrop`, subpages and so on) and an ad-level `landingPage`; the v4 `Campaign` returns `bidding`. Amazon must echo the values as sent (for example the subpage URL); a normalized value counts as a difference. If Amazon leaves any of them out for a format, an unconfirmed ad of that format stays pending until someone resolves it; it is never adopted on name alone.
 - **Not verified against a live account:** everything here is tested against fakes built from the v4/v3 specs. Response shapes for Store Spotlight and Video 207s, list-filter behaviour, and list lag need checking on a test account.
