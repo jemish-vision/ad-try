@@ -19,6 +19,7 @@
 const recovery = require("./sbCreationRecovery.helper");
 const { validateSBCreateRequest } = require("./sbCreateRequest.helper");
 const { operationKey } = require("./sbCreateOperation.store");
+const mc = require("./sbManualCollection.helper");
 
 const ENTITY_STEPS = Object.freeze(["campaign", "adGroup", "ad"]);
 const STATUS = Object.freeze({ rejected: 203, pending: 202, in_progress: 202, conflict: 409, inputs_changed: 409, not_found: 409, lookup_failed: 502, store_unavailable: 503 });
@@ -34,6 +35,8 @@ const NEXT_ACTION = Object.freeze({
 });
 const LOOKUP = Object.freeze({ campaign: "campaigns", adGroup: "adGroups", ad: "ads" });
 const ID_KEY = Object.freeze({ campaign: "campaignId", adGroup: "adGroupId", ad: "adId" });
+/** v4 `Creative.type` (CreativeType) expected for each format this endpoint creates. */
+const AD_TYPE = Object.freeze({ manualCollection: "MANUAL_COLLECTION", storeSpotlight: "STORE_SPOTLIGHT", video: "VIDEO" });
 
 /** `resume` accepts only { confirmPendingWrite: "<pending.pendingWriteId>" }. */
 function parseResume(resume) {
@@ -176,21 +179,66 @@ function createRun({ opKey, owner, op, store, amazon, request, hashes, confirm, 
         : step === "adGroup" ? { id: state.ids.adGroupId, campaignId: state.ids.campaignId }
             : { id: state.ids.adId, adGroupId: state.ids.adGroupId });
 
-    /** Does a resource Amazon returned match this attempt and its confirmed parent? */
-    function matchesAttempt(step, x) {
+    /**
+     * Does a resource Amazon returned match this attempt and its confirmed parent? Positive evidence only:
+     * "match" when every field this request sent is present and equal, "mismatch" when one differs, "unknown" when
+     * the lookup left out a field needed to tell (then nothing is adopted and the write stays pending).
+     */
+    function evidence(step, x) {
+        if (!x || typeof x !== "object") return { result: "unknown", missing: ["resource"] };
+        const checks = [];
+        const need = (field, actual, expected, eq = (a, b) => String(a) === String(b)) => {
+            if (expected !== undefined && expected !== null) checks.push({ field, actual, expected, eq });
+        };
         if (step === "campaign") {
             const c = request.campaign;
-            return x?.name === c.name && Number(x.budget) === c.budget && (!x.budgetType || x.budgetType === c.budgetType)
-                && (!c.startDate || !x.startDate || x.startDate === c.startDate)
-                && (!c.brandEntityId || !x.brandEntityId || String(x.brandEntityId) === c.brandEntityId)
-                && (!c.portfolioId || !x.portfolioId || String(x.portfolioId) === c.portfolioId);
+            need("name", x.name, c.name);
+            need("budget", x.budget, c.budget, (a, b) => Number(a) === b);
+            need("budgetType", x.budgetType, c.budgetType);
+            need("startDate", x.startDate, c.startDate);
+            need("endDate", x.endDate, c.endDate);
+            need("brandEntityId", x.brandEntityId, c.brandEntityId);
+            need("portfolioId", x.portfolioId, c.portfolioId);
+        } else if (step === "adGroup") {
+            need("name", x.name, request.adGroupName);
+            need("campaignId", x.campaignId, state.ids.campaignId);
+        } else {
+            const cr = request.body?.creative || {};
+            const got = x.creative || {};
+            const landing = x.landingPage || got.landingPage;
+            const set = (a, b) => Array.isArray(a) && sameSet(a.map(String), b.map(String));
+            need("name", x.name, request.ad.name);
+            need("adGroupId", x.adGroupId, state.ids.adGroupId);
+            need("campaignId", x.campaignId, state.ids.campaignId);
+            need("creative.type", got.type, AD_TYPE[request.format]);
+            need("creative.brandName", got.brandName, cr.brandName);
+            if (request.format === "manualCollection" || request.format === "storeSpotlight") {
+                const store = request.format === "storeSpotlight" ? request.ad.landingPageType === "store" : mc.landingPageKind(request.ad.landingPageType) === "STORE";
+                need("landingPage.pageType", landing?.pageType, store ? "STORE" : "PRODUCT_LIST");
+                if (store) need("landingPage.url", landing?.url, request.ad.storePageUrl);
+            }
+            if (request.format === "manualCollection") {
+                need("creative.asins", got.asins, cr.asins, set);
+                need("creative.title", got.title, cr.title ?? undefined);
+            } else if (request.format === "storeSpotlight") {
+                need("creative.headline", got.headline, cr.headline);
+                need("creative.subpages", Array.isArray(got.subpages) ? got.subpages.map((p) => p?.asin) : undefined, cr.asins, set);
+            } else {
+                const assets = Array.isArray(cr.videoAssetIds) ? cr.videoAssetIds : [cr.videoAssetId];
+                need("creative.videoAssetIds", got.videoAssetIds, assets, set);
+                need("creative.headline", got.headline, cr.headline);
+                if (Array.isArray(cr.asins) && cr.asins.length) need("creative.asins", got.asins, cr.asins, set);
+            }
         }
-        if (step === "adGroup") return x?.name === request.adGroupName && String(x.campaignId) === state.ids.campaignId;
-        const asins = request.body?.creative?.asins;
-        return x?.name === request.ad.name && String(x.adGroupId) === state.ids.adGroupId
-            && (!x.campaignId || String(x.campaignId) === state.ids.campaignId)
-            && (request.format !== "manualCollection" || !Array.isArray(x.creative?.asins) || !Array.isArray(asins) || sameSet(x.creative.asins, asins));
+        const missing = [];
+        for (const c of checks) {
+            const absent = c.actual === undefined || c.actual === null || c.actual === "";
+            if (absent) { missing.push(c.field); continue; }
+            if (!c.eq(c.actual, c.expected)) return { result: "mismatch", field: c.field };
+        }
+        return missing.length ? { result: "unknown", missing } : { result: "match" };
     }
+    const matchesAttempt = (step, x) => evidence(step, x).result === "match";
 
     /** A step completed earlier: it must still exist, under its confirmed parent. */
     async function verify(step) {
@@ -211,19 +259,26 @@ function createRun({ opKey, owner, op, store, amazon, request, hashes, confirm, 
         if (!found.ok) return { response: await fail(step, "pending", `The last ${step} write is unconfirmed and the lookup failed (${found.message}). Nothing was sent again.`) };
         const matching = found.list.filter((x) => matchesAttempt(step, x));
         if (found.list.length === 1 && matching.length === 1) {
+            // One save: the adopted ID, the completed step with its input hash, and the cleared pending write.
+            // A restart can never see the pending write gone without the step completed.
             state.ids[ID_KEY[step]] = String(matching[0][ID_KEY[step]]);
             state.pendingWrite = null;
             state.reconciled.push(step);
-            await persist();
+            await complete(step);
             return { adopted: true };
+        }
+        const unclear = found.list.length === 1 ? evidence(step, found.list[0]) : null;
+        if (unclear?.result === "unknown") {
+            return { response: await fail(step, "pending", `The last ${step} write is unconfirmed. Amazon has one ${step} with this name, but the lookup did not return ${unclear.missing.join(", ")}, so it cannot be confirmed as this request's. Nothing was sent again.`,
+                { details: { candidates: found.list.map((x) => String(x[ID_KEY[step]])), missingEvidence: unclear.missing } }) };
         }
         if (found.list.length) {
             return { response: await fail(step, "conflict", `The last ${step} write is unconfirmed and Amazon has ${found.list.length} ${step}(s) with this name, ${matching.length} matching this request. Nothing was sent again.`,
                 { details: { candidates: found.list.map((x) => String(x[ID_KEY[step]])) } }) };
         }
         if (confirm && confirm === pw.id) {
-            state.pendingWrite = null;
-            await persist();
+            // Not saved here: the next save is write()'s, which replaces this pending write with the new attempt.
+            // A restart before it still finds this pending write, and the confirmation is not used up.
             return { proceed: true };
         }
         return { response: await fail(step, "pending", `The last ${step} write is unconfirmed and Amazon does not show it yet. Nothing was sent again.`) };
@@ -264,10 +319,18 @@ function createRun({ opKey, owner, op, store, amazon, request, hashes, confirm, 
 
     async function entityStep(step) {
         if (state.completedSteps.has(step)) return verify(step);
+        if (state.ids[ID_KEY[step]] && !pendingFor(step)) {
+            // A confirmed ID whose step was not marked complete (a record written before transitions were atomic):
+            // the resource exists, so it is checked and completed, never created again.
+            const missing = await verify(step);
+            if (missing) return missing;
+            await complete(step);
+            return null;
+        }
         if (pendingFor(step)) {
             const r = await reconcile(step);
             if (r.response) return r.response;
-            if (r.adopted) { await complete(step); return null; }
+            if (r.adopted) return null;
         } else {
             const found = await lookup(step, byName(step));
             if (!found.ok) return fail(step, "lookup_failed", `Could not check Amazon before creating the ${step}: ${found.message}`);
@@ -297,21 +360,22 @@ function createRun({ opKey, owner, op, store, amazon, request, hashes, confirm, 
         if (state.completedSteps.has(step)) return null;
         const describe = (item, extra) => ({ index: item.index, ...item.label, ...extra });
         const pw = pendingFor(step);
-        if (pw) {
-            if (!(confirm && confirm === pw.id)) {
-                return fail(step, "pending", `${pw.items.length} ${step} item(s) from the last attempt are unconfirmed. Nothing was sent again.`,
-                    { details: { items: { unconfirmed: pw.items.map((i) => i.label) } } });
-            }
-            state.pendingWrite = null;
-            await persist();
+        if (pw && !(confirm && confirm === pw.id)) {
+            return fail(step, "pending", `${pw.items.length} ${step} item(s) from the last attempt are unconfirmed. Nothing was sent again.`,
+                { details: { items: { unconfirmed: pw.items.map((i) => i.label) } } });
         }
+        // A confirmed pending write is not cleared on its own: the first batch's save replaces it. Its items go
+        // first, so they are all in that batch (a pending write never holds more than one batch).
         const record = (item, status, extra) => {
             state.items = state.items.filter((x) => !(x.step === step && x.identity === item.identity))
                 .concat({ step, identity: item.identity, input: hashes.items[step][item.identity], label: describe(item), status, ...extra });
         };
         const done = () => new Set(state.items.filter((i) => i.step === step && i.status === "done").map((i) => i.identity));
         const report = { succeeded: [], failed: [], unconfirmed: [], notSent: [], alreadyCreated: items.filter((i) => done().has(i.identity)).map((i) => describe(i)) };
-        const toSend = items.filter((i) => !done().has(i.identity));
+        const wasPending = new Set((pw?.items || []).map((i) => i.identity));
+        const toSend = items.filter((i) => !done().has(i.identity))
+            .sort((a, b) => Number(wasPending.has(b.identity)) - Number(wasPending.has(a.identity)) || a.index - b.index);
+        if (pw && !toSend.some((i) => wasPending.has(i.identity))) { state.pendingWrite = null; await persist(); }
         const ids = { campaignId: state.ids.campaignId, adGroupId: state.ids.adGroupId };
         for (let start = 0; start < toSend.length; start += recovery.ITEM_BATCH) {
             const batch = toSend.slice(start, start + recovery.ITEM_BATCH);

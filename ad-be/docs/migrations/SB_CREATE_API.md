@@ -27,7 +27,7 @@ Validation runs before the operation record is created and before any Amazon cal
 | `siteType` | `AMAZON_BUSINESS` → `siteRestrictions: ["AMAZON_BUSINESS"]` (the only value the v4 spec allows). `""`, `AMAZON`, `AMAZON_HAUL` → no `siteRestrictions`. Anything else is refused. Before, `["AMAZON"]` was sent, which the spec does not allow. |
 | `placements.topOfSearch`, `placements.restOfSearch` | Optional numbers → `bidAdjustmentsByPlacement` (`TOP_OF_SEARCH`, `OTHER`). |
 | `adGroupName` | Optional, 1–255 characters; defaults to the campaign name. |
-| `adFormat` | `manualCollection`, `productCollection` (alias: creates a **Manual Collection** ad; the retired `/ads/productCollection` route is never called), `storeSpotlight`, `video`. **Anything else is refused** (before, an unknown format still created a campaign and ad group). |
+| `adFormat` | `manualCollection`, `productCollection` (alias: creates a **Manual Collection** ad; the retired `/ads/productCollection` route is never called), `storeSpotlight`, `video`. **Anything else is refused**, including non-strings and names an object inherits (`constructor`, `__proto__`, `toString`): only a string that is an own key of the allowlist counts. Match types are checked the same way. |
 | `creative` (Manual Collection) | `name` 1–255; `brandName` 1–30; 3–10 unique ASINs; `title` ≤ 32 (a `headline` without `title` is refused); no `customImage`. `landingPageType` `store` (needs an http(s) `storePageUrl`) or product list. |
 | `creative` (Store Spotlight) | `name`; `brandName` 1–30; `headline` 1–50; exactly 3 unique ASINs (the 3 subpages); `storePageUrl` http(s); `landingPageType` `store` or product list. |
 | `creative` (Video) | `name`; exactly one `videoAssetId` (or `videoAssetIds` with one entry); at most 1 ASIN; optional `headline`. |
@@ -70,9 +70,20 @@ Records expire 90 days after creation (TTL index).
 
 - **One executor.** A request claims the record atomically (`findOneAndUpdate` on "no claim or expired lease", or the unique-key insert for a new operation). Every save is fenced on the claim owner, so an instance whose lease was taken over cannot record anything or continue. A request that does not get the claim returns `202 in_progress`, or the stored result if the operation has completed.
 - **Completed operations replay.** The same request after completion returns `200` with the stored IDs and `replayed: true`, and sends nothing.
+- **Atomic transitions.** Each recovery transition is one save:
+  - adopting a pending write saves the adopted ID, the completed step with its input hash, and the cleared pending write together;
+  - a confirmed retry is not cleared on its own: the new attempt's pending write replaces the old one in the save that precedes sending it (for targeting, the confirmed items go first, so they are all in that batch);
+  - a definite answer saves the ID or item results and the cleared pending write together.
+
+  So a restart at any point finds either the pending write (and reconciles it, or needs a new confirmation) or the completed step. A record that has a confirmed ID but not the completed step (from before this change) is verified by ID and completed, never created again.
 - **Write-ahead.** `pendingWrite` is saved before every Amazon write. If that save fails, nothing is sent (`503 store_unavailable`). It is cleared only on a definite answer: a confirmed ID, or a definite rejection. A timeout, no response, a 408 or 5xx, a 207 without an ID, a failed lookup, an empty lookup and a process restart all leave it in place.
 - **Reconciling a pending entity write.** On the next attempt the resource is looked up by name inside the confirmed parent:
-  - exactly one result, matching the attempt (campaign: name, budget, budget type, start date, brand entity, portfolio; ad group: name and campaign; ad: name, ad group, campaign and, for Manual Collection, the ASIN set) → adopted (`reconciled` in the response);
+  - exactly one result with **positive evidence** that it is this attempt → adopted (`reconciled` in the response). Every field the request sent must be present in the lookup and equal:
+    - campaign: name, budget, budget type, start and end date, brand entity, portfolio;
+    - ad group: name and campaign;
+    - ad: name, ad group, campaign, `creative.type` (`MANUAL_COLLECTION`, `STORE_SPOTLIGHT` or `VIDEO`), brand name; Manual Collection: ASIN set, title, landing page type (and URL for a Store); Store Spotlight: headline, subpage ASINs, landing page type and URL; Video: video asset, headline, ASIN.
+  - one result that lacks a field needed to tell → still `202 pending` with `details.missingEvidence`, nothing sent;
+  - one result where a field differs (for example a Video ad with the same name and ASINs as a pending Manual Collection ad), or several results → `409 conflict`, still pending;
   - lookup fails → still `202 pending`, nothing sent;
   - results that do not single out a match → `409 conflict` with `details.candidates`, still pending;
   - empty → still `202 pending`, nothing sent. Amazon's list can lag behind a create, so an empty result is not proof.
@@ -114,7 +125,7 @@ Failure after validation:
   "nextAction": "…" }
 ```
 
-When a write is pending the body also has `pending: { step, pendingWriteId, items? }`.
+When a write is pending the body also has `pending: { step, pendingWriteId, items? }`. When the lookup found a resource but could not prove it is this attempt, `details` has `candidates` and `missingEvidence` (the fields the lookup did not return).
 
 | `outcome` | HTTP | Meaning | What the caller does |
 |---|---|---|---|
@@ -144,4 +155,5 @@ db.sbcreateoperations.createIndex({ createdAt: 1 }, { expireAfterSeconds: 777600
 - **Keyword response shape:** the v3 spec's 207 schema for `POST /sb/keywords` names a single `SBKeywordResponse`, while its description says the response is an array in request order. The parser accepts an array, or a single object for a one-item request. Any other shape leaves the items unconfirmed. Confirm the real shape on a test account.
 - **ID types:** campaign and ad group IDs are sent to the v3 operations as strings, as before. The spec types them as int64.
 - **Lease length:** 2 minutes, renewed on every save. A single Amazon call that takes longer than that lets another attempt take over; the stalled one is then fenced out and cannot record or continue, and the new one reconciles its pending write.
+- **Ad evidence depends on the list response:** the v4 `Ad` schema returns `creative.type`, the creative fields and an ad-level `landingPage`. If Amazon leaves any of them out for a format, an unconfirmed ad of that format stays pending until someone resolves it; it is never adopted on name alone.
 - **Not verified against a live account:** everything here is tested against fakes built from the v4/v3 specs. Response shapes for Store Spotlight and Video 207s, list-filter behaviour, and list lag need checking on a test account.

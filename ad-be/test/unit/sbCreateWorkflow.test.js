@@ -77,6 +77,7 @@ function fakeAccount({ latency = 0 } = {}) {
     const db = { campaigns: [], adGroups: [], ads: [], keywords: [], targets: [], negativeKeywords: [], negativeTargets: [] };
     const hooks = {};
     const calls = [];
+    const hide = new Set(); // kinds whose list calls answer empty, like a lookup that lags behind a create
     let next = 100;
     const id = () => String(next++);
     const pick = (list, f) => list.filter((x) => (!f.stateFilter || f.stateFilter.include.includes(x.state))
@@ -84,10 +85,13 @@ function fakeAccount({ latency = 0 } = {}) {
         && (!f.adGroupIdFilter || f.adGroupIdFilter.include.includes(x.adGroupId))
         && (!f.adIdFilter || f.adIdFilter.include.includes(x.adId))
         && (!f.nameFilter || f.nameFilter.include.includes(x.name)));
-    const createAd = (r) => {
+    // v4 list `Ad`: creative.type (CreativeType) and an ad-level landingPage.
+    const createAd = (type) => (r) => {
         const a = r.data.ads[0];
         const group = db.adGroups.find((g) => g.adGroupId === a.adGroupId);
-        const rec = { adId: id(), adGroupId: a.adGroupId, campaignId: group?.campaignId, name: a.name, state: "ENABLED", creative: { ...a.creative } };
+        const { landingPage, ...creativeFields } = a.creative;
+        const rec = { adId: id(), adGroupId: a.adGroupId, campaignId: group?.campaignId, name: a.name, state: "ENABLED",
+            creative: { ...creativeFields, type }, ...(a.landingPage || landingPage ? { landingPage: a.landingPage || landingPage } : {}) };
         db.ads.push(rec);
         return { status: 207, data: { ads: { success: [{ index: 0, adId: rec.adId }], error: [] } } };
     };
@@ -96,12 +100,12 @@ function fakeAccount({ latency = 0 } = {}) {
             return { status: 207, data: { campaigns: { success: [{ index: 0, campaignId: rec.campaignId }], error: [] } } }; },
         "/sb/v4/adGroups": (r) => { const g = r.data.adGroups[0]; const rec = { adGroupId: id(), campaignId: String(g.campaignId), name: g.name, state: "ENABLED" }; db.adGroups.push(rec);
             return { status: 207, data: { adGroups: { success: [{ index: 0, adGroupId: rec.adGroupId }], error: [] } } }; },
-        "/sb/v4/ads/manualCollection": createAd,
-        "/sb/v4/ads/storeSpotlight": createAd,
-        "/sb/v4/ads/video": createAd,
-        "/sb/v4/campaigns/list": (r) => ({ status: 200, data: { campaigns: pick(db.campaigns, r.data) } }),
-        "/sb/v4/adGroups/list": (r) => ({ status: 200, data: { adGroups: pick(db.adGroups, r.data) } }),
-        "/sb/v4/ads/list": (r) => ({ status: 200, data: { ads: pick(db.ads, r.data) } }),
+        "/sb/v4/ads/manualCollection": createAd("MANUAL_COLLECTION"),
+        "/sb/v4/ads/storeSpotlight": createAd("STORE_SPOTLIGHT"),
+        "/sb/v4/ads/video": createAd("VIDEO"),
+        "/sb/v4/campaigns/list": (r) => ({ status: 200, data: { campaigns: hide.has("campaigns") ? [] : pick(db.campaigns, r.data) } }),
+        "/sb/v4/adGroups/list": (r) => ({ status: 200, data: { adGroups: hide.has("adGroups") ? [] : pick(db.adGroups, r.data) } }),
+        "/sb/v4/ads/list": (r) => ({ status: 200, data: { ads: hide.has("ads") ? [] : pick(db.ads, r.data) } }),
         "/sb/keywords": (r) => { db.keywords.push(...r.data); return { status: 207, data: r.data.map(() => ({ keywordId: id(), code: "SUCCESS" })) }; },
         "/sb/targets": (r) => { db.targets.push(...r.data.targets); return { status: 207, data: { createTargetSuccessResults: r.data.targets.map((_, i) => ({ targetRequestIndex: i, targetId: id() })), createTargetErrorResults: [] } }; },
         "/sb/negativeKeywords": (r) => { db.negativeKeywords.push(...r.data); return { status: 207, data: r.data.map(() => ({ keywordId: id(), code: "SUCCESS" })) }; },
@@ -118,7 +122,7 @@ function fakeAccount({ latency = 0 } = {}) {
         return hook ? hook(req, () => handler(req)) : handler(req);
     }
     const paths = () => calls.map((c) => c.url.replace("https://ads.example", ""));
-    return { db, hooks, calls, axios, paths, sent: (p) => paths().filter((x) => x === p).length, writes: () => paths().filter((p) => WRITE_PATHS.includes(p)).length };
+    return { db, hooks, hide, calls, axios, paths, sent: (p) => paths().filter((x) => x === p).length, writes: () => paths().filter((p) => WRITE_PATHS.includes(p)).length };
 }
 const timeout = () => Object.assign(new Error("timeout of 30000ms exceeded"), { code: "ECONNABORTED" });
 const httpError = (status, data = {}) => Object.assign(new Error(`Request failed with status code ${status}`), { response: { status, data } });
@@ -146,7 +150,15 @@ function controllerFor(env) {
 function setup({ latency = 0 } = {}) {
     let t = Date.parse("2026-12-07T10:00:00Z");
     const env = { account: fakeAccount({ latency }), model: fakeModel(), logs: [], clock: { now: () => t, advance: (ms) => { t += ms; } } };
-    env.store = createOperationStore(env.model, { now: env.clock.now });
+    // The store, with a switch that stops the "process" right after the Nth save from now: the save is in the
+    // database, and nothing after it runs (the error propagates like a crash; the claim is left to expire).
+    const base = createOperationStore(env.model, { now: env.clock.now });
+    let crash = null;
+    const tick = () => { if (crash && --crash.left === 0) { crash = null; env.crashes++; throw new Error("process stopped (test)"); } };
+    env.crashes = 0;
+    env.crashAfterSaves = (n) => { crash = { left: n }; };
+    env.store = { ...base, save: async (...a) => { const r = await base.save(...a); tick(); return r; },
+        release: async (...a) => { const r = await base.release(...a); tick(); return r; } };
     env.db = env.account.db;
     env.controller = controllerFor(env);
     env.run = async (req, controller = env.controller) => {
@@ -514,4 +526,188 @@ test("the unique opKey index is created before the first claim; if it cannot be,
     assert.equal((await env.run(request())).statusCode, 200, "retried on the next request");
     await env.run(request());
     assert.equal(attempts, 2, "created once, then cached");
+});
+
+// ---- round 6: restarts between saves, ad evidence, allowlist bypass --------------------------------------
+
+// What any save may leave in the record: a confirmed ID belongs to a completed step (or to the step whose write is
+// still pending). A cleared pending write next to an incomplete step is the gap a restart could fall into.
+function assertRecordInvariant(env, label) {
+    const r = env.record();
+    for (const [step, key] of [["campaign", "campaignId"], ["adGroup", "adGroupId"], ["ad", "adId"]]) {
+        if (r.ids?.[key]) assert.ok(r.completedSteps.includes(step) || r.pendingWrite?.step === step, `${label}: ${key} recorded but ${step} neither completed nor pending`);
+    }
+}
+
+// Drive an operation to the end the way a careful caller would: resend; confirm a pending write only when
+// nothing reached Amazon for it (here: when the fake account has no such resource).
+async function finish(env, req) {
+    for (let i = 0; i < 12; i++) {
+        env.clock.advance(LEASE_MS + 1);
+        const res = await env.run(req);
+        if (res.statusCode === 200) return res;
+        const id = res.body.pending?.pendingWriteId;
+        const r2 = await env.run(id ? { ...req, body: { ...req.body, resume: { confirmPendingWrite: id } } } : req);
+        if (r2.statusCode === 200) return r2;
+    }
+    throw new Error("operation did not finish");
+}
+
+test("regression: a restart after any save of a campaign recovery, followed by stale lookups, never creates a second campaign", async () => {
+    let boundaries = 0;
+    for (let k = 1; k < 40; k++) {
+        const env = setup();
+        env.account.hooks["/sb/v4/campaigns"] = [async (req, apply) => { await apply(); throw timeout(); }];
+        assert.equal((await env.run(request())).statusCode, 202);
+        env.crashAfterSaves(k); // the recovery request stops right after its k-th save
+        const recovering = await env.run(request());
+        if (env.crashes === 0) { assert.equal(recovering.statusCode, 200, JSON.stringify(recovering.body)); break; }
+        boundaries++;
+        assertRecordInvariant(env, `k=${k}`);
+        env.clock.advance(LEASE_MS + 1);
+        env.account.hide.add("campaigns"); // after the restart Amazon's list lags: the campaign is not visible
+        const before = env.account.sent("/sb/v4/campaigns");
+        const afterRestart = await env.run(request());
+        assert.equal(env.account.sent("/sb/v4/campaigns"), before, `k=${k}: no campaign create after the restart (got ${afterRestart.statusCode} ${afterRestart.body.outcome})`);
+        env.account.hide.delete("campaigns");
+        await finish(env, request());
+        assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1], `k=${k}`);
+        assert.equal(env.account.sent("/sb/v4/campaigns"), 1, `k=${k}`);
+    }
+    assert.ok(boundaries >= 8, `every save of the recovery run was a crash point (${boundaries})`);
+});
+
+test("regression: a restart after any save of a confirmed keyword retry never re-sends the keyword without a new confirmation", async () => {
+    let boundaries = 0;
+    for (let k = 1; k < 20; k++) {
+        const env = setup();
+        env.account.hooks["/sb/keywords"] = [async (req, apply) => { await apply(); throw httpError(503); }];
+        const first = await env.run(request());
+        assert.equal(first.body.pending.step, "targeting");
+        const confirm = { resume: { confirmPendingWrite: first.body.pending.pendingWriteId } };
+        env.crashAfterSaves(k);
+        const retry = await env.run(request(confirm));
+        if (env.crashes === 0) { assert.equal(retry.statusCode, 200, JSON.stringify(retry.body)); break; }
+        boundaries++;
+        const sentByRetry = env.account.sent("/sb/keywords") - 1;
+        env.clock.advance(LEASE_MS + 1);
+        const before = env.account.sent("/sb/keywords");
+        const plain = await env.run(request()); // no confirmation
+        assert.equal(env.account.sent("/sb/keywords"), before, `k=${k}: keyword re-sent without a new confirmation (${plain.statusCode} ${plain.body.outcome})`);
+        const stale = await env.run(request(confirm)); // the old confirmation, again
+        assert.equal(env.account.sent("/sb/keywords"), before, `k=${k}: the used confirmation sent it again`);
+        assert.ok(sentByRetry <= 1 && [200, 202].includes(stale.statusCode), `k=${k}`);
+    }
+    assert.ok(boundaries >= 2, `crash points covered: ${boundaries}`);
+});
+
+test("regression: a pending Manual Collection ad is never adopted from a same-name Video ad with the same ASINs", async () => {
+    const env = setup();
+    env.account.hooks["/sb/v4/ads/manualCollection"] = [async () => { throw timeout(); }]; // never reached Amazon
+    const first = await env.run(request());
+    assert.deepEqual([first.statusCode, first.body.pending.step], [202, "ad"]);
+    env.db.ads.push({ adId: "9900", adGroupId: env.db.adGroups[0].adGroupId, campaignId: env.db.campaigns[0].campaignId, name: "Kitchen collection", state: "ENABLED",
+        creative: { type: "VIDEO", brandName: "Acme", asins: [...ASINS], title: "Another title", videoAssetIds: ["amzn1.assetlibrary.asset1.v"] } });
+    const res = await env.run(request());
+    assert.deepEqual([res.statusCode, res.body.outcome, res.body.details.candidates, res.body.pending.step], [409, "conflict", ["9900"], "ad"]);
+    assert.deepEqual([env.account.sent("/sb/v4/ads/manualCollection"), env.db.keywords.length], [1, 0], "nothing sent, no targeting");
+});
+
+test("a pending ad is adopted only on positive evidence: type, creative and landing page; missing evidence keeps it pending", async () => {
+    const mcAd = (env, extra = {}, creativeExtra = {}) => ({ adId: "9901", adGroupId: env.db.adGroups[0].adGroupId, campaignId: env.db.campaigns[0].campaignId,
+        name: "Kitchen collection", state: "ENABLED", landingPage: { pageType: "PRODUCT_LIST" },
+        creative: { type: "MANUAL_COLLECTION", brandName: "Acme", asins: [...ASINS], title: "Acme kitchen picks", ...creativeExtra }, ...extra });
+    const cases = [
+        ["different title", {}, { title: "Other picks" }, 409],
+        ["different ASINs", {}, { asins: ["B000000001", "B000000002", "B000000004"] }, 409],
+        ["store landing page instead of product list", { landingPage: { pageType: "STORE", url: "https://www.amazon.com/stores/page/X" } }, {}, 409],
+        ["another ad group (not returned: the lookup is filtered to the confirmed ad group)", { adGroupId: "1" }, {}, 202, "empty"],
+        ["no creative type in the lookup", {}, { type: undefined }, 202],
+        ["no landing page in the lookup", { landingPage: undefined }, {}, 202],
+        ["no ASINs in the lookup", {}, { asins: undefined }, 202],
+        ["no campaignId in the lookup", { campaignId: undefined }, {}, 202],
+    ];
+    for (const [label, extra, creativeExtra, expected, why] of cases) {
+        const env = setup();
+        env.account.hooks["/sb/v4/ads/manualCollection"] = [async () => { throw timeout(); }];
+        await env.run(request());
+        env.db.ads.push(mcAd(env, extra, creativeExtra));
+        const res = await env.run(request());
+        assert.equal(res.statusCode, expected, `${label}: ${JSON.stringify(res.body)}`);
+        assert.equal(res.body.pending?.step, "ad", label);
+        if (expected === 202 && why !== "empty") assert.ok(res.body.details.missingEvidence.length, label);
+        assert.equal(env.account.sent("/sb/v4/ads/manualCollection"), 1, label);
+    }
+    const ok = setup();
+    ok.account.hooks["/sb/v4/ads/manualCollection"] = [async () => { throw timeout(); }];
+    await ok.run(request());
+    ok.db.ads.push(mcAd(ok));
+    const adopted = await ok.run(request());
+    assert.deepEqual([adopted.statusCode, adopted.body.adId, adopted.body.reconciled], [200, "9901", ["ad"]]);
+});
+
+for (const [label, extra, adPath] of [["Manual Collection", {}, "/sb/v4/ads/manualCollection"], ["Store Spotlight", spotlight, "/sb/v4/ads/storeSpotlight"], ["Video", video, "/sb/v4/ads/video"]]) {
+    test(`a ${label} ad Amazon created before the response timed out is adopted from the v4 list shape, once`, async () => {
+        const env = setup();
+        env.account.hooks[adPath] = [async (req, apply) => { await apply(); throw timeout(); }];
+        assert.equal((await env.run(request(extra))).statusCode, 202);
+        const res = await env.run(request(extra));
+        assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+        assert.deepEqual([res.body.reconciled, env.account.sent(adPath), env.db.ads.length], [["ad"], 1, 1]);
+    });
+}
+
+test("regression: adFormat and match types are checked as own allowlist keys: inherited names send nothing", async () => {
+    const env = setup();
+    for (const adFormat of ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf", "", 5, ["video"], { video: 1 }]) {
+        const res = await env.run(request({ adFormat }));
+        assert.equal(res.statusCode, 400, `adFormat ${JSON.stringify(adFormat)}`);
+        assert.ok(res.body.errors.some((e) => e.field === "adFormat"), JSON.stringify(adFormat));
+    }
+    for (const extra of [{ sbKeywordTargeting: [{ keyword: "mug", matchType: "constructor", bid: "1" }] },
+        { negativeKeywords: [{ keyword: "cheap", matchType: "__proto__" }] }, { negativeKeywords: [{ keyword: "cheap", matchType: "toString" }] }]) {
+        assert.equal((await env.run(request(extra))).statusCode, 400, JSON.stringify(extra));
+    }
+    assert.equal(env.account.calls.length, 0, "no Amazon call at all");
+    assert.equal(env.model.docs.size, 0, "no operation record");
+    assert.deepEqual(validateSBCreateRequest(request({ adFormat: "productCollection" }).body).request.format, "manualCollection", "the documented alias still works");
+});
+
+test("a record with a confirmed campaign ID but the step not marked complete (older record) is verified and completed, never recreated", async () => {
+    const env = setup();
+    env.account.hooks["/sb/v4/adGroups"] = [async () => { throw httpError(400, { message: "bad" }); }];
+    await env.run(request());
+    const doc = env.record();
+    doc.completedSteps = []; // as the pre-fix two-save adoption could leave it
+    env.account.hide.add("campaigns");
+    const res = await env.run(request());
+    assert.deepEqual([res.statusCode, res.body.outcome, env.account.sent("/sb/v4/campaigns")], [409, "not_found", 1]);
+    env.account.hide.delete("campaigns");
+    assert.equal((await env.run(request())).statusCode, 200);
+    assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1]);
+});
+
+test("regression: a restart after any save of a confirmed campaign retry keeps the write pending; no create without a new confirmation", async () => {
+    let boundaries = 0;
+    for (let k = 1; k < 40; k++) {
+        const env = setup();
+        env.account.hooks["/sb/v4/campaigns"] = [async () => { throw timeout(); }]; // never reached Amazon
+        const first = await env.run(request());
+        const confirm = { resume: { confirmPendingWrite: first.body.pending.pendingWriteId } };
+        env.crashAfterSaves(k);
+        const retry = await env.run(request(confirm));
+        if (env.crashes === 0) { assert.equal(retry.statusCode, 200, JSON.stringify(retry.body)); break; }
+        boundaries++;
+        assertRecordInvariant(env, `k=${k}`);
+        const r = env.record();
+        assert.ok(r.pendingWrite || r.completedSteps.includes("campaign"), `k=${k}: the campaign is neither pending nor complete after the restart`);
+        env.clock.advance(LEASE_MS + 1);
+        const before = env.account.sent("/sb/v4/campaigns");
+        await env.run(request()); // no confirmation
+        await env.run(request(confirm)); // the used confirmation
+        assert.equal(env.account.sent("/sb/v4/campaigns"), before, `k=${k}: campaign sent without a new confirmation`);
+        await finish(env, request());
+        assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1], `k=${k}`);
+    }
+    assert.ok(boundaries >= 8, `crash points covered: ${boundaries}`);
 });

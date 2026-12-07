@@ -21,6 +21,9 @@ const ASIN = /^[A-Z0-9]{10}$/;
 const DATE = /^20[1-9][0-9]-(0[1-9]|1[012])-(0[1-9]|[12][0-9]|3[01])$/;
 const KEYWORD_MATCH = { broad: "broad", exact: "exact", phrase: "phrase" };
 const NEGATIVE_MATCH = { negative_exact: "negativeExact", negativeexact: "negativeExact", negative_phrase: "negativePhrase", negativephrase: "negativePhrase" };
+/** Allowlist lookup: only a string that is an own key of the map. Plain `map[value]` also accepts inherited names
+ *  ("constructor", "__proto__", "toString"), which let an invalid adFormat reach Amazon. */
+const allowed = (map, value) => (typeof value === "string" && Object.prototype.hasOwnProperty.call(map, value) ? map[value] : undefined);
 
 const str = (v) => (typeof v === "string" ? v.trim() : "");
 const positiveNumber = (v) => {
@@ -129,7 +132,7 @@ function validateTargeting(body, errors) {
             const f = `sbKeywordTargeting[${i}]`;
             if (!k || typeof k !== "object") return errors.push({ field: f, message: `${f} must be an object.` });
             if (!str(k.keyword)) errors.push({ field: `${f}.keyword`, message: `${f}.keyword is required.` });
-            if (!KEYWORD_MATCH[str(String(k.matchType ?? "")).toLowerCase()]) errors.push({ field: `${f}.matchType`, message: `${f}.matchType must be BROAD, EXACT or PHRASE.` });
+            if (!allowed(KEYWORD_MATCH, str(String(k.matchType ?? "")).toLowerCase())) errors.push({ field: `${f}.matchType`, message: `${f}.matchType must be BROAD, EXACT or PHRASE.` });
             if (positiveNumber(k.bid) === null) errors.push({ field: `${f}.bid`, message: `${f}.bid must be a number greater than 0.` });
         });
     }
@@ -145,7 +148,7 @@ function validateTargeting(body, errors) {
         const f = `negativeKeywords[${i}]`;
         if (!k || typeof k !== "object") return errors.push({ field: f, message: `${f} must be an object.` });
         if (!str(k.keyword)) errors.push({ field: `${f}.keyword`, message: `${f}.keyword is required.` });
-        if (!NEGATIVE_MATCH[str(String(k.matchType ?? "")).toLowerCase()]) errors.push({ field: `${f}.matchType`, message: `${f}.matchType must be NEGATIVE_EXACT or NEGATIVE_PHRASE.` });
+        if (!allowed(NEGATIVE_MATCH, str(String(k.matchType ?? "")).toLowerCase())) errors.push({ field: `${f}.matchType`, message: `${f}.matchType must be NEGATIVE_EXACT or NEGATIVE_PHRASE.` });
     });
     (list("negativeProducts") || []).forEach((p, i) => {
         const f = `negativeProducts[${i}]`;
@@ -157,7 +160,7 @@ function validateTargeting(body, errors) {
 function validateSBCreateRequest(body = {}) {
     const errors = [];
     if (!body || typeof body !== "object") return { errors: [{ field: "body", message: "Request body is required." }] };
-    const format = FORMATS[body.adFormat];
+    const format = allowed(FORMATS, body.adFormat);
     if (!format) errors.push({ field: "adFormat", message: `adFormat must be one of: ${Object.keys(FORMATS).join(", ")}.` });
     const campaign = validateCampaign(body, errors);
     const adGroupName = body.adGroupName === undefined || body.adGroupName === null || body.adGroupName === "" ? campaign.name : str(body.adGroupName);
@@ -185,7 +188,7 @@ function validateSBCreateRequest(body = {}) {
 function normalizeMatchTypes(body) {
     if (!Array.isArray(body.negativeKeywords)) return body;
     return { ...body, negativeKeywords: body.negativeKeywords.map((k) => ({ ...k,
-        matchType: NEGATIVE_MATCH[String(k.matchType).toLowerCase()] === "negativeExact" ? "NEGATIVE_EXACT" : "NEGATIVE_PHRASE" })) };
+        matchType: allowed(NEGATIVE_MATCH, String(k.matchType).toLowerCase()) === "negativeExact" ? "NEGATIVE_EXACT" : "NEGATIVE_PHRASE" })) };
 }
 
-module.exports = { FORMATS, validateSBCreateRequest, normalizeDate, hash };
+module.exports = { FORMATS, allowed, validateSBCreateRequest, normalizeDate, hash };

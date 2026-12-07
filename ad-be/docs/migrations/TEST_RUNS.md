@@ -1,8 +1,43 @@
 # Amazon API migration: test runs and live-check list
 
-Rounds 2–5, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is the next commit on this branch. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
+Rounds 2–6, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is the next commit on this branch. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
 
 Runtime: Node `v22.23.5`, `node:test`. Commands run from `ad-be/`.
+
+## 0. Round 6 (SB review fixes)
+
+```bash
+node --test test/unit/sbManualCollection.test.js test/unit/sbCreateWorkflow.test.js test/unit/financeTransactions.test.js test/unit/unifiedAdsRead.test.js test/unit/unifiedReadSwitch.test.js test/unit/adsReportingV1.test.js test/unit/catalogItems.test.js test/unit/feesEstimateBatch.test.js
+```
+
+Result: **117 tests, 117 pass, 0 fail, 0 cancelled** (round 5: 107). `sbCreateWorkflow.test.js` has 34 tests (round 5: 24); every other file is unchanged.
+
+New SB regressions:
+
+- **Restart after any save of a campaign recovery.** Amazon applied the create and the response timed out; the recovery attempt is stopped after its 1st, 2nd, … save; then the list lags (campaign not visible) and the request is resent. No second campaign create at any crash point, and the record never holds a campaign ID without the step completed or pending. The operation then finishes with exactly one of each resource.
+- **Restart after any save of a confirmed campaign retry.** A resend without confirmation, or with the used confirmation, sends no campaign.
+- **Restart after any save of a confirmed keyword retry.** The same, for the keyword.
+- **A pending Manual Collection ad is not adopted from a same-name Video ad** with the same ASINs and another title: 409 `conflict`, nothing sent, no targeting.
+- **Ad evidence, field by field.** A different title, different ASINs or another landing page type gives 409. A lookup without `creative.type`, landing page, ASINs or `campaignId` gives 202 with `missingEvidence`. A full match is adopted. Adoption from the v4 list shape works for all three formats.
+- **Inherited names.** `adFormat` set to `constructor`, `__proto__`, `toString`, `hasOwnProperty`, `valueOf`, `""`, a number, an array or an object gives 400, with zero Amazon calls and no record. The same holds for keyword and negative match types `constructor`, `__proto__` and `toString`.
+- **A record from before the fix** (campaign ID saved, step not completed) is verified by ID, never recreated.
+
+Mutation checks (each restored and re-run; all caught):
+
+| Restored behaviour | Failing tests |
+|---|---|
+| Adoption saved in two steps (pre-fix) | campaign-recovery restart (invariant). With the older-record path also removed, the test reproduces the reported bug: `k=1: no campaign create after the restart (got 200)`, a second campaign. |
+| Confirmed campaign retry clears the pending write first (pre-fix) | confirmed-campaign restart |
+| Confirmed keyword retry clears the pending write first (pre-fix) | confirmed-keyword restart |
+| Previous ad matcher (name, parents, Manual Collection ASINs only) | Video-vs-Manual-Collection, evidence |
+| Missing evidence treated as a match | evidence |
+| `FORMATS[value]` lookup (pre-fix) | inherited names |
+| Older-record verification removed | older record |
+| Round 5 set re-run against the new code (claim lease, save/release fencing, pending holds, failed lookup, ambiguous write, binding, empty 207, allowlist) | each still caught |
+
+Deployment suite (`npm test` command in section 2): **786 tests, 775 pass, 5 fail, 6 cancelled**. The 5 failing files and the 6 cancelled tests are the same as the baseline. The root suite and rulesProcessor were not re-run in round 6 because no file they load changed; see the round 5 row.
+
+`git diff --check`: no output. `node --check` on the changed files: all parse. Practice Orders tests: not in this environment (only `ad-be` and `ad-fe` are checked out); the reviewer reports 5 passing there.
 
 ## 1. Targeted tests (round 5)
 
