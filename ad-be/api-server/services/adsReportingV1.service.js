@@ -123,9 +123,59 @@ async function pollReport({ request, baseUrl, headers, reportId, sleep = (ms) =>
     }
 }
 
+/** Whether this runtime hands JSON.parse revivers the raw source text of primitives (Node 22+). */
+const SOURCE_ACCESS = (() => {
+    let seen = false;
+    try {
+        JSON.parse("[1]", (key, value, context) => {
+            if (typeof value === "number" && typeof context?.source === "string") seen = true;
+            return value;
+        });
+    } catch {
+        return false;
+    }
+    return seen;
+})();
+const INTEGER_LITERAL = /^-?\d+$/;
+
+function findUnsafeInteger(value, path) {
+    if (typeof value === "number") return Number.isInteger(value) && !Number.isSafeInteger(value) ? path : null;
+    if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+            const found = findUnsafeInteger(value[i], `${path}[${i}]`);
+            if (found) return found;
+        }
+    } else if (value && typeof value === "object") {
+        for (const key of Object.keys(value)) {
+            const found = findUnsafeInteger(value[key], `${path}.${key}`);
+            if (found) return found;
+        }
+    }
+    return null;
+}
+
+/**
+ * Parse report JSON without losing identifier precision. Amazon IDs are 64-bit integers, and JSON.parse
+ * turns 9007199254740993 into 9007199254740992, so two different IDs would compare equal. An integer
+ * literal beyond Number.MAX_SAFE_INTEGER is returned as its exact source digits (a string); every other
+ * number stays a number. Without source-text access (`sourceAccess: false`, or an older runtime) the
+ * exact digits cannot be recovered, so any unsafe integer fails the parse instead.
+ */
+function parseReportJson(text, { sourceAccess } = {}) {
+    if (SOURCE_ACCESS && sourceAccess !== false) {
+        return JSON.parse(text, (key, value, context) =>
+            (typeof value === "number" && !Number.isSafeInteger(value) && typeof context?.source === "string" && INTEGER_LITERAL.test(context.source)
+                ? context.source : value));
+    }
+    const parsed = JSON.parse(text);
+    const path = findUnsafeInteger(parsed, "$");
+    if (path) throw new ReportingV1Error(`Report JSON has an integer beyond 2^53-1 at ${path}; its exact digits cannot be kept without JSON source-text access`);
+    return parsed;
+}
+
 function parsePart(buffer, format) {
     if (format === "GZIP_JSON" || format === "PARTITIONED_GZIP_JSON") {
-        const rows = JSON.parse(zlib.gunzipSync(buffer).toString("utf8"));
+        const rows = parseReportJson(zlib.gunzipSync(buffer).toString("utf8"));
         if (!Array.isArray(rows)) throw new ReportingV1Error("Report part is not a JSON array");
         return rows;
     }
@@ -199,6 +249,9 @@ function toImporterRows(rows, fieldMap) {
  * Then, for valid rows: tolerance applies only to the columns listed in `metrics`; every other column (IDs,
  * names, statuses, dates) is compared as an exact string, so "9007199254740992" never equals
  * "9007199254740993" and "1" never equals "1.0". An optional column may be blank on both sides.
+ * A key column holding a Number that is not a safe integer (or a non-metric column holding an integer Number
+ * past 2^53-1) is an invalid row: its digits may already be lost, so it cannot prove two IDs equal. Keys are
+ * built from String(value), so a safe integer 123 and the string "123" still match.
  */
 function compareReportRows(v3Rows, v1Rows, { keyColumns, columns, metrics = [], optional = [], tolerance = 0.005 }) {
     const metricSet = new Set(metrics);
@@ -213,7 +266,14 @@ function compareReportRows(v3Rows, v1Rows, { keyColumns, columns, metrics = [], 
         const problems = [];
         for (const c of keyColumns) {
             if (blank(row?.[c])) problems.push(`${c}: missing key`);
+            else if (typeof row[c] === "number" && !Number.isSafeInteger(row[c])) problems.push(`unsafe numeric ${c}`);
             else if (c === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(String(row[c]))) problems.push(`date: not YYYY-MM-DD`);
+        }
+        // A non-metric column is compared as an exact string; an integer Number past 2^53-1 has already lost its digits.
+        for (const c of columns) {
+            if (metricSet.has(c) || keyColumns.includes(c)) continue;
+            const v = row?.[c];
+            if (typeof v === "number" && Number.isInteger(v) && !Number.isSafeInteger(v)) problems.push(`unsafe numeric ${c}`);
         }
         for (const c of metricSet) {
             if (optionalSet.has(c) && blank(row?.[c])) continue;
@@ -279,5 +339,5 @@ function compareReportRows(v3Rows, v1Rows, { keyColumns, columns, metrics = [], 
 module.exports = {
     CREATE_PATH, RETRIEVE_PATH, ReportingV1Error,
     buildCreateBody, createReport, retrieveReport, pollReport, downloadReport, toImporterRows,
-    toLegacyStatus, adsReportingApiOf, compareReportRows,
+    toLegacyStatus, adsReportingApiOf, compareReportRows, parseReportJson,
 };

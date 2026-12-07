@@ -13,7 +13,7 @@
 const fs = require("node:fs");
 const zlib = require("node:zlib");
 const { FLOWS, consumedColumns, dropOnV1, readyForV1, V1_FIELDS, metricColumns, optionalColumns } = require("../api-server/helper/reportingV1Definitions");
-const { toImporterRows, compareReportRows } = require("../api-server/services/adsReportingV1.service");
+const { toImporterRows, compareReportRows, parseReportJson } = require("../api-server/services/adsReportingV1.service");
 
 const arg = (name, fallback = null) => {
     const index = process.argv.indexOf(`--${name}`);
@@ -22,7 +22,8 @@ const arg = (name, fallback = null) => {
 const load = (file) => {
     const raw = fs.readFileSync(file);
     const text = raw[0] === 0x1f && raw[1] === 0x8b ? zlib.gunzipSync(raw).toString("utf8") : raw.toString("utf8");
-    const rows = JSON.parse(text);
+    // Same parser as the production download: IDs past 2^53-1 keep their exact digits (as strings).
+    const rows = parseReportJson(text);
     if (!Array.isArray(rows)) throw new Error(`${file} is not a JSON array of rows`);
     return rows;
 };
@@ -60,9 +61,13 @@ function main() {
     process.exitCode = result.passed ? 0 : 2;
 }
 
-try {
-    main();
-} catch (error) {
-    console.error(error.message);
-    process.exitCode = 1;
+if (require.main === module) {
+    try {
+        main();
+    } catch (error) {
+        console.error(error.message);
+        process.exitCode = 1;
+    }
 }
+
+module.exports = { load, KEY_COLUMNS };

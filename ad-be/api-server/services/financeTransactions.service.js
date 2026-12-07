@@ -8,7 +8,8 @@
  * the comparison shows matching order totals, stable item identity and a SAFE-T source
  * (see the migration plan, SP-02).
  *
- * Amounts: a value Amazon did not send stays null; it is never turned into 0.
+ * Amounts: a value Amazon did not send, or sent malformed (false, "", " 42", "1e3", ...), stays null; it is never
+ * turned into 0. Both APIs go through the same strict parser (parseAmount) and need a three-letter currency code.
  */
 
 const MAX_PAGES = 10_000;
@@ -16,11 +17,34 @@ const MAX_PAGES = 10_000;
 const cents = (value) => Math.round(Number(value) * 100);
 const sameCents = (a, b) => cents(a) === cents(b);
 
-const toAmount = (currency) => {
-    if (currency?.currencyAmount === undefined || currency?.currencyAmount === null) return null;
-    const value = Number(currency.currencyAmount);
+/**
+ * The one amount parser for both APIs. Accepts a finite JS number, or a plain decimal string ("-12", "100.10").
+ * Everything else (booleans, arrays, "", " 42", "1e3", "0x10", ...) is invalid: null, never 0.
+ */
+const AMOUNT_TEXT = /^-?\d+(\.\d+)?$/;
+function parseAmount(raw) {
+    if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+    if (typeof raw !== "string" || !AMOUNT_TEXT.test(raw)) return null;
+    const value = Number(raw);
     return Number.isFinite(value) ? value : null;
-};
+}
+/** ISO 4217 style: exactly three upper-case letters. */
+const isCurrencyCode = (code) => typeof code === "string" && /^[A-Z]{3}$/.test(code);
+
+/**
+ * A 2024-06-19 money object ({ currencyAmount, currencyCode }). "missing" = absent or null; "invalid" = present
+ * but malformed. A problem amount is null; a problem currency code is null.
+ */
+function readMoney(currency) {
+    if (currency === undefined || currency === null) return { amount: null, currencyCode: null, amountProblem: "missing", currencyProblem: "missing" };
+    if (typeof currency !== "object" || Array.isArray(currency)) return { amount: null, currencyCode: null, amountProblem: "invalid", currencyProblem: "invalid" };
+    const raw = currency.currencyAmount;
+    const amount = raw === undefined || raw === null ? null : parseAmount(raw);
+    const amountProblem = raw === undefined || raw === null ? "missing" : amount === null ? "invalid" : null;
+    const code = currency.currencyCode;
+    const currencyProblem = code === undefined || code === null || code === "" ? "missing" : isCurrencyCode(code) ? null : "invalid";
+    return { amount, currencyCode: currencyProblem ? null : code, amountProblem, currencyProblem };
+}
 const round2 = (value) => (value === null ? null : Math.round(value * 100) / 100);
 
 /** @returns every transaction for the window; throws on a repeated or runaway nextToken. */
@@ -64,8 +88,8 @@ function flattenBreakdowns(breakdowns, prefix = "") {
     const flat = [];
     for (const breakdown of breakdowns || []) {
         const path = prefix ? `${prefix}/${breakdown.breakdownType}` : String(breakdown.breakdownType);
-        flat.push({ path, amount: toAmount(breakdown.breakdownAmount), currencyCode: breakdown.breakdownAmount?.currencyCode || null,
-            leaf: !breakdown.breakdowns?.length });
+        const { amount, currencyCode, amountProblem, currencyProblem } = readMoney(breakdown.breakdownAmount);
+        flat.push({ path, amount, currencyCode, amountProblem, currencyProblem, leaf: !breakdown.breakdowns?.length });
         flat.push(...flattenBreakdowns(breakdown.breakdowns, path));
     }
     return flat;
@@ -83,6 +107,7 @@ function identifiers(list, nameKey, valueKey) {
 
 function normalizeTransaction(tx) {
     const relatedIds = identifiers(tx.relatedIdentifiers, "relatedIdentifierName", "relatedIdentifierValue");
+    const total = readMoney(tx.totalAmount);
     return {
         transactionId: tx.transactionId || null,
         transactionType: tx.transactionType || null,
@@ -90,17 +115,20 @@ function normalizeTransaction(tx) {
         description: tx.description || null,
         postedDate: tx.postedDate ? new Date(tx.postedDate) : null,
         marketplaceId: tx.marketplaceDetails?.marketplaceId || tx.sellingPartnerMetadata?.marketplaceId || null,
-        currencyCode: tx.totalAmount?.currencyCode || null,
-        totalAmount: toAmount(tx.totalAmount),
+        currencyCode: total.currencyCode,
+        totalAmount: total.amount,
+        amountProblem: total.amountProblem,
+        currencyProblem: total.currencyProblem,
         relatedIds,
         orderId: relatedIds.ORDER_ID?.[0] || null,
         breakdowns: flattenBreakdowns(tx.breakdowns),
         items: (tx.items || []).map((item) => {
             const product = (item.contexts || []).find((context) => context?.contextType === "ProductContext") || {};
+            const itemTotal = readMoney(item.totalAmount);
             return {
                 description: item.description || null,
-                totalAmount: toAmount(item.totalAmount),
-                currencyCode: item.totalAmount?.currencyCode || null,
+                totalAmount: itemTotal.amount,
+                currencyCode: itemTotal.currencyCode,
                 ids: identifiers(item.relatedIdentifiers, "itemRelatedIdentifierName", "itemRelatedIdentifierValue"),
                 sku: product.sku || null,
                 asin: product.asin || null,
@@ -114,15 +142,24 @@ function normalizeTransaction(tx) {
 
 // ---------------------------------------------------------------- Finance v0 (current writer)
 
-/** A v0 money object is usable only with a finite CurrencyAmount and a CurrencyCode. */
+/**
+ * A v0 money object is usable only with a CurrencyAmount that parseAmount accepts and a three-letter CurrencyCode.
+ * "missing-*" = absent or null; "invalid-*" = present but malformed (false, [], " 42", "1e3", "usd", ...).
+ */
 function moneyProblem(money) {
-    if (!money || typeof money !== "object") return "missing";
+    if (!money || typeof money !== "object" || Array.isArray(money)) return "missing";
     const raw = money.CurrencyAmount;
-    if (raw === undefined || raw === null || raw === "" || !Number.isFinite(Number(raw))) return "missing-amount";
-    if (typeof money.CurrencyCode !== "string" || !money.CurrencyCode) return "missing-currency";
+    if (raw === undefined || raw === null) return "missing-amount";
+    if (parseAmount(raw) === null) return "invalid-amount";
+    const code = money.CurrencyCode;
+    if (code === undefined || code === null || code === "") return "missing-currency";
+    if (!isCurrencyCode(code)) return "invalid-currency";
     return null;
 }
-const amountOf = (value) => Number(value.CurrencyAmount);
+/** Only for money that passed moneyProblem. */
+const amountOf = (value) => parseAmount(value.CurrencyAmount);
+/** currency -> amount  =>  currency -> integer cents (one event's amount for the event-level coverage check). */
+const centsMap = (map) => Object.fromEntries(Object.entries(map).map(([code, amount]) => [code, cents(amount)]));
 
 /**
  * Adds every money value in `list[key]` into `bucket` (currency -> amount). A money object that is present
@@ -172,8 +209,9 @@ function summarizeV0(financialEvents) {
         return orders.get(orderId);
     };
     const nonOrder = { serviceFees: {}, advertising: {}, adjustments: {}, safet: {} };
-    // Per bucket: how many events, and which currencies they carry, whether or not they net to zero.
-    const nonOrderStats = Object.fromEntries(Object.keys(nonOrder).map((k) => [k, { events: 0, currencies: new Set() }]));
+    // Per bucket: how many events, which currencies they carry (whether or not they net to zero), and each
+    // usable event's own amount (currency -> cents), so coverage is checked event by event, not on the net alone.
+    const nonOrderStats = Object.fromEntries(Object.keys(nonOrder).map((k) => [k, { events: 0, currencies: new Set(), eventAmounts: [] }]));
     const issues = [];
     const safetClaims = [];
     let events = 0;
@@ -185,6 +223,7 @@ function summarizeV0(financialEvents) {
         const problem = moneyProblem(money);
         if (problem) { issues.push({ where: eventType, field: key, problem }); return; }
         nonOrderStats[bucket].currencies.add(money.CurrencyCode);
+        nonOrderStats[bucket].eventAmounts.push({ [money.CurrencyCode]: cents(amountOf(money)) });
         nonOrder[bucket][money.CurrencyCode] = (nonOrder[bucket][money.CurrencyCode] || 0) + amountOf(money);
     };
 
@@ -216,6 +255,8 @@ function summarizeV0(financialEvents) {
         } else {
             nonOrderStats.serviceFees.events++;
             for (const fee of fees) if (!moneyProblem(fee?.FeeAmount)) nonOrderStats.serviceFees.currencies.add(fee.FeeAmount.CurrencyCode);
+            // One event = one entry: its FeeList summed per currency.
+            nonOrderStats.serviceFees.eventAmounts.push(centsMap(net));
             mergeInto(nonOrder.serviceFees, net);
         }
     }
@@ -260,6 +301,12 @@ const RELEASED = new Set(["RELEASED", "DEFERRED_RELEASED"]);
  * no non-order type is verified and every list starts empty: any v0 non-order money is then
  * "unmapped" and the gate stays closed. Fill a list only from Amazon's documentation or a reviewed
  * live sample, and pass it to compareWindow (or the script's --non-order-map).
+ *
+ * Coverage is checked event by event: each v0 event needs its own v2024 transaction with the same amount and
+ * currency (order-independent). A matching net is not enough: +42 and -42 against one 0.00 transaction is
+ * unresolved. Only a bucket with `aggregationEvidence` (a non-empty string citing the Amazon documentation or the
+ * reviewed sample that shows Amazon aggregates these events) may have a different number of transactions than
+ * events; it is then compared on per-currency net totals, to the cent.
  */
 const NON_ORDER_BUCKETS = Object.freeze({
     serviceFees: { v0Source: "ServiceFeeEventList without AmazonOrderId (FeeAmount)", v2024Types: [], statuses: ["RELEASED", "DEFERRED_RELEASED"] },
@@ -277,6 +324,9 @@ function nonOrderMapProblems(map) {
     const problems = [];
     const owner = new Map();
     for (const [bucket, spec] of Object.entries(map || {})) {
+        if (spec?.aggregationEvidence !== undefined && !validEvidence(spec.aggregationEvidence)) {
+            problems.push(`${bucket}.aggregationEvidence must be a non-empty string citing the documentation or reviewed sample`);
+        }
         const seen = new Set();
         for (const type of spec?.v2024Types || []) {
             if (seen.has(type)) problems.push(`${bucket} lists v2024 type "${type}" more than once`);
@@ -287,6 +337,14 @@ function nonOrderMapProblems(map) {
     }
     return problems;
 }
+const validEvidence = (value) => typeof value === "string" && value.trim() !== "";
+
+/** Event amounts (currency -> cents) compared as multisets: same entries, any order. */
+const eventKey = (entry) => Object.keys(entry).sort().map((code) => `${code}:${entry[code]}`).join(",");
+const sameEventAmounts = (a, b) => a.length === b.length && JSON.stringify(a.map(eventKey).sort()) === JSON.stringify(b.map(eventKey).sort());
+/** For output: cents back to amounts, entries in a stable order. */
+const showEventAmounts = (list) => list.map((entry) => Object.fromEntries(Object.keys(entry).sort().map((code) => [code, entry[code] / 100])))
+    .sort((x, y) => eventKey(x).localeCompare(eventKey(y)));
 
 /**
  * Currencies first (every currency either side carries, even one that nets to zero), then amounts to the cent.
@@ -314,27 +372,34 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
     const nonOrderByTypeStatus = {};
     const statusCounts = {};
     const breakdownInventory = {};
+    // Absent (missing) and present-but-malformed (invalid) totals are counted apart; either fails the window.
     let missingAmounts = 0;
+    let invalidAmounts = 0;
     let missingCurrencies = 0;
-    const nonOrderCounts = {}; // type -> status -> { count, currencies }
+    let invalidCurrencies = 0;
+    const nonOrderCounts = {}; // type -> status -> { count, currencies, eventAmounts }
     for (const tx of normalized) {
         const status = tx.transactionStatus || "UNKNOWN";
         statusCounts[status] = (statusCounts[status] || 0) + 1;
-        if (tx.totalAmount === null) missingAmounts++;
-        if (!tx.currencyCode) missingCurrencies++;
+        if (tx.amountProblem === "missing") missingAmounts++;
+        else if (tx.amountProblem) invalidAmounts++;
+        if (tx.currencyProblem === "missing") missingCurrencies++;
+        else if (tx.currencyProblem) invalidCurrencies++;
+        const code = tx.currencyCode || "UNKNOWN";
         if (!tx.orderId) {
             const type = tx.transactionType || "UNKNOWN";
-            const slot = ((nonOrderCounts[type] ||= {})[status] ||= { count: 0, currencies: new Set() });
+            const slot = ((nonOrderCounts[type] ||= {})[status] ||= { count: 0, currencies: new Set(), eventAmounts: [] });
             slot.count++;
             if (tx.currencyCode) slot.currencies.add(tx.currencyCode);
+            if (tx.totalAmount !== null) slot.eventAmounts.push({ [code]: cents(tx.totalAmount) });
         }
         for (const b of [...tx.breakdowns, ...tx.items.flatMap((item) => item.breakdowns.map((x) => ({ ...x, path: `item:${x.path}` })))]) {
             const key = `${tx.transactionType}|${b.path}|${b.currencyCode}`;
-            const entry = breakdownInventory[key] ||= { transactionType: tx.transactionType, path: b.path, currencyCode: b.currencyCode, count: 0, sum: 0, missing: 0 };
+            const entry = breakdownInventory[key] ||= { transactionType: tx.transactionType, path: b.path, currencyCode: b.currencyCode, count: 0, sum: 0, missing: 0, invalid: 0 };
             entry.count++;
-            if (b.amount === null) entry.missing++; else entry.sum += b.amount;
+            if (b.amountProblem === "invalid" || b.currencyProblem === "invalid") entry.invalid++;
+            if (b.amount === null) { if (b.amountProblem !== "invalid") entry.missing++; } else entry.sum += b.amount;
         }
-        const code = tx.currencyCode || "UNKNOWN";
         if (tx.orderId) {
             const entry = byOrder.get(tx.orderId) || { orderId: tx.orderId, net: {}, byStatus: {}, types: {}, itemIds: new Map() };
             if (tx.totalAmount !== null) {
@@ -389,14 +454,17 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
 
     // Non-order money, bucket by bucket. Coverage first: a bucket with any v0 event (even one that nets to
     // zero) needs v2024 transactions of its mapped types in an applicable status, in the same currencies.
-    // Only then are the amounts compared, to the cent.
+    // Then event by event: as many transactions as events, with the same amounts (any order). A different
+    // count is "coverage-unresolved" (Amazon may aggregate, but nothing shows it) unless the bucket carries
+    // aggregationEvidence; only then are the per-currency net totals compared instead, to the cent.
     const claimedTypes = new Set();
     const nonOrderBuckets = Object.entries(nonOrderMap).map(([bucket, spec]) => {
-        const stats = v0.nonOrderStats[bucket] || { events: 0, currencies: new Set() };
+        const stats = v0.nonOrderStats[bucket] || { events: 0, currencies: new Set(), eventAmounts: [] };
         const types = spec.v2024Types || [];
         types.forEach((t) => claimedTypes.add(t));
         const counted = {};
         const countedCurrencies = new Set();
+        const countedEventAmounts = [];
         let countedTransactions = 0;
         const otherStatuses = {};
         for (const type of types) {
@@ -408,18 +476,33 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
                 if (!(spec.statuses || []).includes(status)) continue;
                 countedTransactions += slot.count;
                 slot.currencies.forEach((c) => countedCurrencies.add(c));
+                countedEventAmounts.push(...slot.eventAmounts);
             }
         }
+        const evidence = validEvidence(spec.aggregationEvidence) ? spec.aggregationEvidence : null;
         const v0Populated = stats.events > 0;
         let status;
+        let comparedBy = null;
         if (!types.length) status = v0Populated ? "unmapped" : "none";
         else if (!v0Populated && countedTransactions === 0) status = "none";
         else if (v0Populated && countedTransactions === 0) status = "missing-in-v2024";
         else if (!v0Populated) status = "v2024-only";
-        else status = compareMoney(v0.nonOrder[bucket], counted, [...stats.currencies], [...countedCurrencies]);
-        return { bucket, v0Source: spec.v0Source, v2024Types: types, statuses: spec.statuses || [], status,
+        else {
+            status = compareMoney(v0.nonOrder[bucket], counted, [...stats.currencies], [...countedCurrencies]);
+            if (status !== "currency-differs") {
+                if (stats.events === countedTransactions) {
+                    comparedBy = "events";
+                    status = sameEventAmounts(stats.eventAmounts, countedEventAmounts) ? "match" : "amount-differs";
+                } else if (evidence) {
+                    comparedBy = "net (aggregationEvidence)"; // status stays the net comparison
+                } else status = "coverage-unresolved";
+            }
+        }
+        return { bucket, v0Source: spec.v0Source, v2024Types: types, statuses: spec.statuses || [], status, comparedBy,
+            aggregationEvidence: evidence,
             v0Events: stats.events, v2024Transactions: countedTransactions,
             v0: roundMap(v0.nonOrder[bucket] || {}), v2024: roundMap(counted),
+            v0EventAmounts: showEventAmounts(stats.eventAmounts), v2024EventAmounts: showEventAmounts(countedEventAmounts),
             v2024OtherStatuses: Object.fromEntries(Object.entries(otherStatuses).map(([k, v]) => [k, roundMap(v)])) };
     });
     // Any v2024 non-order transaction of a type no bucket accounts for is unexplained, whatever its amount.
@@ -436,7 +519,9 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
         match: count("match"), amountDiffers: count("amount-differs"), currencyDiffers: count("currency-differs"),
         mixedDeferredReleased: count("mixed-deferred-released"), v0Only: count("v0-only"), v2024Only: count("v2024-only"),
         v2024MissingAmounts: missingAmounts,
+        v2024InvalidAmounts: invalidAmounts,
         v2024MissingCurrencies: missingCurrencies,
+        v2024InvalidCurrencies: invalidCurrencies,
         v0InvalidAmounts: v0.issues.length,
         safetClaims: safetClaims.length, safetClaimsFound: safetClaims.filter((claim) => claim.foundInV2024 && claim.amountMatches).length,
         v0OrderItemIds: allItemIds.length, v0OrderItemIdsMatched: allItemIds.filter((entry) => entry.matchedAs).length,
@@ -445,7 +530,8 @@ function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCK
         v0UnmappedEventTypes: v0.otherEventTypes.map((e) => e.eventType),
         empty,
     };
-    summary.passed = !empty && missingAmounts === 0 && missingCurrencies === 0 && v0.issues.length === 0 && orders.every((order) => order.status === "match")
+    summary.passed = !empty && missingAmounts === 0 && invalidAmounts === 0 && missingCurrencies === 0 && invalidCurrencies === 0
+        && v0.issues.length === 0 && orders.every((order) => order.status === "match")
         && summary.safetClaimsFound === summary.safetClaims && summary.v0OrderItemIdsMatched === summary.v0OrderItemIds
         && summary.nonOrderBucketsFailing.length === 0 && unexplainedNonOrder.length === 0 && v0.otherEventTypes.length === 0;
     return {
@@ -531,5 +617,5 @@ function createReadOnlySpReader({ http, credentials, authUrl = "https://api.amaz
 
 module.exports = {
     fetchTransactions, normalizeTransaction, flattenBreakdowns, summarizeV0, compareWindow, mergeV0Pages, exactTokens,
-    redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS, sameCents, nonOrderMapProblems,
+    redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS, sameCents, nonOrderMapProblems, parseAmount,
 };

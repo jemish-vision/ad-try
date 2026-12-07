@@ -228,3 +228,75 @@ test("an optional column the importer accepts blank may be blank on both sides; 
     assert.equal(r.compareReportRows([{ ...auto, clicks: null }], [{ ...auto, clicks: null }], opts).passed, false);
     assert.throws(() => r.compareReportRows([auto], [auto], { ...opts, optional: ["campaignId"] }), /Key columns cannot be optional/);
 });
+
+// ---- identifier precision: 64-bit IDs past 2^53-1 ----------------------------------------------
+
+// Raw JSON text, never JSON.stringify of a Number: that would already have lost the last digit.
+const bigIdRow = (id) => `[{"date":"2026-11-01","campaignId":${id},"campaignName":"A","impressions":10,"cost":1.5}]`;
+const bigIdOpts = { keyColumns: ["date", "campaignId"], columns: ["campaignName", "impressions", "cost"], metrics: ["impressions", "cost"] };
+
+test("regression: distinct IDs past 2^53 stay distinct through the production download and never pass", async () => {
+    const v3Text = bigIdRow("9007199254740992");
+    const v1Text = bigIdRow("9007199254740993");
+    assert.equal(JSON.parse(v3Text)[0].campaignId, JSON.parse(v1Text)[0].campaignId, "fixture: plain JSON.parse collapses the two IDs");
+    const files = { "https://dl/v3": zlib.gzipSync(Buffer.from(v3Text)), "https://dl/v1": zlib.gzipSync(Buffer.from(v1Text)) };
+    const http = async ({ url }) => ({ data: files[url] });
+    const part = (url) => report("COMPLETED", { completedReportParts: [{ url, urlExpirationDateTime: "2026-12-07T11:00:00Z", sizeInBytes: 1 }] });
+    const clock = () => Date.parse("2026-12-07T10:00:00Z");
+    const v3Rows = await r.downloadReport({ http, report: part("https://dl/v3"), clock });
+    const v1Rows = await r.downloadReport({ http, report: part("https://dl/v1"), clock });
+    assert.equal(v3Rows[0].campaignId, "9007199254740992");
+    assert.equal(v1Rows[0].campaignId, "9007199254740993");
+    assert.equal(v3Rows[0].impressions, 10, "safe numbers stay numbers");
+    const result = r.compareReportRows(v3Rows, v1Rows, bigIdOpts);
+    assert.equal(result.passed, false);
+    assert.deepEqual([result.v3Only, result.v1Only, result.matched], [1, 1, 0]);
+    // The same exact IDs on both sides still match.
+    assert.equal(r.compareReportRows(v3Rows, await r.downloadReport({ http, report: part("https://dl/v3"), clock }), bigIdOpts).passed, true);
+});
+
+test("regression: the compare script loads gzipped and plain files with exact IDs and the comparison fails", (t) => {
+    const fs = require("node:fs");
+    const os = require("node:os");
+    const path = require("node:path");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reporting-v1-compare-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const v3File = path.join(dir, "v3.json.gz");
+    const v1File = path.join(dir, "v1.json");
+    fs.writeFileSync(v3File, zlib.gzipSync(Buffer.from(bigIdRow("9007199254740992"))));
+    fs.writeFileSync(v1File, bigIdRow("9007199254740993"));
+    const script = require("../../scripts/reporting-v1-compare");
+    const v3Rows = script.load(v3File);
+    const v1Rows = script.load(v1File);
+    assert.equal(v3Rows[0].campaignId, "9007199254740992");
+    assert.equal(v1Rows[0].campaignId, "9007199254740993");
+    const result = r.compareReportRows(v3Rows, v1Rows, bigIdOpts);
+    assert.equal(result.passed, false);
+    assert.deepEqual([result.v3Only, result.v1Only], [1, 1]);
+});
+
+test("without JSON source-text access the parser refuses unsafe integers and parses safe ones", () => {
+    assert.throws(() => r.parseReportJson('[{"campaignId":9007199254740993}]', { sourceAccess: false }),
+        (e) => e instanceof r.ReportingV1Error && /\$\[0\]\.campaignId/.test(e.message));
+    assert.throws(() => r.parseReportJson('{"rows":[{"x":-9007199254740993}]}', { sourceAccess: false }), /\$\.rows\[0\]\.x/);
+    assert.deepEqual(r.parseReportJson('[{"campaignId":9007199254740991,"cost":1.5,"name":"9007199254740993"}]', { sourceAccess: false }),
+        [{ campaignId: 9007199254740991, cost: 1.5, name: "9007199254740993" }]);
+    // With source access (this runtime), only unsafe integer literals become strings.
+    assert.deepEqual(r.parseReportJson('[{"a":9007199254740993,"b":-9007199254740993,"c":123,"d":1.5}]'),
+        [{ a: "9007199254740993", b: "-9007199254740993", c: 123, d: 1.5 }]);
+});
+
+test("comparison refuses a numeric ID that is not a safe integer, and still matches 123 with \"123\"", () => {
+    const row = { date: "2026-11-01", campaignId: 2 ** 53 + 2, campaignName: "A", impressions: 10, cost: 1.5 };
+    const result = r.compareReportRows([row], [{ ...row }], bigIdOpts);
+    assert.equal(result.passed, false);
+    assert.deepEqual(result.invalidRows, { v3: 1, v1: 1 });
+    assert.deepEqual(result.invalidExamples[0].problems, ["unsafe numeric campaignId"]);
+    assert.deepEqual(r.compareReportRows([{ ...row, campaignId: 1.5 }], [{ ...row, campaignId: 1.5 }], bigIdOpts).invalidRows, { v3: 1, v1: 1 });
+    // An ID compared as a column rather than a key is refused the same way.
+    const asColumn = r.compareReportRows([row], [{ ...row }], { keyColumns: ["date"], columns: ["campaignId", "impressions"], metrics: ["impressions"] });
+    assert.deepEqual([asColumn.passed, asColumn.invalidExamples[0].problems], [false, ["unsafe numeric campaignId"]]);
+    // Safe integers are type-stable: a v3 Number and a v1 string with the same digits match.
+    const safe = r.compareReportRows([{ ...row, campaignId: 123 }], [{ ...row, campaignId: "123" }], bigIdOpts);
+    assert.deepEqual([safe.passed, safe.matched], [true, 1]);
+});

@@ -12,9 +12,12 @@
  * Usage:
  *   node scripts/finance-transactions-compare.js --config <configId> --profile <profileId> --from 2026-11-01 --to 2026-11-07 [--out report.json] [--details] [--raw-ids] [--non-order-map map.json]
  *
- * --non-order-map: JSON { "<bucket>": { "v2024Types": ["..."], "statuses": ["RELEASED", ...] } } for the buckets
- *   serviceFees, advertising, adjustments, safet. Without it every non-order bucket is unmapped and any v0
- *   non-order money fails the window. Only list types confirmed in Amazon's documentation or a reviewed sample.
+ * --non-order-map: JSON { "<bucket>": { "v2024Types": ["..."], "statuses": ["RELEASED", ...], "aggregationEvidence": "..." } }
+ *   for the buckets serviceFees, advertising, adjustments, safet. Without it every non-order bucket is unmapped and
+ *   any v0 non-order money fails the window. Only list types confirmed in Amazon's documentation or a reviewed sample.
+ *   Each v0 event must have its own v2024 transaction with the same amount; a different count is
+ *   "coverage-unresolved". "aggregationEvidence" (optional, a non-empty string citing the documentation or reviewed
+ *   sample showing that Amazon aggregates the bucket's events) lets the counts differ and compares net totals instead.
  *
  * Exit code: 0 = every window passed, 2 = differences, empty or incomplete windows, 1 = error.
  */
@@ -39,6 +42,11 @@ function loadNonOrderMap(file) {
         if (!Array.isArray(v2024Types) || !v2024Types.every((t) => typeof t === "string" && t)) throw new Error(`--non-order-map ${bucket}.v2024Types must be a list of names`);
         if (!Array.isArray(statuses) || !statuses.every((t) => ["DEFERRED", "RELEASED", "DEFERRED_RELEASED"].includes(t))) throw new Error(`--non-order-map ${bucket}.statuses must use DEFERRED, RELEASED, DEFERRED_RELEASED`);
         map[bucket] = { ...spec, v2024Types, statuses };
+        if (Object.prototype.hasOwnProperty.call(override, "aggregationEvidence")) {
+            const evidence = override.aggregationEvidence;
+            if (typeof evidence !== "string" || !evidence.trim()) throw new Error(`--non-order-map ${bucket}.aggregationEvidence must be a non-empty string citing the documentation or reviewed sample`);
+            map[bucket].aggregationEvidence = evidence;
+        }
     }
     const unknown = Object.keys(given).filter((k) => !NON_ORDER_BUCKETS[k]);
     if (unknown.length) throw new Error(`--non-order-map has unknown buckets: ${unknown.join(", ")}`);
@@ -135,6 +143,8 @@ async function main() {
                 + `  match ${s.match}  amount ${s.amountDiffers}  currency ${s.currencyDiffers}  deferred+released ${s.mixedDeferredReleased}`
                 + `  v0-only ${s.v0Only}  v2024-only ${s.v2024Only}  SAFE-T ${s.safetClaimsFound}/${s.safetClaims}`
                 + `  item IDs ${s.v0OrderItemIdsMatched}/${s.v0OrderItemIds}  missing amounts ${s.v2024MissingAmounts}`
+                + `  invalid amounts v2024 ${s.v2024InvalidAmounts} / v0 ${s.v0InvalidAmounts}`
+                + (s.v2024MissingCurrencies || s.v2024InvalidCurrencies ? `  currency missing ${s.v2024MissingCurrencies} invalid ${s.v2024InvalidCurrencies}` : "")
                 + (s.nonOrderBucketsFailing.length ? `  non-order ${s.nonOrderBucketsFailing.join(",")}` : "")
                 + (s.v2024UnexplainedNonOrderTypes.length ? `  unexplained v2024 ${s.v2024UnexplainedNonOrderTypes.join(",")}` : "")
                 + (s.v0UnmappedEventTypes.length ? `  unmapped v0 ${s.v0UnmappedEventTypes.join(",")}` : ""));

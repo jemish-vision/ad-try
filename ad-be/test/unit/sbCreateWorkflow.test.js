@@ -1,0 +1,517 @@
+// createSBCampaigns as one recorded workflow: the real controller code (vm slice), the real workflow, request
+// validation and operation store, against a stateful fake Amazon account (v4/v3 contract shapes) and an in-process
+// collection with MongoDB semantics (unique opKey, conditional findOneAndUpdate, $set/$inc on dotted paths).
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const mc = require("../../api-server/helpers/sbManualCollection.helper");
+const recovery = require("../../api-server/helpers/sbCreationRecovery.helper");
+const workflow = require("../../api-server/helpers/sbCreateWorkflow.helper");
+const { createOperationStore, LEASE_MS } = require("../../api-server/helpers/sbCreateOperation.store");
+const { validateSBCreateRequest } = require("../../api-server/helpers/sbCreateRequest.helper");
+
+// ---- in-process collection with the MongoDB semantics the store relies on -------------------------------
+
+const getPath = (doc, p) => p.split(".").reduce((o, k) => (o === null || o === undefined ? undefined : o[k]), doc);
+function setPath(doc, p, value) {
+    const keys = p.split(".");
+    let o = doc;
+    for (const k of keys.slice(0, -1)) {
+        if (o[k] === null || typeof o[k] !== "object") throw new Error(`Cannot create field '${keys.at(-1)}' in element {${k}: ${o[k]}}`);
+        o = o[k];
+    }
+    o[keys.at(-1)] = value;
+}
+function matches(doc, filter) {
+    return Object.entries(filter).every(([k, cond]) => {
+        if (k === "$or") return cond.some((f) => matches(doc, f));
+        const v = getPath(doc, k);
+        if (cond === null) return v === null || v === undefined;
+        if (cond && typeof cond === "object" && !(cond instanceof Date)) {
+            return Object.entries(cond).every(([op, x]) => {
+                if (op === "$ne") return v !== x;
+                if (op === "$lt") return v !== null && v !== undefined && v < x;
+                throw new Error(`unsupported operator ${op}`);
+            });
+        }
+        return v === cond;
+    });
+}
+function fakeModel() {
+    const docs = new Map();
+    const result = (value) => ({ lean: () => Promise.resolve(value), then: (a, b) => Promise.resolve(value).then(a, b) });
+    const model = {
+        docs,
+        failNext: 0, // the next N findOneAndUpdate calls fail like an unreachable database
+        findOne(filter) {
+            const d = [...docs.values()].find((x) => matches(x, filter));
+            return result(d ? structuredClone(d) : null);
+        },
+        findOneAndUpdate(filter, update) {
+            if (model.failNext > 0) { model.failNext--; return { lean: () => Promise.reject(new Error("database unavailable")) }; }
+            const d = [...docs.values()].find((x) => matches(x, filter));
+            if (!d) return result(null);
+            for (const [k, v] of Object.entries(update.$set || {})) setPath(d, k, structuredClone(v));
+            for (const [k, v] of Object.entries(update.$inc || {})) setPath(d, k, (getPath(d, k) || 0) + v);
+            return result(structuredClone(d));
+        },
+        async create(doc) {
+            if (docs.has(doc.opKey)) throw Object.assign(new Error("E11000 duplicate key error"), { code: 11000 });
+            docs.set(doc.opKey, structuredClone(doc));
+            return structuredClone(doc);
+        },
+    };
+    return model;
+}
+
+// ---- fake Sponsored Brands account ------------------------------------------------------------------
+
+const ASINS = ["B000000001", "B000000002", "B000000003"];
+const creative = (extra = {}) => ({ name: "Kitchen collection", brandName: "Acme", brandLogoAssetID: "amzn1.assetlibrary.asset1.logo", asins: [...ASINS], ...extra });
+const WRITE_PATHS = ["/sb/v4/campaigns", "/sb/v4/adGroups", "/sb/v4/ads/manualCollection", "/sb/v4/ads/storeSpotlight", "/sb/v4/ads/video",
+    "/sb/keywords", "/sb/targets", "/sb/negativeKeywords", "/sb/negativeTargets"];
+
+function fakeAccount({ latency = 0 } = {}) {
+    const db = { campaigns: [], adGroups: [], ads: [], keywords: [], targets: [], negativeKeywords: [], negativeTargets: [] };
+    const hooks = {};
+    const calls = [];
+    let next = 100;
+    const id = () => String(next++);
+    const pick = (list, f) => list.filter((x) => (!f.stateFilter || f.stateFilter.include.includes(x.state))
+        && (!f.campaignIdFilter || f.campaignIdFilter.include.includes(x.campaignId))
+        && (!f.adGroupIdFilter || f.adGroupIdFilter.include.includes(x.adGroupId))
+        && (!f.adIdFilter || f.adIdFilter.include.includes(x.adId))
+        && (!f.nameFilter || f.nameFilter.include.includes(x.name)));
+    const createAd = (r) => {
+        const a = r.data.ads[0];
+        const group = db.adGroups.find((g) => g.adGroupId === a.adGroupId);
+        const rec = { adId: id(), adGroupId: a.adGroupId, campaignId: group?.campaignId, name: a.name, state: "ENABLED", creative: { ...a.creative } };
+        db.ads.push(rec);
+        return { status: 207, data: { ads: { success: [{ index: 0, adId: rec.adId }], error: [] } } };
+    };
+    const handlers = {
+        "/sb/v4/campaigns": (r) => { const rec = { ...r.data.campaigns[0], campaignId: id(), state: "ENABLED" }; db.campaigns.push(rec);
+            return { status: 207, data: { campaigns: { success: [{ index: 0, campaignId: rec.campaignId }], error: [] } } }; },
+        "/sb/v4/adGroups": (r) => { const g = r.data.adGroups[0]; const rec = { adGroupId: id(), campaignId: String(g.campaignId), name: g.name, state: "ENABLED" }; db.adGroups.push(rec);
+            return { status: 207, data: { adGroups: { success: [{ index: 0, adGroupId: rec.adGroupId }], error: [] } } }; },
+        "/sb/v4/ads/manualCollection": createAd,
+        "/sb/v4/ads/storeSpotlight": createAd,
+        "/sb/v4/ads/video": createAd,
+        "/sb/v4/campaigns/list": (r) => ({ status: 200, data: { campaigns: pick(db.campaigns, r.data) } }),
+        "/sb/v4/adGroups/list": (r) => ({ status: 200, data: { adGroups: pick(db.adGroups, r.data) } }),
+        "/sb/v4/ads/list": (r) => ({ status: 200, data: { ads: pick(db.ads, r.data) } }),
+        "/sb/keywords": (r) => { db.keywords.push(...r.data); return { status: 207, data: r.data.map(() => ({ keywordId: id(), code: "SUCCESS" })) }; },
+        "/sb/targets": (r) => { db.targets.push(...r.data.targets); return { status: 207, data: { createTargetSuccessResults: r.data.targets.map((_, i) => ({ targetRequestIndex: i, targetId: id() })), createTargetErrorResults: [] } }; },
+        "/sb/negativeKeywords": (r) => { db.negativeKeywords.push(...r.data); return { status: 207, data: r.data.map(() => ({ keywordId: id(), code: "SUCCESS" })) }; },
+        "/sb/negativeTargets": (r) => { db.negativeTargets.push(...r.data.negativeTargets); return { status: 207, data: { createTargetSuccessResults: r.data.negativeTargets.map((_, i) => ({ targetRequestIndex: i, targetId: id() })), createTargetErrorResults: [] } }; },
+    };
+    async function axios(raw) {
+        const req = JSON.parse(JSON.stringify(raw)); // plain objects from this realm (the controller runs in a vm context)
+        calls.push(req);
+        const p = req.url.replace("https://ads.example", "");
+        const handler = handlers[p];
+        if (!handler) throw new Error(`unexpected call ${p}`);
+        if (latency) await new Promise((r) => setTimeout(r, latency));
+        const hook = hooks[p]?.shift();
+        return hook ? hook(req, () => handler(req)) : handler(req);
+    }
+    const paths = () => calls.map((c) => c.url.replace("https://ads.example", ""));
+    return { db, hooks, calls, axios, paths, sent: (p) => paths().filter((x) => x === p).length, writes: () => paths().filter((p) => WRITE_PATHS.includes(p)).length };
+}
+const timeout = () => Object.assign(new Error("timeout of 30000ms exceeded"), { code: "ECONNABORTED" });
+const httpError = (status, data = {}) => Object.assign(new Error(`Request failed with status code ${status}`), { response: { status, data } });
+
+// ---- the real controller, wired to the fakes -------------------------------------------------------------
+
+const SOURCE = fs.readFileSync(path.join(__dirname, "../../api-server/controllers/campaign.controller.js"), "utf8").replace(/\r\n/g, "\n");
+function controllerFor(env) {
+    const a = SOURCE.indexOf("// ── Sponsored Brands create: Amazon calls");
+    const b = SOURCE.indexOf("\nconst handleError", a);
+    assert.ok(a > -1 && b > a, "SB create block not found in campaign.controller.js");
+    const ctx = {
+        exports: {}, console: { log() {} }, JSON, Object, String, Number, Array, Set, Map, Boolean, Error, Promise, parseFloat,
+        sbManualCollection: mc, sbCreationRecovery: recovery, sbCreateWorkflow: workflow,
+        sbCreateOperationStore: { getDefaultStore: () => env.store },
+        write_logs: (l) => env.logs.push(l),
+        getProfile: async () => ({ amazonUrl: "https://ads.example" }),
+        getAccessToken: async () => ({ adsClientId: "client", adsAccessToken: "token" }),
+        axios: env.account.axios,
+        mockTestingDataService: {},
+    };
+    vm.runInNewContext(SOURCE.slice(a, b), ctx);
+    return ctx.exports.createSBCampaigns;
+}
+function setup({ latency = 0 } = {}) {
+    let t = Date.parse("2026-12-07T10:00:00Z");
+    const env = { account: fakeAccount({ latency }), model: fakeModel(), logs: [], clock: { now: () => t, advance: (ms) => { t += ms; } } };
+    env.store = createOperationStore(env.model, { now: env.clock.now });
+    env.db = env.account.db;
+    env.controller = controllerFor(env);
+    env.run = async (req, controller = env.controller) => {
+        const res = { statusCode: null, body: null };
+        res.status = (code) => { res.statusCode = code; return res; };
+        res.send = (body) => { res.body = JSON.parse(JSON.stringify(body)); return res; };
+        await controller(req, res);
+        return res;
+    };
+    env.record = () => [...env.model.docs.values()][0];
+    env.counts = () => ["campaigns", "adGroups", "ads", "keywords", "negativeKeywords", "negativeTargets"].map((k) => env.db[k].length);
+    return env;
+}
+const request = (extra = {}) => ({ config: { configId: "c" }, body: {
+    profileId: 1, campaignName: "Acme SB 1", dailyBudget: "25", startDate: "20261210", siteType: "AMAZON", placements: {},
+    adFormat: "manualCollection", landingPageType: "productList", creative: creative({ title: "Acme kitchen picks" }),
+    sbTargetType: "keyword", sbKeywordTargeting: [{ keyword: "mug", matchType: "EXACT", bid: "1.2" }],
+    negativeKeywords: [{ keyword: "cheap", matchType: "NEGATIVE_EXACT" }], negativeProducts: [{ product: { asin: "B000000009" } }],
+    ...extra } });
+const ALL_STEPS = ["campaign", "adGroup", "ad", "targeting", "negativeKeywords", "negativeTargets"];
+const spotlight = { adFormat: "storeSpotlight", landingPageType: "store", storePageUrl: "https://www.amazon.com/stores/page/ABC",
+    creative: { name: "Acme store", brandName: "Acme", brandLogoAssetID: "amzn1.assetlibrary.asset1.logo", headline: "Shop Acme", asins: [...ASINS] } };
+const video = { adFormat: "video", creative: { name: "Acme video", brandName: "Acme", headline: "Watch Acme", videoAssetId: "amzn1.assetlibrary.asset1.video", asins: ["B000000001"] } };
+
+// ---- happy paths and request shape --------------------------------------------------------------------------
+
+test("all steps confirmed: lookups precede each create, spec bodies and media types, IDs returned, record completed", async () => {
+    const env = setup();
+    const res = await env.run(request({ landingPageType: "store", storePageUrl: "https://www.amazon.com/stores/page/ABC" }));
+    assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+    assert.deepEqual(res.body.completedSteps, ALL_STEPS);
+    assert.deepEqual([res.body.campaignId, res.body.adGroupId, res.body.adId], [env.db.campaigns[0].campaignId, env.db.adGroups[0].adGroupId, env.db.ads[0].adId]);
+    assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1]);
+    assert.deepEqual(env.account.paths().slice(0, 6), ["/sb/v4/campaigns/list", "/sb/v4/campaigns", "/sb/v4/adGroups/list", "/sb/v4/adGroups", "/sb/v4/ads/list", "/sb/v4/ads/manualCollection"]);
+    const campaign = env.account.calls.find((x) => x.url.endsWith("/sb/v4/campaigns"));
+    assert.equal(campaign.headers["Content-Type"], "application/vnd.sbcampaignresource.v4+json");
+    assert.deepEqual(campaign.data.campaigns[0], { name: "Acme SB 1", budget: 25, budgetType: "DAILY", startDate: "2026-12-10", state: "ENABLED", bidding: { bidOptimization: false } });
+    const adGroup = env.account.calls.find((x) => x.url.endsWith("/sb/v4/adGroups"));
+    assert.equal(adGroup.headers["Content-Type"], "application/vnd.sbadgroupresource.v4+json");
+    assert.deepEqual(adGroup.data.adGroups[0], { campaignId: env.db.campaigns[0].campaignId, name: "Acme SB 1", state: "ENABLED" });
+    const record = env.record();
+    assert.deepEqual([record.status, record.claim, record.pendingWrite, record.completedSteps], ["completed", null, null, ALL_STEPS]);
+});
+
+test("Store Spotlight and Video are sent in their v4 shapes and need a confirmed adId too", async () => {
+    const s = setup();
+    const r1 = await s.run(request(spotlight));
+    assert.equal(r1.statusCode, 200, JSON.stringify(r1.body));
+    const sp = s.account.calls.find((x) => x.url.endsWith("/sb/v4/ads/storeSpotlight")).data.ads[0];
+    assert.deepEqual(sp.landingPage, { pageType: "STORE", url: "https://www.amazon.com/stores/page/ABC" });
+    assert.equal(sp.creative.subpages.length, 3);
+    assert.equal(sp.campaignId, undefined, "not part of the v4 ad schema");
+    const v = setup();
+    const r2 = await v.run(request(video));
+    assert.equal(r2.statusCode, 200, JSON.stringify(r2.body));
+    const vd = v.account.calls.find((x) => x.url.endsWith("/sb/v4/ads/video")).data.ads[0];
+    assert.deepEqual([vd.name, vd.creative.videoAssetIds, vd.creative.asins, vd.landingPage], ["Acme video", ["amzn1.assetlibrary.asset1.video"], ["B000000001"], undefined]);
+});
+
+test("a completed request sent again returns the stored result and writes nothing", async () => {
+    const env = setup();
+    const first = await env.run(request());
+    const writes = env.account.writes();
+    const again = await env.run(request());
+    assert.equal(again.statusCode, 200);
+    assert.deepEqual([again.body.replayed, again.body.campaignId, again.body.adId], [true, first.body.campaignId, first.body.adId]);
+    assert.equal(env.account.writes(), writes);
+    assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1]);
+});
+
+// ---- P1: validation before any Amazon write -----------------------------------------------------------------
+
+test("regression: an unsupported ad format, bad inputs or malformed targeting lists are refused with zero writes and no record", async () => {
+    const env = setup();
+    const cases = [
+        [{ adFormat: "carousel" }, ["adFormat"]],
+        [{ dailyBudget: "0", startDate: "2026-13-40" }, ["dailyBudget", "startDate"]],
+        [{ siteType: "AMAZON_FRESH" }, ["siteType"]],
+        [{ creative: creative({ headline: "Old headline" }) }, ["creative.headline"]],
+        [{ sbKeywordTargeting: { keyword: "mug" } }, ["sbKeywordTargeting"]],
+        [{ sbKeywordTargeting: [{ keyword: "mug", matchType: "EXACT" }, { keyword: "", matchType: "WIDE", bid: "1" }] }, ["sbKeywordTargeting[0].bid", "sbKeywordTargeting[1].keyword", "sbKeywordTargeting[1].matchType"]],
+        [{ negativeKeywords: [{ keyword: "cheap", matchType: "EXACT" }], negativeProducts: [{ product: {} }] }, ["negativeKeywords[0].matchType", "negativeProducts[0].product.asin"]],
+        [{ sbKeywordTargeting: [{ keyword: "mug", matchType: "EXACT", bid: "1" }, { keyword: "mug", matchType: "exact", bid: "2" }] }, ["sbKeywordTargeting[1]"]],
+        [{ ...spotlight, creative: { ...spotlight.creative, asins: ASINS.slice(0, 2) } }, ["creative.asins"]],
+        [{ ...video, creative: { name: "Acme video" } }, ["creative.videoAssetId"]],
+        [{ resume: { completedSteps: ["campaign", "adGroup", "ad", "targeting"], token: "x" } }, ["resume.completedSteps", "resume.token"]],
+    ];
+    for (const [extra, fields] of cases) {
+        const res = await env.run(request(extra));
+        assert.equal(res.statusCode, 400, JSON.stringify(extra));
+        for (const f of fields) assert.ok(res.body.errors.some((e) => e.field === f), `${f} in ${JSON.stringify(res.body.errors)}`);
+    }
+    assert.equal(env.account.calls.length, 0, "no Amazon call at all");
+    assert.equal(env.model.docs.size, 0, "no operation record");
+});
+
+test("request validation normalizes dates and site restrictions to the v4 contract", () => {
+    const ok = validateSBCreateRequest(request({ startDate: "2026-12-10", endDate: "20261231", siteType: "AMAZON_BUSINESS", placements: { topOfSearch: "50" } }).body);
+    assert.deepEqual(ok.errors, []);
+    assert.deepEqual([ok.request.campaign.startDate, ok.request.campaign.endDate, ok.request.campaign.siteRestrictions, ok.request.campaign.bidAdjustmentsByPlacement],
+        ["2026-12-10", "2026-12-31", ["AMAZON_BUSINESS"], [{ percentage: 50, placement: "TOP_OF_SEARCH" }]]);
+    assert.equal(validateSBCreateRequest(request({ siteType: "AMAZON" }).body).request.campaign.siteRestrictions, undefined);
+    assert.deepEqual(validateSBCreateRequest(request({ endDate: "20261201" }).body).errors.map((e) => e.field), ["endDate"]);
+});
+
+// ---- P1: every format needs a confirmed adId ----------------------------------------------------------------
+
+for (const [label, extra, adPath] of [["Store Spotlight", spotlight, "/sb/v4/ads/storeSpotlight"], ["Video", video, "/sb/v4/ads/video"], ["Manual Collection", {}, "/sb/v4/ads/manualCollection"]]) {
+    test(`regression: an empty ${label} 207 is pending, never success, and no targeting is sent`, async () => {
+        const env = setup();
+        env.account.hooks[adPath] = [async () => ({ status: 207, data: { ads: { success: [], error: [] } } })];
+        const first = await env.run(request(extra));
+        assert.deepEqual([first.statusCode, first.body.failedStep, first.body.outcome, first.body.pending.step], [202, "ad", "pending", "ad"]);
+        assert.deepEqual(first.body.completedSteps, ["campaign", "adGroup"]);
+        assert.equal(env.account.writes(), 3, "campaign, ad group, the unconfirmed ad - no targeting");
+        // Resent: the ad is looked up; Amazon has none, so it stays pending and nothing is sent.
+        const held = await env.run(request(extra));
+        assert.deepEqual([held.statusCode, held.body.outcome, env.account.sent(adPath)], [202, "pending", 1]);
+        // The caller checked Amazon and confirms this exact pending write is missing: it is sent once more.
+        const confirmed = await env.run(request({ ...extra, resume: { confirmPendingWrite: held.body.pending.pendingWriteId } }));
+        assert.equal(confirmed.statusCode, 200, JSON.stringify(confirmed.body));
+        assert.deepEqual([env.account.sent(adPath), env.db.ads.length, env.db.keywords.length], [2, 1, 1]);
+    });
+}
+
+// ---- P0: duplicates -----------------------------------------------------------------------------------------
+
+test("regression: two concurrent fresh requests create one campaign; the other gets in_progress, then the stored result", async () => {
+    const env = setup({ latency: 5 });
+    const second = controllerFor(env); // a second app instance sharing the database
+    const [a, b] = await Promise.all([env.run(request()), env.run(request(), second)]);
+    const statuses = [a.statusCode, b.statusCode].sort();
+    assert.deepEqual(statuses, [200, 202]);
+    const waiting = a.statusCode === 202 ? a : b;
+    assert.equal(waiting.body.outcome, "in_progress");
+    assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1]);
+    assert.equal(env.account.sent("/sb/v4/campaigns"), 1);
+    const later = await env.run(request(), second);
+    assert.deepEqual([later.statusCode, later.body.replayed, later.body.campaignId], [200, true, env.db.campaigns[0].campaignId]);
+    assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1]);
+});
+
+test("regression: resending a request (or reusing its confirmation) never repeats a completed write, sequentially or concurrently", async () => {
+    const env = setup({ latency: 2 });
+    env.account.hooks["/sb/keywords"] = [async (req, apply) => { await apply(); throw httpError(503); }];
+    const first = await env.run(request());
+    assert.deepEqual([first.statusCode, first.body.failedStep, first.body.outcome], [202, "targeting", "pending"]);
+    const confirm = { resume: { confirmPendingWrite: first.body.pending.pendingWriteId } };
+    // The same confirmation, twice at once: one attempt holds the claim, the other is told it is in progress.
+    const [x, y] = await Promise.all([env.run(request(confirm)), env.run(request(confirm), controllerFor(env))]);
+    assert.deepEqual([x.statusCode, y.statusCode].sort(), [200, 202]);
+    // And again afterwards: stale, so the stored result comes back.
+    const stale = await env.run(request(confirm));
+    const plain = await env.run(request());
+    assert.deepEqual([stale.statusCode, stale.body.replayed, plain.body.replayed], [200, true, true]);
+    assert.equal(env.account.sent("/sb/keywords"), 2, "the unconfirmed keyword was re-sent once, after confirmation");
+    assert.deepEqual([env.account.sent("/sb/negativeKeywords"), env.account.sent("/sb/negativeTargets")], [1, 1]);
+    assert.deepEqual(env.counts(), [1, 1, 1, 2, 1, 1], "Amazon really had the first keyword: the caller's confirmation was wrong, and only that write repeats");
+});
+
+test("regression: create accepted, response times out, recovery lookup fails, next lookup empty: no second campaign", async () => {
+    const env = setup();
+    env.account.hooks["/sb/v4/campaigns"] = [async (req, apply) => { await apply(); throw timeout(); }];
+    const first = await env.run(request());
+    assert.deepEqual([first.statusCode, first.body.outcome, first.body.pending.step], [202, "pending", "campaign"]);
+    const pendingId = first.body.pending.pendingWriteId;
+
+    env.account.hooks["/sb/v4/campaigns/list"] = [async () => { throw httpError(503); }];
+    const lookupFailed = await env.run(request());
+    assert.deepEqual([lookupFailed.statusCode, lookupFailed.body.outcome, lookupFailed.body.pending.pendingWriteId], [202, "pending", pendingId], "the pending write survives a failed lookup");
+
+    env.account.hooks["/sb/v4/campaigns/list"] = [async () => ({ status: 200, data: { campaigns: [] } })];
+    const stale = await env.run(request());
+    assert.deepEqual([stale.statusCode, stale.body.outcome, stale.body.pending.pendingWriteId], [202, "pending", pendingId]);
+    assert.equal(env.account.sent("/sb/v4/campaigns"), 1, "no second create");
+
+    const visible = await env.run(request());
+    assert.equal(visible.statusCode, 200, JSON.stringify(visible.body));
+    assert.deepEqual([visible.body.reconciled, env.db.campaigns.length, env.account.sent("/sb/v4/campaigns")], [["campaign"], 1, 1]);
+});
+
+test("regression: a process that stops mid-write leaves a pending write; the next attempt reconciles it after the lease, and the stalled one is fenced out", async () => {
+    const env = setup();
+    let release;
+    env.account.hooks["/sb/v4/campaigns"] = [async (req, apply) => { apply(); await new Promise((r) => { release = r; }); throw timeout(); }];
+    const stalled = env.run(request()); // instance A stops here, holding the claim
+    await new Promise((r) => setTimeout(r, 10));
+    const blocked = await env.run(request(), controllerFor(env));
+    assert.deepEqual([blocked.statusCode, blocked.body.outcome], [202, "in_progress"]);
+    env.clock.advance(LEASE_MS + 1); // A's lease runs out (a crash looks the same)
+    const b = await env.run(request(), controllerFor(env));
+    assert.equal(b.statusCode, 200, JSON.stringify(b.body));
+    assert.deepEqual([b.body.reconciled, env.db.campaigns.length], [["campaign"], 1]);
+    release();
+    const a = await stalled; // A wakes up: its claim is gone, so it records nothing and sends nothing more
+    assert.deepEqual([a.statusCode, a.body.outcome], [202, "in_progress"]);
+    assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1]);
+    assert.equal(env.record().status, "completed");
+});
+
+test("a stalled instance whose create answers late cannot record over the completed operation or continue", async () => {
+    const env = setup();
+    let release;
+    env.account.hooks["/sb/v4/campaigns"] = [async (req, apply) => { const r = apply(); await new Promise((x) => { release = x; }); return r; }];
+    const stalled = env.run(request());
+    await new Promise((r) => setTimeout(r, 10));
+    env.clock.advance(LEASE_MS + 1);
+    const b = await env.run(request(), controllerFor(env));
+    assert.equal(b.statusCode, 200, JSON.stringify(b.body));
+    const before = structuredClone(env.record());
+    release();
+    const a = await stalled;
+    assert.deepEqual([a.statusCode, a.body.outcome], [202, "in_progress"]);
+    assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1], "A sent nothing after its claim was taken");
+    assert.deepEqual(env.record(), before, "A changed nothing in the record");
+});
+
+test("a pending write is adopted only if the resource matches the attempt; a same-name campaign with another budget is a conflict", async () => {
+    const env = setup();
+    env.account.hooks["/sb/v4/campaigns"] = [async () => { throw timeout(); }]; // never reached Amazon
+    await env.run(request());
+    env.db.campaigns.push({ campaignId: "777", name: "Acme SB 1", budget: 99, budgetType: "DAILY", state: "ENABLED" }); // someone else's
+    const res = await env.run(request());
+    assert.deepEqual([res.statusCode, res.body.outcome, res.body.details.candidates], [409, "conflict", ["777"]]);
+    assert.equal(env.account.sent("/sb/v4/campaigns"), 1);
+    assert.ok(res.body.pending, "still pending: our write may exist too");
+});
+
+test("a fresh request whose campaign name already exists in Amazon is refused before any write", async () => {
+    const env = setup();
+    env.db.campaigns.push({ campaignId: "555", name: "Acme SB 1", budget: 25, budgetType: "DAILY", state: "ENABLED" });
+    const res = await env.run(request());
+    assert.deepEqual([res.statusCode, res.body.outcome, res.body.details.candidates, env.account.writes()], [409, "conflict", ["555"], 0]);
+});
+
+// ---- P1: completed work is bound to its inputs ------------------------------------------------------------
+
+test("regression: after targeting completed, a resend with a changed keyword is refused; a corrected rejected item is accepted", async () => {
+    const env = setup();
+    env.account.hooks["/sb/negativeKeywords"] = [async () => ({ status: 207, data: [{ code: "INVALID_ARGUMENT", errors: [{ KeywordError: { message: "Negative keyword not allowed", reason: "INVALID" } }] }] })];
+    const first = await env.run(request());
+    assert.deepEqual([first.statusCode, first.body.failedStep, first.body.completedSteps], [203, "negativeKeywords", ["campaign", "adGroup", "ad", "targeting"]]);
+
+    const writes = env.account.writes();
+    const changed = await env.run(request({ sbKeywordTargeting: [{ keyword: "cup", matchType: "EXACT", bid: "1.2" }] }));
+    assert.deepEqual([changed.statusCode, changed.body.outcome, changed.body.failedStep], [409, "inputs_changed", "targeting"]);
+    const bid = await env.run(request({ sbKeywordTargeting: [{ keyword: "mug", matchType: "EXACT", bid: "9" }] }));
+    assert.equal(bid.statusCode, 409, "a confirmed keyword's bid is part of it");
+    const ad = await env.run(request({ creative: creative({ title: "Another title" }) }));
+    assert.equal(ad.statusCode, 409, "the confirmed ad cannot be changed by resending");
+    assert.equal(env.account.writes(), writes, "nothing sent for refused changes");
+
+    const corrected = await env.run(request({ negativeKeywords: [{ keyword: "cheapest", matchType: "NEGATIVE_EXACT" }] }));
+    assert.equal(corrected.statusCode, 200, JSON.stringify(corrected.body));
+    assert.deepEqual(env.db.keywords.map((k) => k.keywordText), ["mug"]);
+    assert.deepEqual(env.db.negativeKeywords.map((k) => k.keywordText), ["cheapest"]);
+});
+
+test("a mixed keyword 207 reports each item; the resend sends only the rejected keyword, with its corrected bid", async () => {
+    const env = setup();
+    const keywords = [{ keyword: "mug", matchType: "EXACT", bid: "1.2" }, { keyword: "cup", matchType: "PHRASE", bid: "0.01" }, { keyword: "jar", matchType: "BROAD", bid: "1" }];
+    env.account.hooks["/sb/keywords"] = [async (req) => {
+        env.db.keywords.push(req.data[0], req.data[2]);
+        return { status: 207, data: [{ keywordId: 7001, code: "SUCCESS" }, { code: "INVALID_ARGUMENT", errors: [{ KeywordError: { message: "Bid is below the minimum", reason: "INVALID_BID" } }] }, { keywordId: 7003, code: "SUCCESS" }] };
+    }];
+    const first = await env.run(request({ sbKeywordTargeting: keywords }));
+    assert.deepEqual([first.statusCode, first.body.failedStep, first.body.outcome], [203, "targeting", "rejected"]);
+    assert.deepEqual(first.body.details.items.succeeded.map((i) => [i.keywordText, i.id]), [["mug", "7001"], ["jar", "7003"]]);
+    assert.deepEqual(first.body.details.items.failed.map((i) => [i.keywordText, i.message]), [["cup", "Bid is below the minimum"]]);
+    assert.equal(env.db.negativeKeywords.length, 0);
+    const fixed = keywords.map((k) => (k.keyword === "cup" ? { ...k, bid: "0.5" } : k));
+    const second = await env.run(request({ sbKeywordTargeting: fixed }));
+    assert.equal(second.statusCode, 200, JSON.stringify(second.body));
+    assert.deepEqual(env.account.calls.filter((x) => x.url.endsWith("/sb/keywords"))[1].data.map((k) => [k.keywordText, k.bid]), [["cup", 0.5]]);
+});
+
+test("keyword results missing from a 207 are held; only those keywords are sent, after confirmation", async () => {
+    const env = setup();
+    const keywords = [{ keyword: "mug", matchType: "EXACT", bid: "1" }, { keyword: "cup", matchType: "EXACT", bid: "1" }];
+    env.account.hooks["/sb/keywords"] = [async (req) => { env.db.keywords.push(req.data[0]); return { status: 207, data: [{ keywordId: 8001, code: "SUCCESS" }] }; }];
+    const first = await env.run(request({ sbKeywordTargeting: keywords }));
+    assert.deepEqual([first.statusCode, first.body.outcome, first.body.pending.items.map((i) => i.keywordText)], [202, "pending", ["cup"]]);
+    const held = await env.run(request({ sbKeywordTargeting: keywords }));
+    assert.deepEqual([held.statusCode, env.account.sent("/sb/keywords")], [202, 1]);
+    const changedPending = await env.run(request({ sbKeywordTargeting: [keywords[0], { ...keywords[1], bid: "3" }] }));
+    assert.equal(changedPending.statusCode, 409, "an unconfirmed item cannot be edited: it may exist");
+    const ok = await env.run(request({ sbKeywordTargeting: keywords, resume: { confirmPendingWrite: held.body.pending.pendingWriteId } }));
+    assert.equal(ok.statusCode, 200, JSON.stringify(ok.body));
+    assert.deepEqual(env.account.calls.filter((x) => x.url.endsWith("/sb/keywords"))[1].data.map((k) => k.keywordText), ["cup"]);
+});
+
+test("product targets and negative targets: error lists fail the step and are matched by targetRequestIndex", async () => {
+    const env = setup();
+    env.account.hooks["/sb/targets"] = [async (req) => {
+        env.db.targets.push(req.data.targets[1]);
+        return { status: 207, data: { createTargetSuccessResults: [{ targetRequestIndex: 1, targetId: 9002 }], createTargetErrorResults: [{ targetRequestIndex: 0, code: "INVALID_ARGUMENT", details: "ASIN not eligible" }] } };
+    }];
+    const products = [{ asin: "B00000000A", bid: "1" }, { asin: "B00000000B", bid: "1" }];
+    const first = await env.run(request({ sbTargetType: "product", sbProductTargeting: products }));
+    assert.deepEqual([first.statusCode, first.body.failedStep, first.body.details.items.succeeded.map((i) => i.asin)], [203, "targeting", ["B00000000B"]]);
+    env.account.hooks["/sb/negativeTargets"] = [async () => ({ status: 207, data: { createTargetSuccessResults: [], createTargetErrorResults: [{ targetRequestIndex: 0, code: "INVALID_ARGUMENT", details: "Invalid ASIN" }] } })];
+    const second = await env.run(request({ sbTargetType: "product", sbProductTargeting: products }));
+    assert.deepEqual([second.statusCode, second.body.failedStep], [203, "negativeTargets"]);
+    assert.deepEqual(env.account.calls.filter((x) => x.url.endsWith("/sb/targets"))[1].data.targets.map((t) => t.expressions[0].value), ["B00000000A"]);
+});
+
+// ---- other outcomes ----------------------------------------------------------------------------------------
+
+test("ad rejected after campaign and ad group: confirmed IDs returned; the resend continues the same operation without duplicates", async () => {
+    const env = setup();
+    const failure = { errorType: "otherError", errorValue: { otherError: { message: "Brand logo asset not found", reason: "INVALID_ASSET" } } };
+    env.account.hooks["/sb/v4/ads/manualCollection"] = [async () => ({ status: 207, data: { ads: { success: [], error: [{ index: 0, errors: [failure] }] } } })];
+    const first = await env.run(request());
+    assert.equal(first.statusCode, 203);
+    assert.deepEqual([first.body.failedStep, first.body.outcome, first.body.confirmed, first.body.completedSteps, first.body.pending],
+        ["ad", "rejected", { campaignId: env.db.campaigns[0].campaignId, adGroupId: env.db.adGroups[0].adGroupId }, ["campaign", "adGroup"], undefined]);
+    assert.match(first.body.message, /Brand logo asset not found/);
+    const second = await env.run(request({ creative: creative({ title: "Acme kitchen picks", brandLogoAssetID: "amzn1.assetlibrary.asset1.logo2" }) }));
+    assert.equal(second.statusCode, 200, JSON.stringify(second.body));
+    assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1]);
+});
+
+test("throttled, rejected and ID-less creates: 429 is rejected and retried later; a success without an ID is pending", async () => {
+    const t = setup();
+    t.account.hooks["/sb/v4/adGroups"] = [async () => { throw httpError(429); }];
+    const r1 = await t.run(request());
+    assert.deepEqual([r1.statusCode, r1.body.outcome, r1.body.completedSteps, r1.body.pending], [203, "rejected", ["campaign"], undefined]);
+    assert.equal((await t.run(request())).statusCode, 200);
+    assert.deepEqual(t.counts(), [1, 1, 1, 1, 1, 1]);
+
+    const n = setup();
+    n.account.hooks["/sb/v4/campaigns"] = [async () => ({ status: 207, data: { campaigns: { success: [{ index: 0 }], error: [] } } })];
+    const r2 = await n.run(request());
+    assert.deepEqual([r2.statusCode, r2.body.outcome, r2.body.pending.step], [202, "pending", "campaign"]);
+    assert.equal(n.account.sent("/sb/v4/adGroups"), 0);
+});
+
+test("a campaign this operation created that has since disappeared is not_found, not recreated", async () => {
+    const env = setup();
+    env.account.hooks["/sb/v4/ads/manualCollection"] = [async () => { throw httpError(400, { message: "Bad logo" }); }];
+    await env.run(request());
+    env.db.campaigns[0].state = "ARCHIVED";
+    const res = await env.run(request());
+    assert.deepEqual([res.statusCode, res.body.outcome, res.body.failedStep], [409, "not_found", "campaign"]);
+    assert.equal(env.account.sent("/sb/v4/campaigns"), 1);
+});
+
+test("when the operation record cannot be written, nothing is sent to Amazon", async () => {
+    const env = setup();
+    env.model.failNext = 1; // the write-ahead save of the campaign's pending write fails
+    const res = await env.run(request());
+    assert.deepEqual([res.statusCode, res.body.outcome], [503, "store_unavailable"]);
+    assert.equal(env.account.writes(), 0);
+    env.clock.advance(LEASE_MS + 1);
+    assert.equal((await env.run(request())).statusCode, 200, "the next attempt recovers");
+    assert.deepEqual(env.counts(), [1, 1, 1, 1, 1, 1]);
+});
+
+test("the unique opKey index is created before the first claim; if it cannot be, nothing is claimed or sent", async () => {
+    const env = setup();
+    let attempts = 0;
+    env.model.createIndexes = async () => { attempts++; if (attempts === 1) throw new Error("not authorized to create index"); };
+    const res = await env.run(request());
+    assert.deepEqual([res.statusCode, res.body.outcome, env.model.docs.size, env.account.calls.length], [503, "store_unavailable", 0, 0]);
+    assert.equal((await env.run(request())).statusCode, 200, "retried on the next request");
+    await env.run(request());
+    assert.equal(attempts, 2, "created once, then cached");
+});
