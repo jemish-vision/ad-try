@@ -26,7 +26,7 @@ const axios = require("axios");
 // The MongoDB driver bundled with mongoose; no mongoose models are loaded.
 const { MongoClient, ObjectId } = require("mongoose").mongo;
 const moment = require("moment-timezone");
-const { compareWindow, fetchTransactions, mergeV0Pages, redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS } = require("../api-server/services/financeTransactions.service");
+const { compareWindow, fetchTransactions, mergeV0Pages, redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS, nonOrderMapProblems } = require("../api-server/services/financeTransactions.service");
 
 function loadNonOrderMap(file) {
     if (!file) return NON_ORDER_BUCKETS;
@@ -42,6 +42,8 @@ function loadNonOrderMap(file) {
     }
     const unknown = Object.keys(given).filter((k) => !NON_ORDER_BUCKETS[k]);
     if (unknown.length) throw new Error(`--non-order-map has unknown buckets: ${unknown.join(", ")}`);
+    const problems = nonOrderMapProblems(map);
+    if (problems.length) throw new Error(`--non-order-map refused: ${problems.join("; ")}`);
     return map;
 }
 const { decrypt } = require("../api-server/helper/crypto.helper");

@@ -1,21 +1,21 @@
 # Amazon API migration: test runs and live-check list
 
-Rounds 2 and 3, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
+Rounds 2–4, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is the next commit on this branch. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
 
 Runtime: Node `v22.23.5`, `node:test`. Commands run from `ad-be/`.
 
-## 1. Targeted tests (round 3)
+## 1. Targeted tests (round 4)
 
 ```bash
 node --test test/unit/sbManualCollection.test.js test/unit/financeTransactions.test.js test/unit/unifiedAdsRead.test.js test/unit/unifiedReadSwitch.test.js test/unit/adsReportingV1.test.js test/unit/catalogItems.test.js test/unit/feesEstimateBatch.test.js
 ```
 
-Result: **81 tests, 81 pass, 0 fail, 0 cancelled** (round 2: 68 tests, 68 pass).
+Result: **92 tests, 92 pass, 0 fail, 0 cancelled** (round 3: 81 tests, 81 pass; round 2: 68 tests, 68 pass).
 
 | File | Tests | Covers |
 |---|---|---|
-| `test/unit/sbManualCollection.test.js` | 15 | ADS-01 body and input errors; controller flow against a stateful fake Amazon: ad rejected after campaign and ad group, blind resubmit refused, resume without duplicates, timeout after Amazon accepted the campaign or the ad, targeting rejected or unclear after the ad, success without an ID, throttling, malformed or unknown resume |
-| `test/unit/financeTransactions.test.js` | 15 | SP-02 comparison: one-cent adjustment, offsetting adjustments and a missing v0 amount, each with zero v2024 transactions; coverage before tolerance; the USD 42 regression |
+| `test/unit/sbManualCollection.test.js` | 25 | Round 4: a stale lookup after a campaign, ad group or ad timeout sends no second create; re-send only after explicit confirmation; caller-written, altered, expired or mismatched resume state refused; no signing secret gives 503; mixed keyword 207 with per-item results and a resume that sends only the rejected keyword; missing keyword results held; target and negative-target error lists; item parsing. Round 3: ADS-01 body and input errors; controller flow against a stateful fake Amazon: ad rejected after campaign and ad group, blind resubmit refused, resume without duplicates, timeout after Amazon accepted the campaign or the ad, targeting rejected or unclear after the ad, success without an ID, throttling, malformed or unknown resume |
+| `test/unit/financeTransactions.test.js` | 16 | SP-02 comparison: one v2024 type mapped to two buckets is refused (the $42 double-count case); one-cent adjustment, offsetting adjustments and a missing v0 amount, each with zero v2024 transactions; coverage before tolerance; the USD 42 regression |
 | `test/unit/unifiedAdsRead.test.js` | 16 | Unified adapter and parity, including the SB ads diagnostics-field regression |
 | `test/unit/unifiedReadSwitch.test.js` | 9 | Legacy-default switch and pager; all five wired fetchers (SP campaigns, SP and SB ad groups, SP and SD product ads) run over multiple pages on both paths, with identical persisted documents and exact persisted key sets |
 | `test/unit/adsReportingV1.test.js` | 15 | Reporting v1 client, provider stamping, setting, 2^53 ID regression; the null-ID/null-metric row on both sides fails; an optional column blank on both sides passes |
@@ -37,6 +37,16 @@ Round 3 mutation checks:
 - Finance bucket coverage gate removed (2 tests failed)
 - Reporting invalid-row rejection removed (3 tests failed)
 - Unified adapter `targetingType` or `asin` broken (4 tests failed)
+
+Round 4 mutation checks (all restored after the run):
+
+- Hold after a stale lookup removed for campaign, ad group and ad (4 tests failed)
+- Resume token signature not checked (1 test failed)
+- Caller-written resume fields accepted (2 tests failed)
+- Resume token profile binding not checked (1 test failed)
+- Every targeting item read as succeeded (4 tests failed)
+- A resume re-sends items Amazon already confirmed (3 tests failed)
+- Finance overlap check removed (1 test failed). Without it, the reviewer's case reproduces: one $42 transaction mapped to fees and adjustments returns `passed: true`.
 
 ## 2. Full suites, baseline versus final
 
@@ -61,7 +71,8 @@ The first command is `npm test`, which `predeploy` also runs. It is the deployme
 | Baseline `928bc56` (before the migration work) | 669 tests, 658 pass, 5 fail, 6 cancelled | did not finish in 600 s (`not ok 79` Redis auth primitives, `not ok 80` distributed concurrency) | 1 fail |
 | Pre-round `dd18d98` (round 1, as pushed) | 707 tests, 696 pass, 5 fail, 6 cancelled | did not finish in 600 s (same two failures) | 1 fail |
 | Round 2 (`c1df7a0`) | 737 tests, 726 pass, 5 fail, 6 cancelled | did not finish in 600 s (same two failures) | 1 fail |
-| Round 3 (`98f9709`) | **750 tests, 739 pass, 5 fail, 6 cancelled** | did not finish in 600 s (same two failures) | 1 fail |
+| Round 3 (`98f9709`) | 750 tests, 739 pass, 5 fail, 6 cancelled | did not finish in 600 s (same two failures) | 1 fail |
+| Round 4 | **761 tests, 750 pass, 5 fail, 6 cancelled** | did not finish in 600 s (same two failures) | 1 fail (same `concurrency` TypeError) |
 
 The 5 failing files are the same in all three trees:
 
@@ -75,7 +86,7 @@ rulesProcessor fails identically on all three trees under the same runner: `Type
 
 The root suite needs Redis, which is not available here. It hangs after the two Redis tests on every tree.
 
-Round 2 added 30 tests (707 → 737) and round 3 adds 13 (737 → 750). Neither round introduces a new failure or skips a test. The 6 cancelled tests are the same ones in every tree.
+Round 2 added 30 tests (707 → 737), round 3 added 13 (737 → 750) and round 4 adds 11 (750 → 761). No round introduces a new failure or skips a test. The 6 cancelled tests are the same ones in every tree.
 
 ## 3. Static checks
 
@@ -119,7 +130,9 @@ Read-only throughout. Use a read-only Mongo user, keep outputs redacted (the def
   6. The case 4 body with a valid ASIN list and the `resume` object from case 4's response. Expected: 200, the same `campaignId` and `adGroupId`, one new ad, and exactly one campaign, ad group and ad of that name in the list operations.
   7. A keyword-targeted request with one keyword Amazon rejects (for example, a bid below the minimum). Expected: 203 with `failedStep: "targeting"`, and every confirmed ID including `adId`. A resume after fixing the bid creates the keyword only, and no second ad.
   8. Exact-name lookup timing: create a campaign, then immediately call `POST /sb/v4/campaigns/list` with `nameFilter` `EXACT_MATCH`. Record how long the new campaign takes to appear. Reconciliation after a timeout depends on it.
-  9. Record whether `/sb/keywords` returns an array or an object for a 207 with one rejected keyword. If it returns an array, case 7 is reported as success today: this is a pre-existing gap and a release gate.
+  9. Record the 207 body of `/sb/keywords` with one accepted and one rejected keyword (array or single object), and of `/sb/targets` with one rejected ASIN. Expected: the app returns 203 with `details.items.succeeded` and `details.items.failed`, and a resume with a corrected bid sends only the rejected item.
+  10. Stale lookup: force a timeout on a campaign create (for example, a very short client timeout on a test build) and resume immediately. Expected: 202 `ambiguous` with `pendingConfirmation: "campaign"` while the list does not show it, then reuse once it does. No second campaign at any point.
+  11. Resume binding: send a valid `resume.token` with another profile, or with `completedSteps` added to `resume`. Expected: 400 before any Amazon call.
 - **Recovery pass:** no duplicate campaign, ad group or ad in any case, and every failed response lists exactly the IDs that exist in Amazon.
 
 ### 4.2 Unified reads (ADS-05/06/07)

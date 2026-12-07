@@ -1,6 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { fetchTransactions, normalizeTransaction, compareWindow, mergeV0Pages, redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS } = require("../../api-server/services/financeTransactions.service");
+const { fetchTransactions, normalizeTransaction, compareWindow, mergeV0Pages, redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS, nonOrderMapProblems } = require("../../api-server/services/financeTransactions.service");
 
 const money = (amount, code = "INR") => ({ CurrencyAmount: amount, CurrencyCode: code });
 const cur = (amount, code = "INR") => ({ currencyAmount: amount, currencyCode: code });
@@ -170,6 +170,26 @@ test("non-order buckets compare by currency and applicable status", () => {
     assert.deepEqual(wrongAmount.summary.nonOrderBucketsFailing, ["adjustments:amount-differs"]);
     const ok = compareWindow(usd42, [{ ...tx("A4", null, 42, { type: "Adjustment" }), totalAmount: cur(42, "USD") }], { nonOrderMap: adjustmentMap });
     assert.equal(ok.summary.passed, true, JSON.stringify(ok.summary));
+});
+
+test("regression: one v2024 transaction type mapped to two buckets is refused, so one $42 transaction cannot satisfy two $42 buckets", () => {
+    const v0Fee42AndAdjustment42 = { ServiceFeeEventList: [{ FeeList: [{ FeeType: "Subscription", FeeAmount: money(42, "USD") }] }],
+        AdjustmentEventList: [{ AdjustmentType: "ReserveDebit", AdjustmentAmount: money(42, "USD") }] };
+    const overlapping = { ...NON_ORDER_BUCKETS,
+        serviceFees: { ...NON_ORDER_BUCKETS.serviceFees, v2024Types: ["Charge"], statuses: ["RELEASED"] },
+        adjustments: { ...NON_ORDER_BUCKETS.adjustments, v2024Types: ["Charge"], statuses: ["RELEASED"] } };
+    const oneTransaction = [{ ...tx("C1", null, 42, { type: "Charge" }), totalAmount: cur(42, "USD") }];
+    assert.throws(() => compareWindow(v0Fee42AndAdjustment42, oneTransaction, { nonOrderMap: overlapping }),
+        /"Charge" is mapped to both serviceFees and adjustments/);
+    assert.deepEqual(nonOrderMapProblems({ adjustments: { v2024Types: ["Charge", "Charge"] } }), ['adjustments lists v2024 type "Charge" more than once']);
+    assert.deepEqual(nonOrderMapProblems(NON_ORDER_BUCKETS), []);
+
+    // With disjoint types the same window needs two transactions, one per bucket.
+    const disjoint = { ...overlapping, adjustments: { ...overlapping.adjustments, v2024Types: ["Adjustment"] } };
+    const one = compareWindow(v0Fee42AndAdjustment42, oneTransaction, { nonOrderMap: disjoint });
+    assert.deepEqual([one.summary.passed, one.summary.nonOrderBucketsFailing], [false, ["adjustments:missing-in-v2024"]]);
+    const two = compareWindow(v0Fee42AndAdjustment42, [...oneTransaction, { ...tx("A1", null, 42, { type: "Adjustment" }), totalAmount: cur(42, "USD") }], { nonOrderMap: disjoint });
+    assert.equal(two.summary.passed, true, JSON.stringify(two.summary));
 });
 
 test("unexplained v2024 non-order money and unmapped v0 event types keep the gate closed", () => {

@@ -89,6 +89,9 @@ test("207 success returns the ad ID; per-ad errors, empty bodies and unlisted ad
 
 const recovery = require("../../api-server/helpers/sbCreationRecovery.helper");
 
+// Resume tokens are signed with SB_RESUME_SECRET (else JWT_SECRET). A throwaway value for this test process only.
+process.env.SB_RESUME_SECRET = "unit-test-only-not-a-real-secret";
+
 // A minimal SB account: creates and lists campaigns, ad groups and ads the way the v4 contract describes,
 // and records keyword / target / negative calls. `hooks[path]` holds one-shot overrides: (req, apply) => ...
 function fakeAccount() {
@@ -112,10 +115,12 @@ function fakeAccount() {
         "/sb/v4/campaigns/list": (r) => ({ status: 200, data: { campaigns: pick(db.campaigns, r.data) } }),
         "/sb/v4/adGroups/list": (r) => ({ status: 200, data: { adGroups: pick(db.adGroups, r.data) } }),
         "/sb/v4/ads/list": (r) => ({ status: 200, data: { ads: pick(db.ads, r.data) } }),
-        "/sb/keywords": (r) => { db.keywords.push(...r.data); return { status: 207, data: r.data.map((_, i) => ({ keywordId: id(), code: "SUCCESS", index: i })) }; },
-        "/sb/targets": (r) => { db.targets.push(...r.data.targets); return { status: 207, data: { createTargetSuccessResults: [], createTargetErrorResults: [] } }; },
-        "/sb/negativeKeywords": (r) => { db.negativeKeywords.push(...r.data); return { status: 207, data: [] }; },
-        "/sb/negativeTargets": (r) => { db.negativeTargets.push(...r.data.negativeTargets); return { status: 207, data: {} }; },
+        // v3 SB shapes (sponsored-brands/3-0): keyword creates return one result per item in request order;
+        // target creates return success and error lists keyed by targetRequestIndex.
+        "/sb/keywords": (r) => { db.keywords.push(...r.data); return { status: 207, data: r.data.map(() => ({ keywordId: id(), code: "SUCCESS" })) }; },
+        "/sb/targets": (r) => { db.targets.push(...r.data.targets); return { status: 207, data: { createTargetSuccessResults: r.data.targets.map((_, i) => ({ targetRequestIndex: i, targetId: id() })), createTargetErrorResults: [] } }; },
+        "/sb/negativeKeywords": (r) => { db.negativeKeywords.push(...r.data); return { status: 207, data: r.data.map(() => ({ keywordId: id(), code: "SUCCESS" })) }; },
+        "/sb/negativeTargets": (r) => { db.negativeTargets.push(...r.data.negativeTargets); return { status: 207, data: { createTargetSuccessResults: r.data.negativeTargets.map((_, i) => ({ targetRequestIndex: i, targetId: id() })), createTargetErrorResults: [] } }; },
     };
     async function axios(req) {
         calls.push(req);
@@ -139,7 +144,7 @@ function loadController(account = fakeAccount()) {
     ].join("\n");
     const logs = [];
     const ctx = {
-        exports: {}, console: { log() {} }, JSON, Object, String, Number, Array, Set, Boolean, parseFloat,
+        exports: {}, console: { log() {} }, JSON, Object, String, Number, Array, Set, Map, Boolean, parseFloat,
         sbManualCollection: mc, sbCreationRecovery: recovery,
         write_logs: (l) => logs.push(l),
         getProfile: async () => ({ amazonUrl: "https://ads.example" }),
@@ -164,6 +169,13 @@ const request = (extra = {}) => ({ config: { configId: "c" }, body: {
     negativeKeywords: [{ keyword: "cheap", matchType: "NEGATIVE_EXACT" }], negativeProducts: [{ product: { asin: "B000000009" } }],
     ...extra } });
 const run = async (controller, req) => { const res = response(); await controller.createSBCampaigns(req, res); return res; };
+// A token the server would have issued for request() with this state (same account, profile and request identity).
+const tokenFor = (state, binding = {}) => recovery.issueResumeToken({ completedSteps: [], items: {}, ...state }, {
+    configId: "c", userId: undefined, profileId: 1,
+    fingerprint: recovery.requestFingerprint({ campaignName: "Acme SB 1", adGroupName: "Acme SB 1", adFormat: "manualCollection", adName: "Kitchen collection" }),
+    ...binding,
+});
+const sent = (c, p) => c.account.paths().filter((x) => x === p).length;
 const ALL_STEPS = ["campaign", "adGroup", "ad", "targeting", "negativeKeywords", "negativeTargets"];
 
 test("creation flow: Store landing page, every step confirmed, IDs returned", async () => {
@@ -202,7 +214,10 @@ test("creation flow: invalid input or a malformed resume is refused before anyth
     assert.match(headline.body.message, /title/);
     const resume = await run(c, request({ resume: { adGroupId: "5", completedSteps: ["bogus"] } }));
     assert.equal(resume.statusCode, 400);
-    assert.deepEqual(resume.body.errors.map((e) => e.field), ["resume.campaignId", "resume.completedSteps"]);
+    assert.deepEqual(resume.body.errors.map((e) => e.field), ["resume.adGroupId", "resume.completedSteps", "resume.token"]);
+    const dup = await run(c, request({ sbKeywordTargeting: [{ keyword: "mug", matchType: "EXACT", bid: "1" }, { keyword: "mug", matchType: "exact", bid: "2" }] }));
+    assert.equal(dup.statusCode, 400);
+    assert.deepEqual(dup.body.errors.map((e) => e.field), ["sbKeywordTargeting[1]"]);
     assert.equal(c.account.calls.length, 0);
 });
 
@@ -218,9 +233,10 @@ test("ad rejected after campaign and ad group: structured partial result, then r
         isSuccess: false, partial: true, failedStep: "ad", outcome: "rejected", message: undefined, errors: undefined, nextAction: undefined,
         confirmed: { campaignId: db.campaigns[0].campaignId, adGroupId: db.adGroups[0].adGroupId },
         completedSteps: ["campaign", "adGroup"],
-        resume: { campaignId: db.campaigns[0].campaignId, adGroupId: db.adGroups[0].adGroupId, completedSteps: ["campaign", "adGroup"] },
+        resume: { token: first.body.resume.token },
         statusCode: 203,
     });
+    assert.equal(typeof first.body.resume.token, "string");
     assert.match(first.body.message, /Brand logo asset not found/);
     assert.equal(db.keywords.length, 0, "no targeting on an ad group whose ad failed");
 
@@ -228,6 +244,7 @@ test("ad rejected after campaign and ad group: structured partial result, then r
     const blind = await run(c, request());
     assert.equal(blind.statusCode, 409);
     assert.deepEqual([blind.body.failedStep, blind.body.outcome, blind.body.details.existingCampaignIds], ["campaign", "conflict", [db.campaigns[0].campaignId]]);
+    assert.deepEqual(blind.body.resume.options.map((o) => o.campaignId), [db.campaigns[0].campaignId], "one server-issued token per existing campaign");
 
     // With resume: the confirmed campaign and ad group are checked, not recreated; the ad and targeting are added.
     const second = await run(c, request({ resume: first.body.resume }));
@@ -242,8 +259,8 @@ test("timeout after Amazon accepted the campaign create: ambiguous result, then 
     c.account.hooks["/sb/v4/campaigns"] = [async (req, apply) => { await apply(); throw timeout(); }];
     const first = await run(c, request());
     assert.equal(first.statusCode, 202);
-    assert.deepEqual([first.body.failedStep, first.body.outcome, first.body.confirmed, first.body.resume],
-        ["campaign", "ambiguous", {}, { completedSteps: [], ambiguousStep: "campaign" }]);
+    assert.deepEqual([first.body.failedStep, first.body.outcome, first.body.confirmed, first.body.pendingConfirmation, Object.keys(first.body.resume)],
+        ["campaign", "ambiguous", {}, "campaign", ["token"]]);
     assert.equal(c.account.db.campaigns.length, 1, "Amazon did create it");
     assert.equal(c.account.db.adGroups.length, 0, "nothing is built on an unconfirmed campaign");
 
@@ -302,7 +319,7 @@ test("unconfirmed IDs stop the flow: success without an ID, a resumed ID Amazon 
     assert.ok(!noId.account.paths().includes("/sb/v4/adGroups"), "no ad group without a confirmed campaignId");
 
     const gone = loadController();
-    const r2 = await run(gone, request({ resume: { campaignId: "999", adGroupId: "998", completedSteps: ["campaign", "adGroup"] } }));
+    const r2 = await run(gone, request({ resume: { token: tokenFor({ campaignId: "999", adGroupId: "998", completedSteps: ["campaign", "adGroup"] }) } }));
     assert.deepEqual([r2.statusCode, r2.body.failedStep, r2.body.outcome, r2.body.confirmed], [409, "campaign", "not_found", {}]);
     assert.deepEqual(gone.account.paths(), ["/sb/v4/campaigns/list"]);
 
@@ -311,4 +328,181 @@ test("unconfirmed IDs stop the flow: success without an ID, a resumed ID Amazon 
     const r3 = await run(throttled, request());
     assert.deepEqual([r3.statusCode, r3.body.failedStep, r3.body.outcome, r3.body.completedSteps], [203, "adGroup", "rejected", ["campaign"]]);
     assert.equal(throttled.account.db.adGroups.length, 0);
+});
+
+// ---- round 4 regressions -------------------------------------------------------------------------
+
+// Reviewer case 1: Amazon accepts the create, the response times out, and the next lookup is stale (empty).
+for (const [step, createPath, listPath, key] of [
+    ["campaign", "/sb/v4/campaigns", "/sb/v4/campaigns/list", "campaigns"],
+    ["adGroup", "/sb/v4/adGroups", "/sb/v4/adGroups/list", "adGroups"],
+    ["ad", "/sb/v4/ads/manualCollection", "/sb/v4/ads/list", "ads"],
+]) {
+    test(`regression: a stale lookup after a ${step} timeout sends no second create until the caller confirms`, async () => {
+        const c = loadController();
+        c.account.hooks[createPath] = [async (req, apply) => { await apply(); throw timeout(); }];
+        const first = await run(c, request());
+        assert.deepEqual([first.statusCode, first.body.failedStep, first.body.outcome], [202, step, "ambiguous"]);
+        assert.equal(c.account.db[key].length, 1, "Amazon did create it");
+
+        // The lookup on resume does not see it yet (the list lags): stay pending, send nothing.
+        c.account.hooks[listPath] = [async () => ({ status: 200, data: { [key]: [] } })];
+        const stale = await run(c, request({ resume: first.body.resume }));
+        assert.deepEqual([stale.statusCode, stale.body.failedStep, stale.body.outcome, stale.body.pendingConfirmation], [202, step, "ambiguous", step]);
+        assert.match(stale.body.message, /still unconfirmed/);
+        assert.equal(sent(c, createPath), 1, "no second create on an inconclusive lookup");
+        assert.equal(c.account.db[key].length, 1);
+
+        // Once the lookup sees it, resume adopts it; still exactly one.
+        const later = await run(c, request({ resume: stale.body.resume }));
+        assert.equal(later.statusCode, 200, JSON.stringify(later.body));
+        assert.deepEqual(later.body.reconciled, [step]);
+        assert.deepEqual([c.account.db.campaigns.length, c.account.db.adGroups.length, c.account.db.ads.length], [1, 1, 1]);
+        assert.equal(sent(c, createPath), 1);
+    });
+}
+
+test("regression: after an unclear create that never happened, the step is sent again only with explicit confirmation", async () => {
+    const c = loadController();
+    c.account.hooks["/sb/v4/campaigns"] = [async () => { throw timeout(); }]; // lost before Amazon applied it
+    const first = await run(c, request());
+    const held = await run(c, request({ resume: first.body.resume }));
+    assert.deepEqual([held.statusCode, held.body.outcome, sent(c, "/sb/v4/campaigns")], [202, "ambiguous", 1]);
+    const confirmed = await run(c, request({ resume: { ...held.body.resume, retryAmbiguousStep: true } }));
+    assert.equal(confirmed.statusCode, 200, JSON.stringify(confirmed.body));
+    assert.deepEqual([sent(c, "/sb/v4/campaigns"), c.account.db.campaigns.length], [2, 1]);
+});
+
+// Reviewer case 2: completion flags written by the caller must not skip work.
+test("regression: caller-supplied or altered resume state cannot skip creation", async () => {
+    const c = loadController();
+    // The reviewer's request: claim ad and targeting are done.
+    const claimed = await run(c, request({ resume: { completedSteps: ["campaign", "adGroup", "ad", "targeting"], campaignId: "100", adGroupId: "101" } }));
+    assert.equal(claimed.statusCode, 400);
+    assert.deepEqual(claimed.body.errors.map((e) => e.field), ["resume.completedSteps", "resume.campaignId", "resume.adGroupId", "resume.token"]);
+    assert.equal(c.account.calls.length, 0, "refused before any Amazon call");
+
+    // A real token whose state is edited to claim more steps fails its signature.
+    const fail = loadController();
+    fail.account.hooks["/sb/v4/ads/manualCollection"] = [async () => { throw httpError(400, { message: "Bad logo" }); }];
+    const first = await run(fail, request());
+    const [payload, mac] = first.body.resume.token.split(".");
+    const state = JSON.parse(Buffer.from(payload, "base64url").toString());
+    state.s.completedSteps = ["campaign", "adGroup", "ad", "targeting", "negativeKeywords", "negativeTargets"];
+    const forged = `${Buffer.from(JSON.stringify(state)).toString("base64url")}.${mac}`;
+    const callsBefore = fail.account.calls.length;
+    const tampered = await run(fail, request({ resume: { token: forged } }));
+    assert.equal(tampered.statusCode, 400);
+    assert.match(tampered.body.message, /altered/);
+    assert.equal(fail.account.calls.length, callsBefore);
+
+    // The genuine token is bound to the account, the profile and the request identity.
+    const token = first.body.resume.token;
+    const otherUser = await run(fail, { ...request({ resume: { token } }), user: { id: "someone-else" } });
+    const otherConfig = await run(fail, { ...request({ resume: { token } }), config: { configId: "other" } });
+    const otherProfile = await run(fail, request({ profileId: 2, resume: { token } }));
+    const otherCampaign = await run(fail, request({ campaignName: "Different", resume: { token } }));
+    assert.deepEqual([otherUser, otherConfig, otherProfile, otherCampaign].map((r) => r.statusCode), [400, 400, 400, 400]);
+    assert.match(otherUser.body.message, /different account/);
+    assert.match(otherProfile.body.message, /different profile/);
+    assert.match(otherCampaign.body.message, /different request/);
+    const expired = recovery.normalizeResume({ token }, { configId: "c", profileId: 1, fingerprint: "x" }, { now: Date.now() + 8 * 24 * 3600 * 1000 });
+    assert.match(expired.errors[0].message, /expired/);
+    assert.equal(fail.account.calls.length, callsBefore);
+
+    // The genuine token still finishes the work: the ad and every targeting item are actually created.
+    const done = await run(fail, request({ resume: { token } }));
+    assert.equal(done.statusCode, 200, JSON.stringify(done.body));
+    const { db } = fail.account;
+    assert.deepEqual([db.campaigns.length, db.adGroups.length, db.ads.length, db.keywords.length, db.negativeKeywords.length, db.negativeTargets.length], [1, 1, 1, 1, 1, 1]);
+});
+
+test("without a signing secret, resume is refused (503) and failures say so instead of issuing a token", async () => {
+    const saved = process.env.SB_RESUME_SECRET;
+    const savedJwt = process.env.JWT_SECRET;
+    delete process.env.SB_RESUME_SECRET;
+    delete process.env.JWT_SECRET;
+    try {
+        const c = loadController();
+        c.account.hooks["/sb/v4/ads/manualCollection"] = [async () => { throw httpError(400, { message: "Bad logo" }); }];
+        const first = await run(c, request());
+        assert.deepEqual([first.statusCode, first.body.resume, Object.keys(first.body.confirmed)], [203, null, ["campaignId", "adGroupId"]]);
+        const again = await run(c, request({ resume: { token: "a.b" } }));
+        assert.equal(again.statusCode, 503);
+    } finally {
+        process.env.SB_RESUME_SECRET = saved;
+        if (savedJwt !== undefined) process.env.JWT_SECRET = savedJwt;
+    }
+});
+
+// Reviewer case 3: a 207 with a rejected keyword must not report success.
+test("regression: a mixed keyword 207 reports which keywords succeeded and which need retry; resume sends only those", async () => {
+    const c = loadController();
+    const keywords = [{ keyword: "mug", matchType: "EXACT", bid: "1.2" }, { keyword: "cup", matchType: "PHRASE", bid: "0.01" }, { keyword: "jar", matchType: "BROAD", bid: "1" }];
+    c.account.hooks["/sb/keywords"] = [async (req) => {
+        c.account.db.keywords.push(req.data[0], req.data[2]);
+        return { status: 207, data: [
+            { keywordId: 7001, code: "SUCCESS" },
+            { code: "INVALID_ARGUMENT", errors: [{ KeywordError: { message: "Bid is below the minimum", reason: "INVALID_BID" } }] },
+            { keywordId: 7003, code: "SUCCESS" },
+        ] };
+    }];
+    const first = await run(c, request({ sbKeywordTargeting: keywords }));
+    assert.equal(first.statusCode, 203, JSON.stringify(first.body));
+    assert.deepEqual([first.body.failedStep, first.body.outcome, first.body.completedSteps], ["targeting", "rejected", ["campaign", "adGroup", "ad"]]);
+    assert.deepEqual(first.body.details.items.succeeded, [{ index: 0, keywordText: "mug", matchType: "exact", id: "7001" }, { index: 2, keywordText: "jar", matchType: "broad", id: "7003" }]);
+    assert.deepEqual(first.body.details.items.failed, [{ index: 1, keywordText: "cup", matchType: "phrase", code: "INVALID_ARGUMENT", message: "Bid is below the minimum" }]);
+    assert.match(first.body.message, /2 of 3 targeting item\(s\) created, 1 rejected \(Bid is below the minimum\)/);
+    assert.equal(c.account.db.negativeKeywords.length, 0, "the flow stops at the failed step");
+
+    // Corrected bid: only the rejected keyword is sent again.
+    const fixed = keywords.map((k) => (k.keyword === "cup" ? { ...k, bid: "0.5" } : k));
+    const second = await run(c, request({ sbKeywordTargeting: fixed, resume: first.body.resume }));
+    assert.equal(second.statusCode, 200, JSON.stringify(second.body));
+    const keywordCalls = c.account.calls.filter((x) => x.url.endsWith("/sb/keywords"));
+    assert.deepEqual(keywordCalls[1].data.map((k) => [k.keywordText, k.bid]), [["cup", 0.5]]);
+    assert.deepEqual(c.account.db.keywords.map((k) => k.keywordText).sort(), ["cup", "jar", "mug"]);
+});
+
+test("regression: keyword results missing from a 207 are unconfirmed, held, and re-sent only after confirmation", async () => {
+    const c = loadController();
+    const keywords = [{ keyword: "mug", matchType: "EXACT", bid: "1" }, { keyword: "cup", matchType: "EXACT", bid: "1" }];
+    c.account.hooks["/sb/keywords"] = [async (req) => { c.account.db.keywords.push(...req.data); return { status: 207, data: [{ keywordId: 8001, code: "SUCCESS" }] }; }];
+    const first = await run(c, request({ sbKeywordTargeting: keywords }));
+    assert.deepEqual([first.statusCode, first.body.outcome, first.body.pendingConfirmation], [202, "ambiguous", "targeting"]);
+    assert.deepEqual(first.body.details.items.unconfirmed.map((i) => i.keywordText), ["cup"]);
+    const held = await run(c, request({ sbKeywordTargeting: keywords, resume: first.body.resume }));
+    assert.deepEqual([held.statusCode, held.body.details.items.unconfirmed.map((i) => i.keywordText)], [202, ["cup"]]);
+    assert.equal(sent(c, "/sb/keywords"), 1, "nothing re-sent while unconfirmed");
+    const confirmed = await run(c, request({ sbKeywordTargeting: keywords, resume: { ...held.body.resume, retryAmbiguousStep: true } }));
+    assert.equal(confirmed.statusCode, 200, JSON.stringify(confirmed.body));
+    assert.deepEqual(c.account.calls.filter((x) => x.url.endsWith("/sb/keywords"))[1].data.map((k) => k.keywordText), ["cup"], "only the unconfirmed keyword");
+});
+
+test("product targets and negative targets: createTargetErrorResults fail the step; success lists are matched by targetRequestIndex", async () => {
+    const c = loadController();
+    c.account.hooks["/sb/targets"] = [async (req) => {
+        c.account.db.targets.push(req.data.targets[1]);
+        return { status: 207, data: { createTargetSuccessResults: [{ targetRequestIndex: 1, targetId: 9002 }], createTargetErrorResults: [{ targetRequestIndex: 0, code: "INVALID_ARGUMENT", details: "ASIN not eligible" }] } };
+    }];
+    const products = [{ asin: "B00000000A", bid: "1" }, { asin: "B00000000B", bid: "1" }];
+    const first = await run(c, request({ sbTargetType: "product", sbProductTargeting: products }));
+    assert.deepEqual([first.statusCode, first.body.failedStep, first.body.outcome], [203, "targeting", "rejected"]);
+    assert.deepEqual(first.body.details.items.succeeded, [{ index: 1, asin: "B00000000B", id: "9002" }]);
+    assert.deepEqual(first.body.details.items.failed.map((f) => [f.asin, f.message]), [["B00000000A", "ASIN not eligible"]]);
+
+    // The old code read `negativeTargets` from this response and could never see an error.
+    c.account.hooks["/sb/negativeTargets"] = [async () => ({ status: 207, data: { createTargetSuccessResults: [], createTargetErrorResults: [{ targetRequestIndex: 0, code: "INVALID_ARGUMENT", details: "Invalid ASIN" }] } })];
+    const second = await run(c, request({ sbTargetType: "product", sbProductTargeting: products, resume: first.body.resume }));
+    assert.deepEqual([second.statusCode, second.body.failedStep, second.body.completedSteps], [203, "negativeTargets", ["campaign", "adGroup", "ad", "targeting", "negativeKeywords"]]);
+    assert.deepEqual(c.account.calls.filter((x) => x.url.endsWith("/sb/targets"))[1].data.targets.map((t) => t.expressions[0].value), ["B00000000A"]);
+});
+
+test("item parsing never reads an unrecognised response as success", () => {
+    const p = recovery.parseItemResults;
+    assert.deepEqual(p("keywords", { keywords: [{ keywordId: 1, code: "SUCCESS" }] }, 2).map((r) => r.status), ["unconfirmed", "unconfirmed"], "the shape the old code read");
+    assert.deepEqual(p("keywords", [{ code: "SUCCESS" }, { keywordId: 5, code: "SUCCESS", errors: [{ KeywordError: { message: "x" } }] }], 2).map((r) => r.status), ["unconfirmed", "failed"]);
+    assert.deepEqual(p("negativeKeywords", { keywordId: 3, code: "SUCCESS" }, 1), [{ status: "succeeded", id: "3" }]);
+    assert.deepEqual(p("targets", { createTargetSuccessResults: [{ targetRequestIndex: 5, targetId: 1 }, { targetRequestIndex: 0 }] }, 1).map((r) => r.status), ["unconfirmed"]);
+    assert.deepEqual(p("negativeTargets", {}, 1).map((r) => r.status), ["unconfirmed"]);
 });

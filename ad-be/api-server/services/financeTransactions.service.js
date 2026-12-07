@@ -269,6 +269,26 @@ const NON_ORDER_BUCKETS = Object.freeze({
 });
 
 /**
+ * Problems that make a non-order map unusable. A v2024 transaction is assigned to a bucket only by its
+ * `transactionType`, so a type listed in two buckets (or twice in one) would let one transaction satisfy two v0
+ * buckets. There is no finer classifier, so such a map is refused rather than guessed at.
+ */
+function nonOrderMapProblems(map) {
+    const problems = [];
+    const owner = new Map();
+    for (const [bucket, spec] of Object.entries(map || {})) {
+        const seen = new Set();
+        for (const type of spec?.v2024Types || []) {
+            if (seen.has(type)) problems.push(`${bucket} lists v2024 type "${type}" more than once`);
+            seen.add(type);
+            if (owner.has(type) && owner.get(type) !== bucket) problems.push(`v2024 type "${type}" is mapped to both ${owner.get(type)} and ${bucket}; each transaction may count toward one bucket only`);
+            else owner.set(type, bucket);
+        }
+    }
+    return problems;
+}
+
+/**
  * Currencies first (every currency either side carries, even one that nets to zero), then amounts to the cent.
  * `oldCodes` / `newCodes` default to the currencies present in the totals.
  */
@@ -284,6 +304,8 @@ function compareMoney(oldNet, newNet, oldCodes = Object.keys(oldNet), newCodes =
  * an amount, makes the comparison incomplete; it never counts as a pass.
  */
 function compareWindow(v0Events, rawTransactions, { nonOrderMap = NON_ORDER_BUCKETS } = {}) {
+    const mapProblems = nonOrderMapProblems(nonOrderMap);
+    if (mapProblems.length) throw new Error(`Non-order map refused: ${mapProblems.join("; ")}.`);
     const v0 = summarizeV0(v0Events);
     const normalized = rawTransactions.map((raw) => ({ ...normalizeTransaction(raw), tokens: exactTokens(raw) }));
 
@@ -509,5 +531,5 @@ function createReadOnlySpReader({ http, credentials, authUrl = "https://api.amaz
 
 module.exports = {
     fetchTransactions, normalizeTransaction, flattenBreakdowns, summarizeV0, compareWindow, mergeV0Pages, exactTokens,
-    redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS, sameCents,
+    redactReport, createReadOnlySpReader, NON_ORDER_BUCKETS, sameCents, nonOrderMapProblems,
 };

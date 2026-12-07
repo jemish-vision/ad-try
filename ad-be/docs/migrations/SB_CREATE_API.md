@@ -1,6 +1,6 @@
 # `createSBCampaigns`: input and response contract (Sponsored Brands Manual Collection)
 
-Applies to `exports.createSBCampaigns` in `api-server/controllers/campaign.controller.js`. In the frontend checkout that was reviewed (`ad-fe/src`), no caller of this endpoint was found. Callers outside it are unverified, so anything that calls this endpoint must be checked against the changes below.
+Applies to `exports.createSBCampaigns` in `api-server/controllers/campaign.controller.js`, with its helper in `api-server/helpers/sbCreationRecovery.helper.js`. In the frontend checkout that was reviewed (`ad-fe/src`), no caller of this endpoint was found. Callers outside it are unverified, so anything that calls this endpoint must be checked against the changes below.
 
 ## Input changes
 
@@ -13,7 +13,8 @@ Applies to `exports.createSBCampaigns` in `api-server/controllers/campaign.contr
 | `creative.name` | Any. | 1–255 characters. It is also used to find the ad again when a request is resumed. |
 | `creative.customImage` | Ignored. | Refused (`400`). Manual Collection has no custom image. |
 | `landingPageType` | `"store"` or anything else. | `"store"` (needs an http(s) `storePageUrl`), or `"productList"` / `"asins"` / `"asinList"` / omitted (product list). Any other value is refused. |
-| `resume` | — | Optional. Send it back unchanged from a failed response to continue that attempt (see below). |
+| `sbKeywordTargeting`, `sbProductTargeting`, `negativeKeywords`, `negativeProducts` | Sent as given. | The same item in a list twice is refused (`400`), because each item is tracked individually. Keywords are identified by text and match type; products by ASIN. Lists longer than 100 are sent in batches of 100, the documented maximum per request. |
+| `resume` | — | Optional. Exactly `{ token, retryAmbiguousStep? }`, taken from a failed response. Any other field, such as `completedSteps` or `campaignId`, is refused (`400`). |
 
 Validation runs before any Amazon call, so a refused request creates nothing.
 
@@ -23,14 +24,45 @@ The steps run in this order: `campaign` → `adGroup` → `ad` → `targeting` �
 
 A step starts only after the previous one is confirmed:
 
-- **campaign, ad group, ad:** confirmed when Amazon's 207 lists the ID (`campaignId`, `adGroupId`, `adId`).
-- **targeting and negatives:** confirmed when the existing step function reports success.
+- **Campaign, ad group, ad:** confirmed when Amazon's 207 response lists the ID (`campaignId`, `adGroupId`, `adId`), or when a lookup finds the resource.
+- **Targeting and negatives:** confirmed per item. An item counts only when Amazon returns its ID with no error. This follows the Sponsored Brands v3 contract (`sponsored-brands/3-0/openapi.yaml`):
+  - `/sb/keywords` and `/sb/negativeKeywords` return one `{ keywordId, code, errors }` per request item, in request order.
+  - `/sb/targets` and `/sb/negativeTargets` return `createTargetSuccessResults` and `createTargetErrorResults`, matched to the request by `targetRequestIndex`.
+  - The step is complete when every item is confirmed.
 
-Before creating, the controller looks for the resource with the SB v4 list operations (`POST /sb/v4/{campaigns,adGroups,ads}/list`, exact-name or ID filter, ENABLED and PAUSED):
+### Lookups before creating
 
-- **Campaign:** if one with the same name exists and the request is not resuming an unclear campaign create, the request stops with `409 conflict`. Nothing is created. This prevents a resubmitted request from making a second campaign.
+Before creating, the controller looks for the resource with the SB v4 list operations (`POST /sb/v4/{campaigns,adGroups,ads}/list`, exact name or ID, ENABLED and PAUSED):
+
+- **Campaign:** a campaign with the same name stops the request with `409 conflict`. Nothing is created. The exception is when the previous attempt's campaign create was unclear and exactly one match is found; then that campaign is reused.
 - **Ad group or Manual Collection ad:** if exactly one with the same name exists inside the confirmed parent, it is reused. More than one returns `409 conflict`.
-- **IDs sent in `resume`:** each one is checked to still exist in its parent. A missing one returns `409 not_found`.
+- **IDs carried in the token:** each one is checked to still exist in its parent. A missing one returns `409 not_found`.
+
+### When Amazon's answer is unclear
+
+A step is unclear when there is a timeout, no response, a 408, a 5xx, or a 207 success without an ID.
+
+- **Campaign, ad group and ad:** on resume, the controller looks the resource up.
+  - If the lookup finds it, it is reused.
+  - **If the lookup finds nothing, nothing is sent again.** Amazon's list can lag behind a create, so an empty lookup is not proof that the create failed. The response stays `202 ambiguous`.
+  - The step is sent again only when the caller has checked Amazon and resends with `resume.retryAmbiguousStep: true`.
+- **Targeting items:** items without a confirmed result are held the same way. Confirmed items are never sent again. Rejected items can be corrected (for example, a bid) and are sent again on the next resume.
+
+## Resume token
+
+`resume.token` is issued by the server. It carries the confirmed IDs, completed steps, the unclear step, and which targeting items Amazon confirmed or left unconfirmed.
+
+- **Signing:** HMAC-SHA256 with a key derived from `SB_RESUME_SECRET`, or from the app's existing `JWT_SECRET` if that is not set.
+- **Expiry:** 7 days.
+- **Binding:** a token is accepted only for:
+  - the same account (`configId` and user);
+  - the same `profileId`;
+  - the same request identity: campaign name, ad group name, ad format and ad name.
+- **Fields that may change between attempts:** bids, ASIN lists, title, targeting lists. This lets a rejected step be corrected without starting over.
+- **Refusals:** an altered, expired or mismatched token is refused with `400` before any Amazon call.
+- **No secret configured:**
+  - failures return `resume: null` with a `nextAction` explaining why;
+  - a request that sends `resume` is refused with `503`.
 
 ## Responses
 
@@ -47,27 +79,33 @@ Success (`200`):
 Failure after validation:
 
 ```json
-{ "isSuccess": false, "partial": true, "failedStep": "ad", "outcome": "rejected",
-  "message": "Amazon's reason…", "errors": [ … ],
-  "confirmed": { "campaignId": "…", "adGroupId": "…" },
-  "completedSteps": ["campaign", "adGroup"],
-  "resume": { "campaignId": "…", "adGroupId": "…", "completedSteps": ["campaign", "adGroup"] },
+{ "isSuccess": false, "partial": true, "failedStep": "targeting", "outcome": "rejected",
+  "message": "2 of 3 targeting item(s) created, 1 rejected (Bid is below the minimum). Steps completed before this one: campaign, adGroup, ad.",
+  "details": { "items": {
+    "succeeded": [{ "index": 0, "keywordText": "mug", "matchType": "exact", "id": "7001" }],
+    "failed": [{ "index": 1, "keywordText": "cup", "matchType": "phrase", "code": "INVALID_ARGUMENT", "message": "Bid is below the minimum" }],
+    "unconfirmed": [], "notSent": [], "alreadyCreated": [] } },
+  "confirmed": { "campaignId": "…", "adGroupId": "…", "adId": "…" },
+  "completedSteps": ["campaign", "adGroup", "ad"],
+  "resume": { "token": "…" },
   "nextAction": "…" }
 ```
 
+When the outcome is `ambiguous`, `pendingConfirmation` names the step waiting for confirmation. After a conflict, `resume.options` holds one `{ campaignId | adGroupId | adId, token }` per existing resource; send one of those tokens to continue with that resource.
+
 | `outcome` | HTTP | Meaning | What the caller does |
 |---|---|---|---|
-| `rejected` | 203 | Amazon refused the step (a 4xx other than 408/429, or a 207 error entry). Nothing was created by that step. A 429 is also `rejected`, because it was throttled before being processed. | Fix the cause, then resend the same body with `resume`. |
-| `ambiguous` | 202 | No confirmed answer: timeout, no response, 408, 5xx, or a 207 success without an ID. Amazon may have applied it. `resume.ambiguousStep` names the step. | Resend with `resume`. For campaign, ad group and Manual Collection ad, the controller looks the resource up first and reuses it if found. For `targeting`, `negativeKeywords` and `negativeTargets` (no verified list contract), the step is **not** resent until the caller checks Amazon and sets `resume.retryAmbiguousStep: true`. |
-| `conflict` | 409 | A campaign with this name already exists (`details.existingCampaignIds`), or more than one ad group or ad matches. | Resend with `resume.campaignId` (or `adGroupId` / `adId`) to continue that resource, or use another name. |
-| `not_found` | 409 | An ID in `resume` no longer exists, or is archived. | Remove it from `resume`, or start again. |
+| `rejected` | 203 | Amazon refused the step or some items (a 4xx other than 408/429, a 207 error entry, or a per-item error). Nothing was created by the refused part. A 429 is also `rejected`, because it was throttled before being processed. | Fix the cause, then resend with `resume`. Only the refused or unsent items are sent again. |
+| `ambiguous` | 202 | No confirmed answer, so Amazon may have applied it. | Resend with `resume`. The controller looks the resource up first. If it is still not found, nothing is sent and the response stays `202`. After checking Amazon, resend with `resume.retryAmbiguousStep: true`. |
+| `conflict` | 409 | A campaign with this name already exists (`details.existingCampaignIds`), or more than one ad group or ad matches. | Resend with one of `resume.options`, or use another name. |
+| `not_found` | 409 | An ID from the previous attempt no longer exists, or is archived. | Resend with the new `resume.token`; it continues with a lookup by name. |
 | `lookup_failed` | 502 | The pre-create lookup failed. Nothing was created in this attempt. | Resend with `resume`. |
 
 `confirmed` only ever contains IDs that Amazon returned or that a lookup found.
 
 ## Known limits
 
-- **Targeting and negatives:** these use the v3 SB operations (`/sb/keywords`, `/sb/targets`, `/sb/negativeKeywords`, `/sb/negativeTargets`). Their per-item error handling is unchanged.
-  - `AddSBTargeting` reads errors from `response.data.keywords`, but v3 `/sb/keywords` returns an array, so a per-keyword error in a 207 may not be detected.
-  - This existed before this change. It needs the v3 contract and a live check.
-- **Store Spotlight and video ads:** these keep their existing request bodies. They cannot be looked up by name, so after an unclear outcome they are held like targeting.
+- **Reconciling unclear targeting items:** the v3 spec also has list operations for keywords and targets (`GET /sb/keywords`, `POST /sb/targets/list`, `GET /sb/negativeKeywords`, `POST /sb/negativeTargets/list`). Using them to reconcile unclear items is not implemented, so those items wait for the caller's confirmation.
+- **Keyword response shape:** the v3 spec's 207 schema for `POST /sb/keywords` names a single `SBKeywordResponse`, while its description says the response is an array in request order. The parser accepts an array, or a single object for a one-item request. Any other shape leaves the items unconfirmed, never succeeded. Confirm the real shape on a test account.
+- **ID types:** campaign and ad group IDs are sent to the v3 operations as strings, as before. The spec types them as int64.
+- **Store Spotlight and video ads:** these keep their existing request bodies. They cannot be looked up by name, so after an unclear outcome they are held until the caller confirms.

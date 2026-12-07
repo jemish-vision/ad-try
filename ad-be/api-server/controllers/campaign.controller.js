@@ -5296,165 +5296,24 @@ const AddSBProductAds = async (req, profileId, getAccount, checkConfigAds) => {
   };
 };
 
-const AddSBTargeting = async (req, profileId, getAccount, checkConfigAds) => {
-  const {
-    campaignId,
-    adGroupId,
-    sbTargetType, // "keyword" | "product"
-    sbKeywordTargeting, // [{ keyword, matchType, bid }]
-    sbProductTargeting, // [{ asin, type: "Exact" | "Expanded", bid }]
-  } = req?.body;
-
-  if (sbTargetType === "keyword" && sbKeywordTargeting?.length) {
-    const keywordBody = sbKeywordTargeting.map((k) => ({
-      campaignId,
-      adGroupId,
-      keywordText: `${k?.keyword}`,
-      matchType: `${k?.matchType}`.toLowerCase(), // "broad" | "phrase" | "exact"
-      bid: parseFloat(k?.bid),
-    }));
-
-    const keywordConfig = {
-      method: "POST",
-      url: `${getAccount.amazonUrl}/sb/keywords`,
-      headers: {
-        "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-        "Amazon-Advertising-API-Scope": profileId,
-        Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
-        "Content-Type": "application/json",
-      },
-      data: keywordBody,
-    };
-
-    const keywordResponse = await axios(keywordConfig);
-    const keywordData = keywordResponse.data;
-
-    const errorMessage = checkFirstError(keywordData?.keywords);
-    if (errorMessage) {
-      return { statusCode: 203, isSuccess: false, message: errorMessage };
-    }
-  }
-
-  if (sbTargetType === "product" && sbProductTargeting?.length) {
-    const targetBody = {
-      targets: sbProductTargeting.map((t) => ({
-        campaignId,
-        adGroupId,
-        bid: parseFloat(t?.bid),
-        expressions: [{ type: "asinSameAs", value: t?.asin }],
-      })),
-    };
-
-    const targetConfig = {
-      method: "POST",
-      url: `${getAccount.amazonUrl}/sb/targets`,
-      headers: {
-        "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-        "Amazon-Advertising-API-Scope": profileId,
-        Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
-        "Content-Type": "application/json",
-      },
-      data: targetBody,
-    };
-
-    const targetResponse = await axios(targetConfig);
-    const targetData = targetResponse.data;
-
-    const errorMessage = checkFirstError(targetData?.targets);
-    if (errorMessage) {
-      return { statusCode: 203, isSuccess: false, message: errorMessage };
-    }
-  }
-
-  return {
-    statusCode: 200,
-    isSuccess: true,
-    message: "SB Targeting added successfully.",
-    campaignId,
-    adGroupId,
-  };
-};
-
-const AddSBNegativeTargeting = async (
-  req,
-  profileId,
-  getAccount,
-  checkConfigAds,
-) => {
-  const { campaignId, adGroupId, negativeKeywords, negativeProducts } =
-    req?.body;
-
-  if (negativeKeywords?.length) {
-    const negKeywordBody = negativeKeywords.map((k) => ({
-      campaignId,
-      adGroupId,
-      keywordText: `${k?.keyword}`,
-      matchType:
-        k?.matchType?.toUpperCase() === "NEGATIVE_EXACT"
-          ? "negativeExact"
-          : "negativePhrase", // "negativeExact" | "negativePhrase"
-    }));
-
-    const negKeywordConfig = {
-      method: "POST",
-      url: `${getAccount.amazonUrl}/sb/negativeKeywords`,
-      headers: {
-        "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-        "Amazon-Advertising-API-Scope": profileId,
-        Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
-        "Content-Type": "application/json",
-        Accept: "application/vnd.sbkeywordresponse.v3+json",
-      },
-      data: negKeywordBody,
-    };
-
-    const negKeywordResponse = await axios(negKeywordConfig);
-    const negKeywordData = negKeywordResponse.data;
-
-    const errorMessage = checkFirstError(negKeywordData?.negativeKeywords);
-    if (errorMessage) {
-      return { statusCode: 203, isSuccess: false, message: errorMessage };
-    }
-  }
-
-  if (negativeProducts?.length) {
-    const negTargetBody = {
-      negativeTargets: negativeProducts.map((p) => ({
-        campaignId,
-        adGroupId,
-        expressions: [{ type: "asinSameAs", value: p?.product?.asin }],
-      })),
-    };
-
-    const negTargetConfig = {
-      method: "POST",
-      url: `${getAccount.amazonUrl}/sb/negativeTargets`,
-      headers: {
-        "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-        "Amazon-Advertising-API-Scope": profileId,
-        Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
-        "Content-Type": "application/json",
-        Accept: "application/vnd.sbcreatenegativetargetsrequest.v3+json",
-      },
-      data: negTargetBody,
-    };
-
-    const negTargetResponse = await axios(negTargetConfig);
-    const negTargetData = negTargetResponse.data;
-
-    const errorMessage = checkFirstError(negTargetData?.negativeTargets);
-    if (errorMessage) {
-      return { statusCode: 203, isSuccess: false, message: errorMessage };
-    }
-  }
-
-  return {
-    statusCode: 200,
-    isSuccess: true,
-    message: "SB Negative Targeting added successfully.",
-    campaignId,
-    adGroupId,
-  };
+// Sends one batch of targeting / negative targeting items (v3 SB; see helpers/sbCreationRecovery.helper.js for the
+// contract) and returns one result per item. Headers are unchanged from the earlier AddSBTargeting /
+// AddSBNegativeTargeting.
+const sendSBTargetingItems = async (kind, payloads, profileId, getAccount, checkConfigAds) => {
+  const request = sbCreationRecovery.itemRequest(kind, payloads);
+  const response = await axios({
+    method: "POST",
+    url: `${getAccount.amazonUrl}${request.path}`,
+    headers: {
+      "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+      "Amazon-Advertising-API-Scope": profileId,
+      Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
+      "Content-Type": "application/json",
+      ...(request.accept ? { Accept: request.accept } : {}),
+    },
+    data: request.data,
+  });
+  return sbCreationRecovery.parseItemResults(kind, response?.data, payloads.length);
 };
 
 exports.createSBCampaigns = async (req, res) => {
@@ -5471,24 +5330,42 @@ exports.createSBCampaigns = async (req, res) => {
       .send({ isSuccess: false, message: "Profile id required!" });
   }
 
-  // Check Manual Collection input before anything is created, so a bad request leaves no
-  // campaign or ad group behind at Amazon.
-  if (sbManualCollection.isManualCollection(body.adFormat)) {
+  // Check the input before anything is created, so a bad request leaves nothing behind at Amazon.
+  const manualCollection = sbManualCollection.isManualCollection(body.adFormat);
+  if (manualCollection) {
     const invalid = sbManualCollection.validateManualCollectionInput(body);
     if (invalid.length) {
       return res.status(400).send({ isSuccess: false, message: invalid.map((e) => e.message).join(" "), errors: invalid });
     }
   }
-  const { resume, errors: resumeErrors } = sbCreationRecovery.normalizeResume(body.resume);
+  const plans = sbCreationRecovery.ITEM_STEPS.map((step) => sbCreationRecovery.targetingPlan(step, body));
+  const planErrors = plans.flatMap((p) => p.errors);
+  if (planErrors.length) {
+    return res.status(400).send({ isSuccess: false, message: planErrors.map((e) => e.message).join(" "), errors: planErrors });
+  }
+
+  // Resume state comes only from a server-signed token bound to this account, profile and request.
+  const binding = {
+    configId,
+    userId: req.user?.id || req.user?._id,
+    profileId,
+    fingerprint: sbCreationRecovery.requestFingerprint({
+      campaignName: body.campaignName,
+      adGroupName: sbAdGroupName(body),
+      adFormat: manualCollection ? "manualCollection" : body.adFormat,
+      adName: body?.creative?.name,
+    }),
+  };
+  const { resume, errors: resumeErrors, unavailable } = sbCreationRecovery.normalizeResume(body.resume, binding);
   if (resumeErrors.length) {
-    return res.status(400).send({ isSuccess: false, message: resumeErrors.map((e) => e.message).join(" "), errors: resumeErrors });
+    return res.status(unavailable ? 503 : 400).send({ isSuccess: false, message: resumeErrors.map((e) => e.message).join(" "), errors: resumeErrors });
   }
 
   // Every step below is confirmed by Amazon before the next starts. A failure returns the failed step, every
-  // confirmed ID and a `resume` object; see helpers/sbCreationRecovery.helper.js.
+  // confirmed ID and resume.token; see helpers/sbCreationRecovery.helper.js.
   const progress = sbCreationRecovery.createProgress(resume);
   const fail = (failedStep, outcome, message, extra = {}) => {
-    const result = sbCreationRecovery.failureResult({ failedStep, outcome, message, progress, ...extra });
+    const result = sbCreationRecovery.failureResult({ failedStep, outcome, message, progress, binding, ...extra });
     write_logs({ message: `[createSBCampaigns] step ${failedStep} ${outcome}: ${message} confirmed=${JSON.stringify(result.confirmed)}`, log_type: outcome === "rejected" ? "warn" : "error" });
     return res.status(result.statusCode).send(result);
   };
@@ -5501,7 +5378,13 @@ exports.createSBCampaigns = async (req, res) => {
       return { ok: false, step, outcome: lookup ? "lookup_failed" : c.outcome, message: lookup ? `Could not check Amazon before ${step}: ${c.message}` : c.message };
     }
   };
-  const ambiguousFromLastAttempt = (step) => resume.ambiguousStep === step;
+  // The previous attempt sent this step and got no confirmed answer.
+  const unclear = (step) => resume.ambiguousStep === step;
+  // The caller checked Amazon and confirmed the unclear step is missing, so it may be sent again.
+  const confirmedMissing = (step) => unclear(step) && resume.retryAmbiguousStep === true;
+  const stillPending = (step, what) => fail(step, "ambiguous",
+    `The ${what} from the last attempt is still unconfirmed: Amazon did not confirm it and a lookup did not find it. Nothing was sent again.`,
+    { nextAction: sbCreationRecovery.NEXT_ACTION.ambiguous_pending });
 
   let getAccount;
   let checkConfigAds;
@@ -5512,6 +5395,7 @@ exports.createSBCampaigns = async (req, res) => {
     return fail("campaign", "lookup_failed", `Could not load the profile or Ads token: ${error?.message || error}`);
   }
   const find = (kind, query) => findSBEntities(kind, query, profileId, getAccount, checkConfigAds);
+  const doneSoFar = () => [...progress.completedSteps];
 
   // ── STEP 1: Campaign ─────────────────────────────────────
   if (progress.campaignId) {
@@ -5522,20 +5406,24 @@ exports.createSBCampaigns = async (req, res) => {
       progress.campaignId = undefined;
       progress.adGroupId = undefined;
       progress.adId = undefined;
-      return fail("campaign", "not_found", `Campaign ${missing} from resume was not found at Amazon (or is archived).`);
+      progress.completedSteps.clear();
+      progress.items = {};
+      return fail("campaign", "not_found", `Campaign ${missing} from the previous attempt was not found at Amazon (or is archived).`);
     }
   } else {
     const existing = await attempt("campaign", () => find("campaigns", { name: body.campaignName }), { lookup: true });
     if (!existing.ok) return fail("campaign", existing.outcome, existing.message);
-    if (existing.value.length) {
-      const ids = existing.value.map((c) => String(c.campaignId));
-      if (ambiguousFromLastAttempt("campaign") && ids.length === 1) {
-        progress.campaignId = ids[0];
-        progress.reconciled.push("campaign");
-      } else {
-        return fail("campaign", "conflict", `A Sponsored Brands campaign named "${body.campaignName}" already exists (campaignId ${ids.join(", ")}). Nothing was created.`,
-          { details: { existingCampaignIds: ids } });
-      }
+    const ids = existing.value.map((c) => String(c.campaignId));
+    if (ids.length === 1 && unclear("campaign")) {
+      progress.campaignId = ids[0];
+      progress.reconciled.push("campaign");
+    } else if (ids.length) {
+      return fail("campaign", "conflict", `A Sponsored Brands campaign named "${body.campaignName}" already exists (campaignId ${ids.join(", ")}). Nothing was created.`, {
+        details: { existingCampaignIds: ids },
+        resumeOptions: ids.map((id) => ({ label: { campaignId: id }, state: { campaignId: id, completedSteps: [], items: {} } })),
+      });
+    } else if (unclear("campaign") && !confirmedMissing("campaign")) {
+      return stillPending("campaign", "campaign create");
     } else {
       const created = await attempt("campaign", () => createSBCampaign(body, profileId, getAccount, checkConfigAds));
       if (!created.ok) return fail("campaign", created.outcome, created.message);
@@ -5553,17 +5441,24 @@ exports.createSBCampaigns = async (req, res) => {
       const missing = progress.adGroupId;
       progress.adGroupId = undefined;
       progress.adId = undefined;
-      return fail("adGroup", "not_found", `Ad group ${missing} from resume was not found in campaign ${progress.campaignId}.`);
+      progress.completedSteps = new Set(["campaign"]);
+      progress.items = {};
+      return fail("adGroup", "not_found", `Ad group ${missing} from the previous attempt was not found in campaign ${progress.campaignId}.`);
     }
   } else {
     const existing = await attempt("adGroup", () => find("adGroups", { name: sbAdGroupName(body), campaignId: progress.campaignId }), { lookup: true });
     if (!existing.ok) return fail("adGroup", existing.outcome, existing.message);
-    if (existing.value.length === 1) {
-      progress.adGroupId = String(existing.value[0].adGroupId);
+    const ids = existing.value.map((g) => String(g.adGroupId));
+    if (ids.length === 1) {
+      progress.adGroupId = ids[0];
       progress.reconciled.push("adGroup");
-    } else if (existing.value.length > 1) {
-      return fail("adGroup", "conflict", `Campaign ${progress.campaignId} has ${existing.value.length} ad groups named "${sbAdGroupName(body)}". Send resume.adGroupId to pick one.`,
-        { nextAction: "Send the request again with resume.adGroupId set to the ad group to use." });
+    } else if (ids.length > 1) {
+      return fail("adGroup", "conflict", `Campaign ${progress.campaignId} has ${ids.length} ad groups named "${sbAdGroupName(body)}". Pick one from resume.options.`, {
+        details: { existingAdGroupIds: ids },
+        resumeOptions: ids.map((id) => ({ label: { adGroupId: id }, state: { campaignId: progress.campaignId, adGroupId: id, completedSteps: ["campaign"], items: {} } })),
+      });
+    } else if (unclear("adGroup") && !confirmedMissing("adGroup")) {
+      return stillPending("adGroup", "ad group create");
     } else {
       const created = await attempt("adGroup", () => createSBAdGroup(body, progress.campaignId, profileId, getAccount, checkConfigAds));
       if (!created.ok) return fail("adGroup", created.outcome, created.message);
@@ -5576,14 +5471,15 @@ exports.createSBCampaigns = async (req, res) => {
   req.body.adGroupId = progress.adGroupId;
 
   // ── STEP 3: Ad ───────────────────────────────────────────
-  const manualCollection = sbManualCollection.isManualCollection(body.adFormat);
   if (progress.adId) {
     const found = await attempt("ad", () => find("ads", { id: progress.adId, adGroupId: progress.adGroupId }), { lookup: true });
     if (!found.ok) return fail("ad", found.outcome, found.message);
     if (!found.value.length) {
       const missing = progress.adId;
       progress.adId = undefined;
-      return fail("ad", "not_found", `Ad ${missing} from resume was not found in ad group ${progress.adGroupId}.`);
+      progress.completedSteps = new Set(["campaign", "adGroup"]);
+      progress.items = {};
+      return fail("ad", "not_found", `Ad ${missing} from the previous attempt was not found in ad group ${progress.adGroupId}.`);
     }
     progress.completedSteps.add("ad");
   } else if (!progress.completedSteps.has("ad")) {
@@ -5591,17 +5487,22 @@ exports.createSBCampaigns = async (req, res) => {
     if (manualCollection) {
       const existing = await attempt("ad", () => find("ads", { name: body?.creative?.name, adGroupId: progress.adGroupId }), { lookup: true });
       if (!existing.ok) return fail("ad", existing.outcome, existing.message);
-      if (existing.value.length === 1) {
-        progress.adId = String(existing.value[0].adId);
+      const ids = existing.value.map((a) => String(a.adId));
+      if (ids.length === 1) {
+        progress.adId = ids[0];
         progress.reconciled.push("ad");
         adopted = true;
-      } else if (existing.value.length > 1) {
-        return fail("ad", "conflict", `Ad group ${progress.adGroupId} has ${existing.value.length} ads named "${body?.creative?.name}". Send resume.adId to pick one.`,
-          { nextAction: "Send the request again with resume.adId set to the ad to use." });
+      } else if (ids.length > 1) {
+        return fail("ad", "conflict", `Ad group ${progress.adGroupId} has ${ids.length} ads named "${body?.creative?.name}". Pick one from resume.options.`, {
+          details: { existingAdIds: ids },
+          resumeOptions: ids.map((id) => ({ label: { adId: id }, state: { campaignId: progress.campaignId, adGroupId: progress.adGroupId, adId: id, completedSteps: ["campaign", "adGroup"], items: {} } })),
+        });
+      } else if (unclear("ad") && !confirmedMissing("ad")) {
+        return stillPending("ad", "ad create");
       }
-    } else if (ambiguousFromLastAttempt("ad") && !resume.retryAmbiguousStep) {
-      return fail("ad", "ambiguous", `The ${body.adFormat} ad from the last attempt is unconfirmed and cannot be looked up by name.`,
-        { nextAction: sbCreationRecovery.NEXT_ACTION.ambiguous_unverifiable.replace("targeting", "ads") });
+    } else if (unclear("ad") && !confirmedMissing("ad")) {
+      return fail("ad", "ambiguous", `The ${body.adFormat} ad from the last attempt is unconfirmed and cannot be looked up by name. Nothing was sent again.`,
+        { nextAction: sbCreationRecovery.NEXT_ACTION.ambiguous_pending });
     }
     if (!adopted) {
       const created = await attempt("ad", () => AddSBProductAds(req, profileId, getAccount, checkConfigAds));
@@ -5614,24 +5515,57 @@ exports.createSBCampaigns = async (req, res) => {
     progress.completedSteps.add("ad");
   }
 
-  // ── STEP 4–6: Targeting and negative targeting ─────────────
-  // No verified list contract for the v3 SB keyword/target operations, so an unclear outcome from the last
-  // attempt must be confirmed by the caller before the same step is sent again.
-  const targetingSteps = [
-    ["targeting", () => AddSBTargeting(req, profileId, getAccount, checkConfigAds)],
-    ["negativeKeywords", () => AddSBNegativeTargeting({ ...req, body: { ...req.body, negativeProducts: [] } }, profileId, getAccount, checkConfigAds)],
-    ["negativeTargets", () => AddSBNegativeTargeting({ ...req, body: { ...req.body, negativeKeywords: [] } }, profileId, getAccount, checkConfigAds)],
-  ];
-  for (const [step, run] of targetingSteps) {
+  // ── STEP 4–6: Targeting and negative targeting, per item ──
+  // Items Amazon confirmed are never sent again. Rejected items may be corrected and sent again. Items with no
+  // confirmed result are held until the caller confirms they are missing (resume.retryAmbiguousStep).
+  const ids = { campaignId: progress.campaignId, adGroupId: progress.adGroupId };
+  for (const plan of plans) {
+    const { step, kind, items } = plan;
     if (progress.completedSteps.has(step)) continue;
-    if (ambiguousFromLastAttempt(step) && !resume.retryAmbiguousStep) {
-      return fail(step, "ambiguous", `The ${step} request from the last attempt is unconfirmed. Nothing was sent again.`,
-        { nextAction: sbCreationRecovery.NEXT_ACTION.ambiguous_unverifiable });
+    const state = (progress.items[step] ||= { done: new Set(), pending: new Set() });
+    const describe = (item, extra) => ({ index: item.index, ...item.label, ...extra });
+    if (state.pending.size && !confirmedMissing(step)) {
+      return fail(step, "ambiguous", `${state.pending.size} ${step} item(s) from the last attempt are unconfirmed. Nothing was sent again.`, {
+        nextAction: sbCreationRecovery.NEXT_ACTION.ambiguous_unverifiable,
+        details: { items: { unconfirmed: items.filter((i) => state.pending.has(i.identity)).map((i) => describe(i)) } },
+      });
     }
-    const done = await attempt(step, run);
-    if (!done.ok) return fail(step, done.outcome, done.message);
-    if (done.value?.statusCode !== 200) return fail(step, "rejected", done.value?.message || `Amazon rejected ${step}.`);
-    progress.completedSteps.add(step);
+    state.pending.clear();
+    const report = { succeeded: [], failed: [], unconfirmed: [], notSent: [], alreadyCreated: items.filter((i) => state.done.has(i.identity)).map((i) => describe(i)) };
+    const toSend = items.filter((i) => !state.done.has(i.identity));
+    for (let start = 0; start < toSend.length; start += sbCreationRecovery.ITEM_BATCH) {
+      const batch = toSend.slice(start, start + sbCreationRecovery.ITEM_BATCH);
+      const sent = await attempt(step, () => sendSBTargetingItems(kind, batch.map((i) => i.build(ids)), profileId, getAccount, checkConfigAds));
+      if (!sent.ok) {
+        for (const item of batch) {
+          if (sent.outcome === "ambiguous") { state.pending.add(item.identity); report.unconfirmed.push(describe(item, { message: sent.message })); }
+          else report.failed.push(describe(item, { message: sent.message }));
+        }
+        for (const item of toSend.slice(start + batch.length)) report.notSent.push(describe(item));
+        break;
+      }
+      sent.value.forEach((result, n) => {
+        const item = batch[n];
+        if (result.status === "succeeded") { state.done.add(item.identity); report.succeeded.push(describe(item, { id: result.id })); }
+        else if (result.status === "failed") report.failed.push(describe(item, { code: result.code, message: result.message }));
+        else { state.pending.add(item.identity); report.unconfirmed.push(describe(item, { message: result.message })); }
+      });
+    }
+    if (items.every((i) => state.done.has(i.identity))) {
+      progress.completedSteps.add(step);
+      continue;
+    }
+    const outcome = report.unconfirmed.length ? "ambiguous" : "rejected";
+    const summary = [
+      `${report.succeeded.length + report.alreadyCreated.length} of ${items.length} ${step} item(s) created`,
+      report.failed.length ? `${report.failed.length} rejected (${[...new Set(report.failed.map((f) => f.message))].join("; ")})` : "",
+      report.unconfirmed.length ? `${report.unconfirmed.length} unconfirmed` : "",
+      report.notSent.length ? `${report.notSent.length} not sent` : "",
+    ].filter(Boolean).join(", ");
+    return fail(step, outcome, `${summary}. Steps completed before this one: ${doneSoFar().join(", ")}.`, {
+      details: { items: report },
+      ...(outcome === "ambiguous" ? { nextAction: sbCreationRecovery.NEXT_ACTION.ambiguous_unverifiable } : {}),
+    });
   }
 
   return res.status(200).send({
