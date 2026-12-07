@@ -1,0 +1,67 @@
+/**
+ * Offline output comparison for ADS-02: a v3 report file against a v1 report file for the same
+ * flow, profile and dates. Reads two local GZIP_JSON (or plain JSON) files; calls nothing and
+ * writes nothing except the report file. Download the two reports with your usual tooling first.
+ *
+ * Usage:
+ *   node scripts/reporting-v1-compare.js --flow sp-campaigns --account seller --v3 v3.json.gz --v1 v1.json.gz [--out compare.json]
+ *   node scripts/reporting-v1-compare.js --list            (flows and what each still needs)
+ *
+ * Refuses to run while any column the importer reads has no verified v1 field
+ * (api-server/helper/reportingV1Definitions.js). Exit code: 0 = pass, 2 = differences, 1 = error.
+ */
+const fs = require("node:fs");
+const zlib = require("node:zlib");
+const { FLOWS, consumedColumns, dropOnV1, readyForV1, V1_FIELDS } = require("../api-server/helper/reportingV1Definitions");
+const { toImporterRows, compareReportRows } = require("../api-server/services/adsReportingV1.service");
+
+const arg = (name, fallback = null) => {
+    const index = process.argv.indexOf(`--${name}`);
+    return index > -1 && process.argv[index + 1] && !process.argv[index + 1].startsWith("--") ? process.argv[index + 1] : fallback;
+};
+const load = (file) => {
+    const raw = fs.readFileSync(file);
+    const text = raw[0] === 0x1f && raw[1] === 0x8b ? zlib.gunzipSync(raw).toString("utf8") : raw.toString("utf8");
+    const rows = JSON.parse(text);
+    if (!Array.isArray(rows)) throw new Error(`${file} is not a JSON array of rows`);
+    return rows;
+};
+const KEY_COLUMNS = ["date", "campaignId", "adGroupId", "adId", "keywordId", "targetingId", "searchTerm", "placementClassification", "targeting"];
+
+function main() {
+    const account = arg("account", "seller");
+    if (process.argv.includes("--list")) {
+        for (const flow of FLOWS) {
+            const { ready, missing } = readyForV1(flow, account);
+            console.log(`${flow.id.padEnd(22)} ${flow.reportTypeId.padEnd(20)} ${ready ? "READY" : `PENDING: no verified v1 field for ${missing.length} columns`}`
+                + `  drop on v1: ${dropOnV1(flow).join(", ") || "-"}`);
+        }
+        return;
+    }
+    const flow = FLOWS.find((f) => f.id === arg("flow"));
+    if (!flow || !arg("v3") || !arg("v1")) throw new Error("Give --flow <id> --v3 <file> --v1 <file> [--account seller|vendor], or --list");
+    const { ready, missing } = readyForV1(flow, account);
+    if (!ready) {
+        console.log(`${flow.id}: PENDING. No verified v1 field for: ${missing.join(", ")}`);
+        process.exitCode = 2;
+        return;
+    }
+    const columns = consumedColumns(flow, account);
+    const fieldMap = Object.fromEntries(columns.map((c) => [c, V1_FIELDS[c]]));
+    const v3Rows = load(arg("v3"));
+    const v1Rows = toImporterRows(load(arg("v1")), fieldMap);
+    const keyColumns = KEY_COLUMNS.filter((c) => columns.includes(c));
+    const result = compareReportRows(v3Rows, v1Rows, { keyColumns, columns });
+    console.log(`${flow.id}: ${result.status.toUpperCase()}  v3 ${result.v3Rows}  v1 ${result.v1Rows}  matched ${result.matched}  v3-only ${result.v3Only}  v1-only ${result.v1Only}`
+        + (Object.keys(result.columnDiffs).length ? `  column diffs ${JSON.stringify(result.columnDiffs)}` : ""));
+    // Examples carry entity IDs: keep the output file local.
+    fs.writeFileSync(arg("out", `reporting-v1-compare-${flow.id}.json`), JSON.stringify({ flow: flow.id, account, ...result }, null, 2));
+    process.exitCode = result.passed ? 0 : 2;
+}
+
+try {
+    main();
+} catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+}

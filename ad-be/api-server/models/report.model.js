@@ -43,6 +43,11 @@ const reportsSchema = new mongoose.Schema(
     failedAt: { type: Date },
     completedAt: { type: Date },
     cronHistoryId: { type: mongoose.Schema.Types.ObjectId, ref: "cronJobHistory" },
+    // Which Amazon Ads reporting API created this report: "v3" (/reporting/reports) or "v1"
+    // (/adsApi/v1/create/reports). Absent on every report created before the field existed and on
+    // every current Ads writer, which all use v3, so absent means v3 and those jobs are polled and
+    // downloaded through v3 until they finish. Not used for Seller (SP-API) reports.
+    adsReportingApi: { type: String, enum: ["v3", "v1"] },
   },
   { timestamps: true }
 );
