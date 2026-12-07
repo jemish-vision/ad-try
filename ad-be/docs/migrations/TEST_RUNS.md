@@ -1,6 +1,6 @@
 # Amazon API migration: test runs and live-check list
 
-Rounds 2 and 3, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is staged, not committed or pushed. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
+Rounds 2 and 3, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
 
 Runtime: Node `v22.23.5`, `node:test`. Commands run from `ad-be/`.
 
@@ -61,7 +61,7 @@ The first command is `npm test`, which `predeploy` also runs. It is the deployme
 | Baseline `928bc56` (before the migration work) | 669 tests, 658 pass, 5 fail, 6 cancelled | did not finish in 600 s (`not ok 79` Redis auth primitives, `not ok 80` distributed concurrency) | 1 fail |
 | Pre-round `dd18d98` (round 1, as pushed) | 707 tests, 696 pass, 5 fail, 6 cancelled | did not finish in 600 s (same two failures) | 1 fail |
 | Round 2 (`c1df7a0`) | 737 tests, 726 pass, 5 fail, 6 cancelled | did not finish in 600 s (same two failures) | 1 fail |
-| Round 3 (staged) | **750 tests, 739 pass, 5 fail, 6 cancelled** | did not finish in 600 s (same two failures) | 1 fail |
+| Round 3 (`98f9709`) | **750 tests, 739 pass, 5 fail, 6 cancelled** | did not finish in 600 s (same two failures) | 1 fail |
 
 The 5 failing files are the same in all three trees:
 

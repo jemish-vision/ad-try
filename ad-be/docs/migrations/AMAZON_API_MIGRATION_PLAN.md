@@ -129,7 +129,7 @@ Notes for when this work is picked up again:
 
 ## 7. Implementation status
 
-Four separate states per operation. **Implementation**: code on branch `claude/stoic-pascal-u5t9s3` (round 2 is commit `c1df7a0`; round 3 is staged, not committed or pushed). **Fixture**: what unit tests with mocked Amazon responses prove (`node --test`; "mutation-checked" means the guard was reverted and the test was seen to fail). **Live**: read-only checks against real Amazon accounts, run by the reviewer. **Production**: what production runs today. An adapter that exists is not a completed migration: nothing below is complete until its live check passes and it is released.
+Four separate states per operation. **Implementation**: code on branch `claude/stoic-pascal-u5t9s3` (round 2 is commit `c1df7a0`; round 3 is commit `98f9709`). **Fixture**: what unit tests with mocked Amazon responses prove (`node --test`; "mutation-checked" means the guard was reverted and the test was seen to fail). **Live**: read-only checks against real Amazon accounts, run by the reviewer. **Production**: what production runs today. An adapter that exists is not a completed migration: nothing below is complete until its live check passes and it is released.
 
 | ID | Implementation | Fixture | Live | Production | Rollback / fallback |
 |---|---|---|---|---|---|
