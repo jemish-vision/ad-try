@@ -1,8 +1,47 @@
 # Amazon API migration: test runs and live-check list
 
-Rounds 2–10, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is commit `6aab6a6`; round 8 is commit `891cf11`; round 9 is commit `c834a17`; round 10 is the next commit on this branch. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
+Rounds 2–11, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is commit `6aab6a6`; round 8 is commit `891cf11`; round 9 is commit `c834a17`; round 10 is commit `7dae81e`; round 11 is commits `6dffaaf`, `942a0f5`, `82dc6e1`, `6a386d5` and the docs commit after them. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
 
 Runtime: Node `v22.23.5`, `node:test`. Commands run from `ad-be/`.
+
+## 000000. Round 11 (Unified reads, Reporting v1, Finance diagnostics, SB release handoff)
+
+Everything below ran locally against mocks and synthetic fixtures. No MongoDB, no Amazon call, no deploy. Release switches unchanged: `UNIFIED_ADS_READS` empty, `ADS_REPORTING_V1_FLOWS` empty (and refused for every flow), Finance writer on v0, Marketing Stream untouched.
+
+**Focused command (round 11 set):**
+
+```bash
+node --test test/unit/sbManualCollection.test.js test/unit/sbCreateWorkflow.test.js test/unit/sbCreateOperationIndexes.test.js test/unit/financeTransactions.test.js test/unit/financeTransactionsDiagnostics.test.js test/unit/financeV2024Adapter.test.js test/unit/financeWriterSource.test.js test/unit/unifiedAdsRead.test.js test/unit/unifiedReadSwitch.test.js test/unit/adsReportingV1.test.js test/unit/adsReportRouter.test.js test/unit/adsReportImport.test.js test/unit/historicalAdsReportPhase.test.js test/unit/catalogItems.test.js test/unit/feesEstimateBatch.test.js test/targetingReport.polling.test.js test/sbCampaign.requestReuse.test.js test/periodicReportSync.polling.test.js
+```
+
+Result: **300 tests, 300 pass, 0 fail, 0 cancelled.**
+
+| Workstream | Test files (tests) | Mutations caught |
+|---|---|---|
+| ADS-05 Unified reads | `unifiedAdsRead` (28, was 16), `unifiedReadSwitch` (12, was 9) | 19 of 19 |
+| ADS-02 Reporting v1 | `adsReportingV1` (19), `adsReportRouter` (12, new), `adsReportImport` (8, +3), `historicalAdsReportPhase` (28), root writer tests `targetingReport.polling` (17), `sbCampaign.requestReuse` (17), `periodicReportSync.polling` (39) | 20 of 20 |
+| SP-02 Finance | `financeTransactions` (21, unchanged), `financeTransactionsDiagnostics` (7, new), `financeV2024Adapter` (9, new), `financeWriterSource` (2, new) | 30 of 30 |
+| ADS-01 SB release | `sbCreateOperationIndexes` (10, new), `sbCreateWorkflow` (53), `sbManualCollection` (7) | 8 of 8 |
+
+**ADS-05 Unified reads** (reviewer's live parity findings):
+
+- **SB ad groups page size:** Unified pages follow each product's spec (SB/SD 100, SP 1000), in the sync and in the parity script, which now uses the runtime query. Tests: 250 records over 3 pages through parity, 205 through the sync pager against a fake that refuses more than 100, and a source check that the script has no second query.
+- **SP campaigns:** 0 % placement entries on either side are equivalent (the sync drops them, and both readers of stored placements treat 0 % and missing alike); they are counted in `normalized`, not hidden. Non-zero differences fail. `shopperCohortBidding` (audience adjustments, read by the SP sync) is now compared; Unified does not map it. Start and end dates are kept as written (`YYYY-MM-DD`, what sync stores today); a difference fails with evidence: the raw Unified value, the profile time zone and whether the date in that zone matches legacy.
+- **SP ad groups `defaultBid`:** neither the legacy SP v3 schema nor the Unified one states a precision (both doubles). One rule, `bidAtMinorUnit`: round half-up to the currency's ISO 4217 minor unit. `26.86`/`26.864` and `5.14`/`5.13999` are equivalent (counted); `26.86`/`26.87`, `26.86`/`26.866` and a missing currency fail. The rule is an assumption until the reviewer's rerun confirms it.
+- **SD product ads:** one eligibility rule for sync and parity (a test asserts identical results). Kept: `COMPONENT` with exactly one product (`responsiveEcommerceSettings` or `productVideoSettings`) and an ASIN. Flagged, never stored, failing parity: a SKU without an ASIN, no product, several products, an unknown product ID type, any other ad type. A seller record keeps both SKU and ASIN. `SD.ads` moved to `NOT_ELIGIBLE` until the live rerun passes.
+- **SP product ads:** mapping unchanged; the sync now applies the same `PRODUCT_AD` filter the passing parity run used.
+
+**ADS-02 Reporting v1:** routing in `adsReportRouter.service.js` for all 16 writers (create by switch and mapping, retrieve and import by the record's provider, retry around both). With the switch empty, 160 side-by-side writer scenarios (16 writers × seller/vendor × submit and polls at PENDING, PROCESSING, FAILED, COMPLETED) sent the same requests, saved the same records and made the same import calls as before, over 3 runs, and a test asserts no v1 call by default. No v1 field is verified (the documentation pages render client-side; the spec has no field catalogue), so every flow stays on v3. Mapping and gap table: [REPORTING_V1_MAPPING.md](REPORTING_V1_MAPPING.md).
+
+**SP-02 Finance:** diagnostics for v2024-only orders by status, type, posting and release window and reason; a range reconciliation that counts a transaction once across a status transition; `ProductAdsPayment` as an opt-in candidate; adjustments listed and still unresolved; a v2024 → v0 adapter with Profit Analysis totals and a writer-source gate. `transactions.controller.js` is byte-identical. Likely causes of the v2024-only orders, from the definition only (not confirmed live): deferred money that v0 publishes only at release; DEFERRED_RELEASED records that keep their original posting window while v0 posts at release; released-only records whose deferred original is in another window, or posting-date differences at a day boundary. Reference: [FINANCE_V2024.md](FINANCE_V2024.md).
+
+**ADS-01 SB release handoff:** the store accepted only indexes it created itself, so an app user without `createIndex` got `503` on every request even with operator-created indexes. It now reads the indexes back and continues only if both exist with the exact options. New operator script `scripts/sb-create-operations-indexes.js` (read-only check by default, `--apply` creates only what is missing and never drops or changes a conflicting index). Procedure: [SB_CREATE_API.md](SB_CREATE_API.md#deployment-requirement).
+
+Deployment suite (`npm test` command in section 2): **863 tests, 852 pass, 5 fail, 6 cancelled** (round 10: 805; the 58 new tests all pass). The 5 failing files and 6 cancelled tests are the same as the pre-migration baseline `928bc56`, and they remain a deployment gate (fix or waiver). The root suite (`test/*.test.js`) needs Redis and was not run as a whole; the three root writer tests changed in this round were run individually (above).
+
+`node --check` on every changed file: clean. `git diff --check` / `--cached --check`: no output. Practice Orders and Practice Finance: not in this environment.
+
+**Found, not changed:** `scripts/downloadReport.js` (tracked since before this migration) contains a hard-coded SP-API access token. It should be removed and the credential rotated by its owner.
 
 ## 00000. Round 10 (live finding: placement defaults in the readback)
 
@@ -343,6 +382,14 @@ Read-only throughout. Use a read-only Mongo user, keep outputs redacted (the def
 
 ### 4.2 Unified reads (ADS-05/06/07)
 
+**Round 11 reruns** (in addition to the ones below):
+
+- **Page size:** SB ad groups (and SB/SD campaigns, ad groups and ads) on an account with more than 100 records: no 400, IDs agree, `onlyByState.ARCHIVED` equal on both sides.
+- **SP campaigns:** report `normalized.placementBidding` (expected: only 0 % entries); `fieldDiffs.startDate`/`endDate` with `diagnostics.startDate`/`endDate` by kind, on a US profile and a non-US one if available; `fieldDiffs.shopperCohortBidding`.
+- **SP ad groups:** `fieldDiffs.defaultBid` 0; report `normalized.defaultBid` with a few redacted examples and the currency.
+- **SD ads:** on a seller and a vendor profile, `unmapped` by reason (especially `ASIN_NOT_DERIVABLE` and `NO_ADVERTISED_PRODUCT`), `legacyOnly` and `onlyByState`; once with `--raw-ids` locally (deleted afterwards) to note the creative settings key and whether `resolvedProductId` is present. `SD.ads` stays `NOT_ELIGIBLE` until this passes.
+- **SP ads:** still passes; `outOfSlice.unified` counts `COMPONENT` ads.
+
 ```bash
 node scripts/unified-ads-read-parity.js --config <configId> --profile <profileId> --out unified-parity.json
 ```
@@ -371,6 +418,18 @@ node scripts/unified-ads-read-parity.js --config <configId> --profile <profileId
 
 ### 4.3 SP-02 Finance (comparison only; the writer stays on v0)
 
+**Round 11 checks** (in addition to the ones below):
+
+1. **Range run:** 21 or more consecutive closed days ending at least 3 days ago. Per day record `v2024OnlyDiagnostics.byCause`, `ordersByStatusSet` and `byDeferralReason`; for the range record `range.summary.byStatus`, `v2024OnlyResolvedAcrossWindows.byShiftDays`, `unresolvedAtRangeEdge` and `transactions.conserved` (must be true).
+2. **Re-run after maturity:** re-run one past window after its deferrals mature. Record whether the same `transactionId` moves from `DEFERRED` to `DEFERRED_RELEASED` in place, whether `postedDate` changes, and whether a separate `RELEASED` record with `DEFERRED_TRANSACTION_ID` appears and carries the money again.
+3. **`ProductAdsPayment`:** the US window with ad charges under `{ "advertising": { "v2024Types": ["ProductAdsPayment"], "candidate": true } }`. Record `candidateVerification` (counts, sign tallies, `maxDifferenceSeconds`, whether `INVOICE_ID` is present). Promote only on `accepted`.
+4. **Adjustments:** record `adjustmentClassification` with the `sameAmountV2024` hints per `AdjustmentType`.
+5. **India TCS/TDS:** record `itemIdentity.matchedAs` and the item `breakdownInventory` paths; build an adapter map and re-run with `--adapter-map` until `adapter.unresolvedByReason` is empty.
+6. **Easy Ship:** the v2024 type and breakdown carrying `MFNPostageFee`, and a source for return-fee labels.
+7. **SAFE-T:** claim currency and reimbursement posting date from a Seller Central export.
+8. **By-order:** `relatedIdentifierName=ORDER_ID` for a recent order and one older than 180 days; the filter is honoured and no date is needed.
+9. **Profit Analysis:** `profitAnalysisTotals` of the v0 rows and the adapted rows for the same windows (needs `buildBulkOps` exported from the writer; see the plan's SP-02 gates).
+
 ```bash
 node scripts/finance-transactions-compare.js --config <configId> --profile <profileId> --from <YYYY-MM-DD> --to <YYYY-MM-DD> --out finance-compare.json
 ```
@@ -397,7 +456,8 @@ node scripts/finance-transactions-compare.js --config <configId> --profile <prof
 node scripts/reporting-v1-compare.js --list
 ```
 
-- **Prerequisite:** Amazon's v1 field catalogue, read and recorded in `V1_FIELDS`. Until then `readyForV1()` is false for all 16 flows, and `ADS_REPORTING_V1_FLOWS` cannot move any flow.
+- **Prerequisite:** Amazon's v1 field catalogue, read and recorded in `V1_FIELDS`/`V1_FLOW_FIELDS` with documentation sources, and every requirement in `V1_RESOLVED`. Until then `readyForV1()` is false for all 16 flows, and `ADS_REPORTING_V1_FLOWS` cannot move any flow.
+- **Round 11 checks before the first flow** (detail in [REPORTING_V1_MAPPING.md](REPORTING_V1_MAPPING.md) section 7): the v1 ID type for campaign, ad group, ad and target and its equality with v3 (one ID above 2^53 if available); whether a COMPLETED report with no rows has empty `completedReportParts` (today refused and retried); whether `ReportPart.sizeInBytes` is the compressed size; whether `DELETED` or other out-of-enum statuses occur (today recorded FAILED); whether `warnings` appear on the chosen fields; whether the app's ads token is accepted for the chosen account ID with no scope header.
 - **Then, per flow:**
   - accounts: one seller (7-day attribution) and one vendor (14-day)
   - three completed days, at least 3 days old
