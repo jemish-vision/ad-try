@@ -12,6 +12,7 @@
  * create() with a unique opKey), so they hold across processes. Model: models/sbCreateOperation.model.js.
  */
 const crypto = require("crypto");
+const { verifyIndexes } = require("./sbCreateOperation.indexes");
 
 const LEASE_MS = 2 * 60 * 1000;
 
@@ -44,13 +45,27 @@ function createOperationStore(model, { now = () => Date.now(), leaseMs = LEASE_M
     }
 
     // autoIndex is off for the app connection, and the unique opKey index is what stops two first requests from
-    // both creating a record. So it is created once, lazily, and nothing is claimed until it exists: a failure
-    // here is a store error (503), never a silent fallback.
+    // both creating a record. So it is created once, lazily, and nothing is claimed until it exists. If the app
+    // user may not create indexes (the operator provisioned them, see scripts/sb-create-operations-indexes.js),
+    // the indexes are read back instead: both must exist with the exact options. Otherwise it is a store error
+    // (503), never a silent fallback.
     let indexesReady = null;
+    async function createOrVerifyIndexes() {
+        if (typeof model.createIndexes !== "function") return;
+        try {
+            await model.createIndexes();
+        } catch (error) {
+            if (typeof model.collection?.listIndexes !== "function") throw error;
+            const report = await verifyIndexes(model.collection);
+            if (!report.ok) {
+                error.indexReport = report;
+                throw error;
+            }
+        }
+    }
     function ensureIndexes() {
         if (!indexesReady) {
-            indexesReady = Promise.resolve(typeof model.createIndexes === "function" ? model.createIndexes() : undefined)
-                .catch((error) => { indexesReady = null; throw error; });
+            indexesReady = createOrVerifyIndexes().catch((error) => { indexesReady = null; throw error; });
         }
         return indexesReady;
     }

@@ -155,12 +155,36 @@ When a write is pending the body also has `pending: { step, pendingWriteId, item
 
 ## Deployment requirement
 
-The collection `sbcreateoperations` needs its unique index on `opKey` (the duplicate guard for concurrent first requests) and the TTL index on `createdAt`. Mongoose builds them on startup when `autoIndex` is on; if it is off in production, create them before enabling the endpoint:
+The collection `sbcreateoperations` needs two indexes, defined once in `api-server/helpers/sbCreateOperation.indexes.js` (a test checks them against the model):
 
-```js
-db.sbcreateoperations.createIndex({ opKey: 1 }, { unique: true })
-db.sbcreateoperations.createIndex({ createdAt: 1 }, { expireAfterSeconds: 7776000 })
-```
+| Index | Options | Why |
+|---|---|---|
+| `{ opKey: 1 }` | `unique: true`, not partial or sparse | The duplicate guard: of two first requests for the same create, only one can insert the record and write to Amazon. |
+| `{ createdAt: 1 }` | `expireAfterSeconds: 7776000` (90 days) | Records expire; a later request with the same name starts fresh and stops on the existing campaign name. |
+
+**How the app gets them.** `autoIndex` is off for the app connection. On the first create request in each process, the store calls `createIndexes()`. If that fails (for example because the app user may not create indexes), it reads the indexes back with `listIndexes` and continues only if both exist with exactly these options. Otherwise the request gets `503 store_unavailable`, and nothing is claimed or sent to Amazon. So the endpoint is safe without the indexes, but unusable.
+
+**Operator procedure, once per environment, before the release:**
+
+1. Check (read-only; needs `listIndexes` on the app database):
+
+   ```bash
+   SB_OPERATIONS_MONGO_URI='<app database URI>' node scripts/sb-create-operations-indexes.js
+   ```
+
+   The script prints a JSON report with `present`, `missing` and `conflicting`, and never prints the URI. Exit code `0` means both indexes are in place. `1` means something is missing or conflicting. `2` means the check could not run (no URI, malformed URI, cannot connect). A collection that does not exist yet is reported as both indexes missing.
+2. If it reports `missing`, either leave it to the app (when the app user has `createIndex` on the collection) or create them with a user that has `createIndex`:
+
+   ```bash
+   SB_OPERATIONS_MONGO_URI='<app database URI, user with createIndex>' node scripts/sb-create-operations-indexes.js --apply
+   ```
+
+   `--apply` creates only the missing indexes, with the options above, and reports `created` and `errors`. The equivalent shell commands are `db.sbcreateoperations.createIndex({ opKey: 1 }, { unique: true })` and `db.sbcreateoperations.createIndex({ createdAt: 1 }, { expireAfterSeconds: 7776000 })`.
+3. If it reports `conflicting` (an index on `opKey` that is not unique, or is partial or sparse; or an index on `createdAt` with another TTL or none), the script creates nothing and drops nothing. The operator decides: drop the conflicting index and rerun with `--apply`. Do not release with a conflict: the store refuses to claim, and every create returns 503.
+4. If `--apply` fails on the `opKey` index with `E11000`, records with the same `opKey` already exist. That can happen only if the endpoint ran without the index. Resolve the duplicates first (each one is a separate create attempt, so check them against Amazon), then rerun.
+5. Rerun step 1 and keep the exit code `0` report with the release evidence.
+
+Tests: `test/unit/sbCreateOperationIndexes.test.js` (in-memory collection doubles; no MongoDB).
 
 ## Known limits
 
