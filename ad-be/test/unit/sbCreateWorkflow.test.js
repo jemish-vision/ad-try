@@ -119,7 +119,14 @@ function fakeAccount({ latency = 0 } = {}) {
         if (!handler) throw new Error(`unexpected call ${p}`);
         if (latency) await new Promise((r) => setTimeout(r, latency));
         const hook = hooks[p]?.shift();
-        return hook ? hook(req, () => handler(req)) : handler(req);
+        const res = await (hook ? hook(req, () => handler(req)) : handler(req));
+        // A hook may answer with the raw JSON text Amazon would send; it goes through the request's
+        // transformResponse, as axios does (default: plain JSON.parse).
+        if (res && typeof res.raw === "string") {
+            const transforms = Array.isArray(raw.transformResponse) ? raw.transformResponse : [JSON.parse];
+            return { status: res.status, data: JSON.parse(JSON.stringify(transforms.reduce((d, f) => f(d), res.raw))) };
+        }
+        return res;
     }
     const paths = () => calls.map((c) => c.url.replace("https://ads.example", ""));
     return { db, hooks, hide, calls, axios, paths, sent: (p) => paths().filter((x) => x === p).length, writes: () => paths().filter((p) => WRITE_PATHS.includes(p)).length };
@@ -831,4 +838,132 @@ test("the sent-body comparison: sets for scalar lists, order-free objects, Amazo
     assert.deepEqual(compareSent(sent, { name: "A", extra: 1, creative: { brandLogoAssetId: "L", asins: ["2", "1"], subpages: [{ asin: "2", url: "u", pageTitle: "t" }, { asin: "1", url: "u" }] } }), { differs: [], missing: [] });
     assert.deepEqual(compareSent(sent, { name: "A", creative: { brandLogoAssetID: "L", asins: ["1"], subpages: [{ asin: "1", url: "u" }, { asin: "2", url: "v" }] } }).differs, ["creative.asins", "creative.subpages[1]"]);
     assert.deepEqual(compareSent(sent, { name: "A", creative: { asins: ["1", "2"], subpages: [{ asin: "1" }, { asin: "2", url: "u" }] } }).missing, ["creative.brandLogoAssetID", "creative.subpages[0].url"]);
+});
+
+// ---- round 8: IDs as exact text -------------------------------------------------------------------------
+
+const BIG = "9007199254740993"; // 2^53 + 1: as a JavaScript number it becomes 9007199254740992
+const BIG_NEIGHBOUR = "9007199254740992";
+const ids = require("../../api-server/helpers/amazonId.helper");
+const followOnWrites = (env) => ["/sb/v4/adGroups", "/sb/v4/ads/manualCollection", ...TARGETING_PATHS].reduce((n, p) => n + env.account.sent(p), 0);
+
+// An operation whose ad group has ID 2^53+1 (sent by Amazon as a JSON string, as the v4 spec types it) and whose
+// Manual Collection ad write is pending.
+async function pendingAdUnderBigAdGroup() {
+    const env = setup();
+    env.account.hooks["/sb/v4/adGroups"] = [async (req, apply) => {
+        await apply();
+        env.db.adGroups[0].adGroupId = BIG;
+        return { status: 207, raw: `{"adGroups":{"success":[{"index":0,"adGroupId":"${BIG}"}],"error":[]}}` };
+    }];
+    env.account.hooks["/sb/v4/ads/manualCollection"] = [async () => { throw timeout(); }];
+    const first = await env.run(request());
+    assert.deepEqual([first.statusCode, first.body.confirmed.adGroupId, first.body.pending.step], [202, BIG, "ad"]);
+    return env;
+}
+const listedRaw = (env, adGroupIdLiteral, adIdLiteral = '"9901"') => `{"ads":[{"adId":${adIdLiteral},"adGroupId":${adGroupIdLiteral},"campaignId":"${env.db.campaigns[0].campaignId}","name":"Kitchen collection","state":"ENABLED","landingPage":{"pageType":"PRODUCT_LIST"},"creative":{"type":"MANUAL_COLLECTION","brandName":"Acme","brandLogoAssetID":"amzn1.assetlibrary.asset1.logo","asins":${JSON.stringify(ASINS)},"title":"Acme kitchen picks"}}]}`;
+
+test("regression: an ad under the adjacent large ad group ID is never adopted; zero follow-on writes", async () => {
+    for (const [label, answer, status] of [
+        ["number literal 2^53 in the JSON (kept exact: another ad group)", (env) => ({ status: 200, raw: listedRaw(env, BIG_NEIGHBOUR) }), 409],
+        ["string \"2^53\" (another ad group)", (env) => ({ status: 200, data: { ads: [listedAd(env, { adGroupId: BIG_NEIGHBOUR })] } }), 409],
+        ["an already-rounded JavaScript number (not an ID)", (env) => ({ status: 200, data: { ads: [listedAd(env, { adGroupId: Number(BIG_NEIGHBOUR) })] } }), 202],
+        ["the same ID as a JavaScript number, rounded (not an ID)", (env) => ({ status: 200, data: { ads: [listedAd(env, { adGroupId: Number(BIG) })] } }), 202],
+    ]) {
+        const env = await pendingAdUnderBigAdGroup();
+        const writes = followOnWrites(env);
+        env.account.hooks["/sb/v4/ads/list"] = [async () => answer(env)];
+        const res = await env.run(request());
+        assert.equal(res.statusCode, status, `${label}: ${JSON.stringify(res.body)}`);
+        assert.deepEqual([res.body.pending?.step, res.body.confirmed.adId], ["ad", undefined], label);
+        if (status === 409) assert.deepEqual(res.body.details.differs, ["adGroupId"], label);
+        else assert.ok(res.body.details.missingEvidence.includes("adGroupId"), label);
+        assert.equal(followOnWrites(env), writes, `${label}: zero follow-on writes`);
+    }
+    // Control: the right ad group ID as a JSON number literal is kept exact and matches.
+    const env = await pendingAdUnderBigAdGroup();
+    env.account.hooks["/sb/v4/ads/list"] = [async () => ({ status: 200, raw: listedRaw(env, BIG) })];
+    const ok = await env.run(request());
+    assert.deepEqual([ok.statusCode, ok.body.adGroupId, ok.body.adId, ok.body.reconciled], [200, BIG, "9901", ["ad"]]);
+});
+
+test("regression: zero is not an ID in either form: lookups, parents and create results stay pending with zero follow-on writes", async () => {
+    for (const adId of ["0", 0]) {
+        const env = await pendingManualCollection();
+        env.db.ads.push(listedAd(env, { adId }));
+        const res = await env.run(request());
+        assert.deepEqual([res.statusCode, res.body.outcome, res.body.confirmed.adId, targetingWrites(env)], [202, "pending", undefined, 0], `adId ${JSON.stringify(adId)}`);
+        assert.ok(res.body.details.missingEvidence.includes("adId"));
+    }
+    for (const adGroupId of ["0", 0]) {
+        const env = await pendingManualCollection();
+        env.db.ads.push(listedAd(env, { adGroupId }));
+        env.account.hooks["/sb/v4/ads/list"] = [async () => ({ status: 200, data: { ads: [listedAd(env, { adGroupId })] } })];
+        const res = await env.run(request());
+        assert.deepEqual([res.statusCode, targetingWrites(env)], [202, 0], `adGroupId ${JSON.stringify(adGroupId)}`);
+        assert.ok(res.body.details.missingEvidence.includes("adGroupId"));
+    }
+    for (const [path, body, next] of [
+        ["/sb/v4/campaigns", (v) => ({ campaigns: { success: [{ index: 0, campaignId: v }], error: [] } }), "/sb/v4/adGroups"],
+        ["/sb/v4/adGroups", (v) => ({ adGroups: { success: [{ index: 0, adGroupId: v }], error: [] } }), "/sb/v4/ads/manualCollection"],
+        ["/sb/v4/ads/manualCollection", (v) => ({ ads: { success: [{ index: 0, adId: v }], error: [] } }), "/sb/keywords"],
+    ]) {
+        for (const v of ["0", 0]) {
+            const env = setup();
+            env.account.hooks[path] = [async () => ({ status: 207, data: body(v) })];
+            const res = await env.run(request());
+            assert.deepEqual([res.statusCode, res.body.outcome, env.account.sent(next), targetingWrites(env)], [202, "pending", 0, 0], `${path} ${JSON.stringify(v)}`);
+        }
+    }
+    for (const keywordId of ["0", 0]) {
+        const env = setup();
+        env.account.hooks["/sb/keywords"] = [async () => ({ status: 207, data: [{ keywordId, code: "SUCCESS" }] })];
+        const res = await env.run(request());
+        assert.deepEqual([res.statusCode, res.body.failedStep, env.account.sent("/sb/negativeKeywords")], [202, "targeting", 0], `keywordId ${JSON.stringify(keywordId)}`);
+    }
+});
+
+test("int64 IDs in create responses keep their exact digits end to end; an unsafe number without source text is not an ID", async () => {
+    const env = setup();
+    env.account.hooks["/sb/v4/campaigns"] = [async (req, apply) => {
+        await apply();
+        env.db.campaigns[0].campaignId = BIG;
+        return { status: 207, raw: `{"campaigns":{"success":[{"index":0,"campaignId":${BIG}}],"error":[]}}` }; // number literal
+    }];
+    env.account.hooks["/sb/keywords"] = [async (req, apply) => { await apply(); return { status: 207, raw: `[{"keywordId":${BIG},"code":"SUCCESS"}]` }; }];
+    const res = await env.run(request());
+    assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+    assert.equal(res.body.campaignId, BIG);
+    assert.equal(env.account.calls.find((c) => c.url.endsWith("/sb/v4/adGroups")).data.adGroups[0].campaignId, BIG, "the exact parent ID is sent on");
+    assert.equal(env.record().items.find((i) => i.step === "targeting").id, BIG);
+    // The same responses already parsed by a JSON.parse without source access: refused, not rounded.
+    assert.deepEqual(recovery.confirmedId({ campaigns: { success: [{ index: 0, campaignId: Number(BIG) }] } }, "campaigns", "campaignId").ok, false);
+    assert.deepEqual(recovery.parseItemResults("keywords", [{ keywordId: Number(BIG), code: "SUCCESS" }], 1)[0].status, "unconfirmed");
+});
+
+test("ID rules: exact positive decimal text, or a safe positive integer; compared as text", () => {
+    for (const v of ["1", "123", BIG, "9".repeat(30), 1, Number.MAX_SAFE_INTEGER]) assert.ok(ids.isId(v), JSON.stringify(v));
+    for (const v of ["0", 0, "00", "0123", "-1", -1, 1.5, "1.0", " 1", "1e3", "", "9".repeat(31), Number(BIG), 2 ** 53, NaN, Infinity, null, undefined, true, [1], {}]) {
+        assert.equal(ids.isId(v), false, JSON.stringify(v) ?? String(v));
+    }
+    assert.ok(ids.sameId("123", 123) && !ids.sameId(BIG, Number(BIG)) && !ids.sameId(BIG, BIG_NEIGHBOUR) && !ids.sameId("0", 0));
+    const parsed = ids.parseJsonExact(`{"a":${BIG},"b":12,"c":1.5,"d":"x","e":-${BIG}}`);
+    assert.deepEqual(parsed, { a: BIG, b: 12, c: 1.5, d: "x", e: `-${BIG}` });
+    assert.equal(ids.parseJsonExact("<html>bad gateway</html>"), "<html>bad gateway</html>");
+    const { compareSent } = require("../../api-server/helpers/sbCreateBodies.helper");
+    assert.deepEqual(compareSent({ adGroupId: BIG }, { adGroupId: Number(BIG_NEIGHBOUR) }), { differs: [], missing: ["adGroupId"] });
+    assert.deepEqual(compareSent({ adGroupId: BIG }, { adGroupId: BIG_NEIGHBOUR }).differs, ["adGroupId"]);
+    assert.deepEqual(compareSent({ adGroupId: "123" }, { adGroupId: 123 }), { differs: [], missing: [] });
+    assert.deepEqual(compareSent({ campaignId: "123" }, { campaignId: "0123" }).missing, ["campaignId"]);
+    assert.deepEqual(compareSent({ budget: BIG }, { budget: Number(BIG_NEIGHBOUR) }).differs, ["budget"], "non-ID numbers never round into a match");
+    assert.deepEqual(compareSent({ budget: 25 }, { budget: "25.00" }), { differs: [], missing: [] });
+});
+
+test("the 207 ad parser itself counts only valid ad IDs as created", () => {
+    for (const adId of ["0", 0, Number(BIG), "abc", "", null]) {
+        const r = mc.parseManualCollectionResponse({ ads: { success: [{ index: 0, adId }], error: [] } }, 1);
+        assert.deepEqual([r.ok, r.created.length, r.missing], [false, 0, [0]], JSON.stringify(adId));
+    }
+    const ok = mc.parseManualCollectionResponse({ ads: { success: [{ index: 0, adId: BIG }], error: [] } }, 1);
+    assert.deepEqual([ok.ok, ok.created[0].adId], [true, BIG]);
 });

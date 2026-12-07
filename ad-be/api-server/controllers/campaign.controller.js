@@ -5070,6 +5070,7 @@ const createSBCampaign = async (campaign, profileId, getAccount, checkConfigAds)
   const campaignBody = sbCreateBodies.buildCampaignBody(campaign); // the body recovery compares against
   const response = await axios({
     method: "POST",
+    transformResponse: [sbCreationRecovery.parseJsonExact], // int64 IDs keep their exact digits
     url: `${getAccount.amazonUrl}/sb/v4/campaigns`,
     headers: sbHeaders(profileId, checkConfigAds, "application/vnd.sbcampaignresource.v4+json"),
     data: { campaigns: [campaignBody] },
@@ -5081,6 +5082,7 @@ const createSBCampaign = async (campaign, profileId, getAccount, checkConfigAds)
 const createSBAdGroup = async ({ campaignId, name }, profileId, getAccount, checkConfigAds) => {
   const response = await axios({
     method: "POST",
+    transformResponse: [sbCreationRecovery.parseJsonExact], // int64 IDs keep their exact digits
     url: `${getAccount.amazonUrl}/sb/v4/adGroups`,
     headers: sbHeaders(profileId, checkConfigAds, "application/vnd.sbadgroupresource.v4+json"),
     data: { adGroups: [sbCreateBodies.buildAdGroupBody({ campaignId, name })] },
@@ -5093,6 +5095,7 @@ const findSBEntities = async (kind, query, profileId, getAccount, checkConfigAds
   const { path, media, key } = sbCreationRecovery.LIST[kind];
   const response = await axios({
     method: "POST",
+    transformResponse: [sbCreationRecovery.parseJsonExact], // int64 IDs keep their exact digits
     url: `${getAccount.amazonUrl}${path}`,
     headers: sbHeaders(profileId, checkConfigAds, media),
     data: sbCreationRecovery.listBody(kind, query),
@@ -5110,6 +5113,7 @@ const createSBAd = async ({ format, campaignId, adGroupId, body }, profileId, ge
   const { path, ad } = sbCreateBodies.buildAdBody({ format, adGroupId, creative, landingPageType, storePageUrl });
   const response = await axios({
     method: "POST",
+    transformResponse: [sbCreationRecovery.parseJsonExact], // int64 IDs keep their exact digits
     url: `${getAccount.amazonUrl}${path}`,
     headers: sbHeaders(profileId, checkConfigAds, sbManualCollection.MEDIA_TYPE),
     data: { ads: [ad] },
@@ -5131,6 +5135,7 @@ const sendSBTargetingItems = async (kind, payloads, profileId, getAccount, check
   const request = sbCreationRecovery.itemRequest(kind, payloads);
   const response = await axios({
     method: "POST",
+    transformResponse: [sbCreationRecovery.parseJsonExact], // int64 IDs keep their exact digits
     url: `${getAccount.amazonUrl}${request.path}`,
     headers: {
       "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,

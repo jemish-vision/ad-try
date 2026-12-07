@@ -204,7 +204,7 @@ function createRun({ opKey, owner, op, store, amazon, request, hashes, confirm, 
     function evidence(step, x) {
         if (!x || typeof x !== "object") return { result: "unknown", missing: ["resource"] };
         const missing = [];
-        if (!recovery.isId(x[ID_KEY[step]])) missing.push(ID_KEY[step]);
+        if (!recovery.isId(x[ID_KEY[step]])) missing.push(ID_KEY[step]); // 0, "0", unsafe numbers and non-digits are not IDs
         const actual = step === "ad" ? { ...x, landingPage: x.landingPage || bodies.field(x.creative, "landingPage") } : x;
         const cmp = bodies.compareSent(sentBody(step), actual);
         if (cmp.differs.length) return { result: "mismatch", differs: cmp.differs };
@@ -218,7 +218,7 @@ function createRun({ opKey, owner, op, store, amazon, request, hashes, confirm, 
         const candidates = list.map((x) => String(x?.[ID_KEY[step]]));
         if (list.length > 1) return { action: "conflict", candidates, reason: `Amazon has ${list.length} ${step}s with this name` };
         const e = evidence(step, list[0]);
-        if (e.result === "match") return { action: "adopt", id: String(list[0][ID_KEY[step]]) };
+        if (e.result === "match") return { action: "adopt", id: recovery.idString(list[0][ID_KEY[step]]) };
         if (e.result === "unknown") return { action: "hold", candidates, missing: e.missing };
         return { action: "conflict", candidates, differs: e.differs, reason: `Amazon's ${step} with this name differs in ${e.differs.join(", ")}` };
     }
@@ -228,8 +228,8 @@ function createRun({ opKey, owner, op, store, amazon, request, hashes, confirm, 
         const found = await lookup(step, byId(step));
         if (!found.ok) return fail(step, "lookup_failed", `Could not check the ${step} created earlier: ${found.message}`);
         const id = state.ids[ID_KEY[step]];
-        const parentOk = (x) => (step === "campaign" ? true : step === "adGroup" ? String(x.campaignId) === state.ids.campaignId : String(x.adGroupId) === state.ids.adGroupId);
-        if (!found.list.some((x) => String(x[ID_KEY[step]]) === id && parentOk(x))) {
+        const parentOk = (x) => (step === "campaign" ? true : step === "adGroup" ? recovery.sameId(x.campaignId, state.ids.campaignId) : recovery.sameId(x.adGroupId, state.ids.adGroupId));
+        if (!found.list.some((x) => recovery.sameId(x[ID_KEY[step]], id) && parentOk(x))) {
             return fail(step, "not_found", `The ${step} ${id} created by this request was not found in Amazon (or is archived).`);
         }
         return null;
@@ -291,7 +291,7 @@ function createRun({ opKey, owner, op, store, amazon, request, hashes, confirm, 
         if (!recovery.isId(result.id)) {
             return { response: await fail(step, "pending", `Amazon reported the ${step} as created but its ID (${JSON.stringify(result.id)}) is not a valid Amazon ID. It will be looked up before anything is sent again.`) };
         }
-        state.ids[ID_KEY[step]] = String(result.id);
+        state.ids[ID_KEY[step]] = recovery.idString(result.id);
         state.pendingWrite = null;
         return { id: result.id };
     }

@@ -9,6 +9,7 @@ Applies to `exports.createSBCampaigns` in `api-server/controllers/campaign.contr
 | `api-server/helpers/sbCreateOperation.store.js` + `api-server/models/sbCreateOperation.model.js` | The server-side operation record (MongoDB collection `sbcreateoperations`). |
 | `api-server/helpers/sbCreationRecovery.helper.js` | v4/v3 response parsing, error classification, targeting item requests. |
 | `api-server/helpers/sbManualCollection.helper.js` | Manual Collection creative rules and request body. |
+| `api-server/helpers/amazonId.helper.js` | Amazon entity IDs as exact text, and JSON parsing that keeps int64 IDs exact. |
 | `api-server/helpers/sbCreateBodies.helper.js` | The exact campaign, ad group and ad bodies the controller sends, and the comparison recovery uses against them. |
 
 In the frontend checkout that was reviewed (`ad-fe/src`), no caller of this endpoint was found. Callers outside it are unverified, so anything that calls this endpoint must be checked against the changes below.
@@ -84,7 +85,7 @@ Records expire 90 days after creation (TTL index).
     - every field of the body the controller sends (built by `sbCreateBodies.helper.js`, so the comparison cannot drift from the request), present and equal, except `state`: for a campaign that includes budget, dates, `bidding` and its placement adjustments, site restrictions, brand entity and portfolio; for an ad group its name and campaign; for an ad its name, ad group, every creative field sent (brand name, **brand logo asset and crop when sent**, ASINs, title, headline, subpages, video asset) and the landing page;
     - for an ad, also the confirmed campaign and `creative.type` (`MANUAL_COLLECTION`, `STORE_SPOTLIGHT` or `VIDEO`).
 
-    Lists of values are compared as sets, lists of objects (subpages, placement adjustments) element by element in any order, numbers numerically. Fields Amazon adds, or returns for something the request did not send, are not evidence either way.
+    IDs (`campaignId`, `adGroupId`, `adId`, `portfolioId`) are compared as exact text (see [IDs](#ids)): a returned ID that is not a valid ID is missing evidence, a valid other ID differs. Other numbers compare numerically only while both are exact, otherwise as text. Lists of values are compared as sets, lists of objects (subpages, placement adjustments) element by element in any order, numbers numerically. Fields Amazon adds, or returns for something the request did not send, are not evidence either way.
   - one result that lacks the ID or a field needed to tell → still `202 pending` with `details.missingEvidence`, nothing sent;
   - one result where a field differs (another logo, a Video ad with the same name and ASINs as a pending Manual Collection ad), or several results → `409 conflict` with `details.differs`, still pending;
   - lookup fails → still `202 pending`, nothing sent;
@@ -101,6 +102,14 @@ Records expire 90 days after creation (TTL index).
 - **Before the first create of a fresh operation:** a campaign with the same name in Amazon stops it with `409 conflict` (nothing created). An ad group or ad with the same name inside the confirmed parent goes through the same validator: adopted on a full match, `202` with `missingEvidence` when the lookup lacks the ID or a field (nothing created, nothing pending), `409` otherwise.
 - **IDs from a create** are used only when they are valid Amazon IDs; a 207 success with another value (for example `"undefined"`) is pending and looked up.
 - **Steps completed earlier** are checked to still exist in their confirmed parent; if not, `409 not_found` (never recreated).
+
+## IDs
+
+Every Amazon entity ID the endpoint reads (created, listed, per item) must be a **positive decimal string without leading zeros** (up to 30 digits), or a JavaScript number that is a **safe positive integer**; it is then kept as that exact text. Anything else is not an ID: `0` and `"0"`, `"0123"`, negatives, decimals, and numbers beyond 2^53-1, which have already lost digits when parsed (`9007199254740993` parses as `9007199254740992`).
+
+- **Responses** of every SB create and lookup call are parsed with `parseJsonExact`: an integer literal beyond 2^53-1 keeps its exact digits (as text). This needs JSON source-text access (Node 22+); without it, such a value stays an unsafe number and is refused as an ID instead of being rounded.
+- **Create results** without a valid ID are pending (looked up before anything is sent again); **per-item results** without a valid ID are unconfirmed.
+- **Lookups:** a candidate without a valid own ID, or with an invalid parent ID, is missing evidence (`202`); a valid different parent ID is a conflict (`409`). IDs are never converted to numbers for comparison.
 
 ## Responses
 

@@ -7,6 +7,18 @@
  * included, not a hand-picked list. Pure functions: no Amazon calls.
  */
 const mc = require("./sbManualCollection.helper");
+const { idString } = require("./amazonId.helper");
+
+/** Entity ID fields: compared as exact validated ID text, never as numbers. */
+const ID_FIELDS = new Set(["campaignId", "adGroupId", "adId", "portfolioId", "keywordId", "targetId"]);
+const DECIMAL = /^-?[0-9]+(\.[0-9]+)?$/;
+/** A number, or decimal text, as a number only while it is exact; null otherwise (then values compare as text). */
+function exactNumber(v) {
+    const n = typeof v === "number" ? v : (typeof v === "string" && DECIMAL.test(v) ? Number(v) : NaN);
+    if (!Number.isFinite(n)) return null;
+    if (Number.isInteger(n) && !Number.isSafeInteger(n)) return null;
+    return n;
+}
 
 /** POST /sb/v4/campaigns item, from the normalized campaign (sbCreateRequest.helper.js). */
 function buildCampaignBody(campaign) {
@@ -90,6 +102,12 @@ function field(obj, key) {
 function compareSent(sent, actual, path = "", out = { differs: [], missing: [] }) {
     if (absent(sent)) return out;
     if (absent(actual)) { out.missing.push(path); return out; }
+    if (ID_FIELDS.has(path.split(".").pop())) {
+        // A returned ID that is not a valid ID (0, "0", an unsafe number) is no evidence; a valid other ID differs.
+        if (idString(actual) === null) out.missing.push(path);
+        else if (idString(actual) !== idString(sent)) out.differs.push(path);
+        return out;
+    }
     if (Array.isArray(sent)) {
         if (!Array.isArray(actual)) { out.differs.push(path); return out; }
         if (sent.every((v) => !isPlain(v) && !Array.isArray(v))) {
@@ -115,9 +133,13 @@ function compareSent(sent, actual, path = "", out = { differs: [], missing: [] }
         for (const [k, v] of Object.entries(sent)) compareSent(v, field(actual, k), path ? `${path}.${k}` : k, out);
         return out;
     }
-    const equal = typeof sent === "number" || typeof actual === "number" ? Number(sent) === Number(actual) : String(sent) === String(actual);
+    // Numbers compare numerically only while both are exact; otherwise as text, so 9007199254740993 never equals 9007199254740992.
+    const a = exactNumber(sent);
+    const b = exactNumber(actual);
+    const numeric = (typeof sent === "number" || typeof actual === "number") && a !== null && b !== null;
+    const equal = numeric ? a === b : String(sent) === String(actual);
     if (!equal) out.differs.push(path);
     return out;
 }
 
-module.exports = { AD_PATH, buildCampaignBody, buildAdGroupBody, buildAdBody, compareSent, field };
+module.exports = { AD_PATH, ID_FIELDS, buildCampaignBody, buildAdGroupBody, buildAdBody, compareSent, field };

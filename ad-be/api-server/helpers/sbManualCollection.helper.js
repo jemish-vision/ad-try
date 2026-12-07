@@ -17,6 +17,7 @@
  * as a plain string without a length limit. Manual Collection has no custom image and no headline field.
  */
 
+const { idString } = require("./amazonId.helper");
 const MEDIA_TYPE = "application/vnd.sbadresource.v4+json";
 const PATH = "/sb/v4/ads/manualCollection";
 const MIN_ASINS = 3;
@@ -141,7 +142,9 @@ function parseManualCollectionResponse(data, requestedCount = 1) {
     const ads = data?.ads || {};
     const success = Array.isArray(ads.success) ? ads.success : [];
     const failed = Array.isArray(ads.error) ? ads.error : [];
-    const created = success.filter((s) => s?.adId || s?.ad?.adId).map((s) => ({ index: Number(s.index), adId: String(s.adId || s.ad.adId), ad: s.ad }));
+    // Only a valid ID counts as created ("0", 0, an unsafe number or any other value leaves the ad unconfirmed).
+    const created = success.map((s) => ({ s, adId: idString(s?.adId ?? s?.ad?.adId) })).filter((x) => x.adId)
+        .map(({ s, adId }) => ({ index: Number(s.index), adId, ad: s.ad }));
     const errors = failed.map((f) => ({ index: Number(f.index), messages: (f.errors || []).map(describeMutationError) }));
     const missing = [];
     for (let i = 0; i < requestedCount; i++) {

@@ -1,8 +1,46 @@
 # Amazon API migration: test runs and live-check list
 
-Rounds 2–7, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is the next commit on this branch. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
+Rounds 2–8, December 7, 2026. Round 2 is commit `c1df7a0`; round 3 is commit `98f9709`; round 4 is commit `9f0f4f4`; round 5 is commit `31056db`; round 6 is commit `de8d120`; round 7 is commit `6aab6a6`; round 8 is the next commit on this branch. Everything here ran locally with mocked Amazon responses. No MongoDB, no live Amazon account, no deploy, no push. Live parity is pending for every operation and is the reviewer's step (section 4).
 
 Runtime: Node `v22.23.5`, `node:test`. Commands run from `ad-be/`.
+
+## 000. Round 8 (SB IDs as exact text)
+
+Same focused command as section 0. Result: **129 tests, 129 pass, 0 fail, 0 cancelled**; `sbCreateWorkflow.test.js` has 46 tests (round 7: 41), and the other files are unchanged.
+
+New SB tests (every failing case asserts zero follow-on writes: no ad group, ad or targeting write after the refused step):
+
+- **Reported: adjacent large parent IDs.** A pending ad under ad group `9007199254740993` and a listed ad whose `adGroupId` is:
+  - `9007199254740992` as a JSON number literal, which is kept exact: `409` with `differs: ["adGroupId"]`;
+  - `"9007199254740992"` as a string: `409`;
+  - an already-rounded JavaScript number, for either ID: `202`, with `adGroupId` in `missingEvidence`.
+
+  Control: `9007199254740993` as a JSON number literal is kept exact and adopted.
+- **Reported: zero in both forms.** `adId` `"0"`/`0` in a lookup, `adGroupId` `"0"`/`0` as a parent, `campaignId`/`adGroupId`/`adId` `"0"`/`0` in create results, and `keywordId` `"0"`/`0` all give `202` with no next-step write.
+- **int64 IDs end to end.** A campaign ID and a keyword ID sent as the number literal `9007199254740993` are kept exact. The exact campaign ID is sent on as the ad group's parent and recorded for the keyword. The same values already parsed to unsafe numbers are refused.
+- **ID rules.** Valid: `"1"`, 30 digits, `MAX_SAFE_INTEGER`. Invalid: `"0"`, `0`, `"00"`, `"0123"`, negatives, `1.5`, `"1e3"`, 31 digits, unsafe numbers, non-scalars. The comparator treats IDs as text, never rounds non-ID numbers into a match, and still accepts `25` against `"25.00"`.
+- **The 207 ad parser** counts only valid ad IDs as created.
+
+The round 7 code (`6aab6a6`) run against these tests fails all 4 regression tests.
+
+Mutation checks (each restored; all caught):
+
+| Mutation | Failing tests |
+|---|---|
+| IDs compared like other numbers | 3 |
+| Numbers compared numerically even when inexact | 1 |
+| Zero and leading zeros accepted as ID text | 3 |
+| Unsafe numbers accepted as IDs | 5 |
+| Controller responses parsed with plain `JSON.parse` | 2 |
+| Ad create IDs read with `String()` | 1 |
+| Campaign/ad group create IDs read with `String()` | 1 |
+| Keyword results accept any positive number | 1 |
+| Evidence ID check dropped (round 7 entry, re-pointed) | 4 |
+| Round 5–7 sets re-run | all caught except "valid-ID check dropped from create results": that check in the workflow is now a second layer behind the parsers, which are tested directly |
+
+Deployment suite (`npm test` command in section 2): **798 tests, 787 pass, 5 fail, 6 cancelled**. The 5 failing files and 6 cancelled tests are the same as on the pre-migration baseline `928bc56` (section 2), and they remain a deployment gate (fix or waiver).
+
+`git diff --check` and `git diff --cached --check`: no output. `node --check` on changed files: all parse. Practice Orders tests: not in this environment (the reviewer reports 5 passing).
 
 ## 00. Round 7 (SB adoption validator)
 

@@ -19,7 +19,8 @@ const LIST = Object.freeze({
     ads: { path: "/sb/v4/ads/list", media: "application/vnd.sbadresource.v4+json", key: "ads" },
 });
 
-const isId = (v) => typeof v === "string" ? /^\d{1,30}$/.test(v) : Number.isSafeInteger(v) && v > 0;
+// IDs are exact text: positive decimal strings, or safe positive integers (amazonId.helper.js).
+const { idString, isId, sameId, parseJsonExact } = require("./amazonId.helper");
 
 /**
  * How a thrown request failed. A 4xx other than 408/429 means Amazon refused it: nothing was created.
@@ -60,11 +61,13 @@ function confirmedId(data, key, idKey) {
         });
         return { ok: false, outcome: "rejected", message: messages.join(" ") || "Amazon rejected the request." };
     }
-    const id = block?.success?.[0]?.[idKey];
-    if (id === undefined || id === null || id === "") {
+    const raw = block?.success?.[0]?.[idKey];
+    if (raw === undefined || raw === null || raw === "") {
         return { ok: false, outcome: "ambiguous", message: `Amazon did not return a ${idKey}; the result is unconfirmed.` };
     }
-    return { ok: true, id: String(id) };
+    const id = idString(raw);
+    if (!id) return { ok: false, outcome: "ambiguous", message: `Amazon returned ${idKey} ${JSON.stringify(raw)}, which is not a valid ID; the result is unconfirmed.` };
+    return { ok: true, id };
 }
 
 // ---- Targeting and negative targeting, per item ---------------------------------------------
@@ -157,7 +160,7 @@ function parseItemResults(kind, data, count) {
             if (!r || typeof r !== "object") continue;
             const failed = (Array.isArray(r.errors) && r.errors.length > 0) || (r.code !== undefined && r.code !== "SUCCESS");
             if (failed) out[i] = { status: "failed", code: r.code, message: keywordErrorMessage(r) };
-            else if (isId(r.keywordId) || (typeof r.keywordId === "number" && r.keywordId > 0)) out[i] = { status: "succeeded", id: String(r.keywordId) };
+            else if (isId(r.keywordId)) out[i] = { status: "succeeded", id: idString(r.keywordId) };
         }
         return out;
     }
@@ -170,11 +173,11 @@ function parseItemResults(kind, data, count) {
     for (const r of success) {
         const i = Number(r?.targetRequestIndex);
         if (!Number.isInteger(i) || i < 0 || i >= count || out[i].status === "failed") continue;
-        if (r.targetId !== undefined && r.targetId !== null && r.targetId !== "") out[i] = { status: "succeeded", id: String(r.targetId) };
+        if (isId(r.targetId)) out[i] = { status: "succeeded", id: idString(r.targetId) };
     }
     return out;
 }
 
 module.exports = {
-    STEPS, LIST, ITEM_STEPS, ITEM_BATCH, isId, classifyError, listBody, confirmedId, targetingPlan, itemRequest, parseItemResults,
+    STEPS, LIST, ITEM_STEPS, ITEM_BATCH, isId, idString, sameId, parseJsonExact, classifyError, listBody, confirmedId, targetingPlan, itemRequest, parseItemResults,
 };
