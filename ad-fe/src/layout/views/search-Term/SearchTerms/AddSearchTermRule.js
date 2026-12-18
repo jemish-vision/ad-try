@@ -11,6 +11,14 @@ import { AiFillDelete } from "react-icons/ai";
 import { ApiCreateSearchTermRule, ApiGetSearchTermRuleById, ApiUpdateSearchTermRule } from '../../../../api-wrapper/search-term/ApiSearchTerm';
 import { ApiFilterListing } from '../../../../api-wrapper/customer/ApiCustomer';
 import { addSearchTermRuleQuery, UpdateSearchTermQuery } from '../../../../utility/createQuery';
+import {
+  NO_CONDITION_VALUE,
+  isNoConditionSelected,
+  withNoConditionOption,
+  collapseToNoCondition,
+  normalizeSubmittedConditions,
+  hydrateConditionsForEdit,
+} from '../../../../utility/ruleNoCondition';
 import { ShadcnDatePicker } from '../../../../components/ui/date-picker';
 import { RuleWizardChoosePath, RuleWizardTemplates } from '../../../../components/rule-wizard/RuleWizardSteps';
 import { SearchTermRuleTemplates } from './searchTermRuleTemplate';
@@ -18,6 +26,9 @@ import { SearchTermRuleTemplates } from './searchTermRuleTemplate';
 import { ApiGetAcos } from '../../../../api-wrapper/campaign-setting/ApiSettings';
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "../../../../components/ui/select";
 import { getCurrencySymbol } from '../../../../helper/currencyCode/CurrencyCode';
+import { cloneRuleConditions, createBuiltInRuleFilters, mergeRuleConditionFilters } from "../../../../utility/ruleConditionFilters";
+
+const DEFAULT_SEARCH_TERM_FILTERS = createBuiltInRuleFilters(["Impressions", "Clicks", "Orders", "Sales", "ROAS", "ACOS", "Spend", "Bid"]);
 
 function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEditData }) {
   const { t } = useTranslation();
@@ -83,7 +94,7 @@ function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editDa
     setRuleType(template.data.ruleType || "AUTO");
 
     if (template.data.conditions && template.data.conditions.length > 0) {
-      setMainRuleData(template.data.conditions);
+      setMainRuleData(cloneRuleConditions(template.data.conditions));
     } else {
       setMainRuleData([
         {
@@ -116,18 +127,8 @@ function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editDa
     setStep('form');
   };
 
-  const DEFAULT_SEARCH_TERM_FILTERS = [
-    { name: "Impressions", label: "Impressions", value: "Impressions", isDefault: true },
-    { name: "Clicks", label: "Clicks", value: "Clicks", isDefault: true },
-    { name: "Orders", label: "Orders", value: "Orders", isDefault: true },
-    { name: "Sales", label: "Sales", value: "Sales", isDefault: true },
-    { name: "ROAS", label: "ROAS", value: "ROAS", isDefault: true },
-    { name: "ACOS", label: "ACOS", value: "ACOS", isDefault: true },
-    { name: "Spend", label: "Spend", value: "Spend", isDefault: true },
-    { name: "Bid", label: "Bid", value: "Bid", isDefault: true },
-  ];
 
-  const [mainLabel, setMainLabel] = useState(DEFAULT_SEARCH_TERM_FILTERS);
+  const [mainLabel, setMainLabel] = useState(() => withNoConditionOption(DEFAULT_SEARCH_TERM_FILTERS));
 
   const [actionType, setActionType] = useState({
     actionName: '',
@@ -167,8 +168,13 @@ function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editDa
     if (profileId?.value && selectedAdType) {
       ApiGetAcos({ profileId: profileId?.value })
         .then((e) => {
-          if (e?.isSuccess && e?.campaignSetting?.targetAcos) setTargetAcos(e?.campaignSetting?.targetAcos);
-          else Toast.error(e?.message);
+          if (e?.isSuccess) {
+            if (e?.campaignSetting?.targetAcos !== undefined && e?.campaignSetting?.targetAcos !== null) {
+              setTargetAcos(e.campaignSetting.targetAcos);
+            }
+          } else if (e?.message) {
+            Toast.error(e.message);
+          }
         })
         .catch((e) => Toast.error(t("Something went wrong")));
     }
@@ -189,12 +195,12 @@ function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editDa
                 value: el.value || el.name || el._id,
                 label: el.name || el.label
               })).filter(e1 => !skipOption?.includes(e1?.value)) || [];
-              DEFAULT_SEARCH_TERM_FILTERS.forEach((def) => {
-                if (!filters.find((f) => f.value === def.value)) {
-                  filters.push(def);
-                }
-              });
-              setMainLabel(filters);
+              const options = mergeRuleConditionFilters(filters, DEFAULT_SEARCH_TERM_FILTERS);
+              // The search-term rule pipeline exposes ROAS for SP as well as SB and SD.
+              // Keep the predefined ROAS threshold when the filter catalogue has an older SP flag.
+              setMainLabel(withNoConditionOption(options.map((option) =>
+                option.isDefault && option.value === "ROAS" ? { ...option, isSPFilter: true } : option,
+              )));
             } else {
               Toast.error(e?.message);
             }
@@ -225,20 +231,11 @@ function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editDa
             setToDate(res?.data?.toDate);
             setActionType(res.data.actionType);
             setMainRuleData(
-              res.data.conditions?.length
-                ? res.data.conditions
-                : [
-                  {
-                    operator: "AND",
-                    conditionType: "",
-                    conditionOperator: "",
-                    conditionValue: "",
-                    conditionMaxValue: "",
-                    conditionStatus: "",
-                    conditionValueType: "",
-                    useTargetAcos: false,
-                  },
-                ]
+              hydrateConditionsForEdit(cloneRuleConditions(res.data.conditions || []), {
+                operator: "AND",
+                conditionValueType: "",
+                useTargetAcos: false,
+              })
             );
             setRuleType(res.data.ruleType);
           } else {
@@ -323,7 +320,9 @@ function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editDa
           subArr.conditionType = "Condition Type is required";
         }
 
-        if (["Impressions", "Clicks", "Orders", "Sales", "ROAS", "ACOS", "Spend", "Bid"].includes(el.conditionType)) {
+        if (el.conditionType === NO_CONDITION_VALUE) {
+          // No Condition is self-contained without secondary fields
+        } else if (["Impressions", "Clicks", "Orders", "Sales", "ROAS", "ACOS", "Spend", "Bid"].includes(el.conditionType)) {
           if (!el.conditionOperator) {
             flag = true;
             subArr.conditionOperator = "Operator is required";
@@ -365,11 +364,16 @@ function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editDa
     seterror(errorData);
 
     if (!flag) {
-      sendData.query = {
-        SP: UpdateSearchTermQuery(addSearchTermRuleQuery(sendData, mainLabel, "SP"), editData?.campaignIds?.SP ?? []),
-        SB: UpdateSearchTermQuery(addSearchTermRuleQuery(sendData, mainLabel, "SB"), editData?.campaignIds?.SB ?? []),
-        SD: UpdateSearchTermQuery(addSearchTermRuleQuery(sendData, mainLabel, "SD"), editData?.campaignIds?.SD ?? []),
-      };
+      if (isNoConditionSelected(sendData.conditions)) {
+        sendData.conditions = normalizeSubmittedConditions(sendData.conditions);
+        sendData.query = { SP: "", SB: "", SD: "" };
+      } else {
+        sendData.query = {
+          SP: UpdateSearchTermQuery(addSearchTermRuleQuery(sendData, mainLabel, "SP"), editData?.campaignIds?.SP ?? []),
+          SB: UpdateSearchTermQuery(addSearchTermRuleQuery(sendData, mainLabel, "SB"), editData?.campaignIds?.SB ?? []),
+          SD: UpdateSearchTermQuery(addSearchTermRuleQuery(sendData, mainLabel, "SD"), editData?.campaignIds?.SD ?? []),
+        };
+      }
 
       if (!editId) {
         setCreationDraft(JSON.parse(JSON.stringify(sendData)));
@@ -400,8 +404,15 @@ function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editDa
   };
 
   const mainRuleChangeHandler = (e, obj, address_type, numberVal, index) => {
-    let data = [...mainRuleData];
     let value = e.target.value;
+
+    if (address_type === "conditionType" && value === NO_CONDITION_VALUE) {
+      setMainRuleData(collapseToNoCondition({ operator: "AND", conditionValueType: "", useTargetAcos: false }));
+      removeError('conditions', 0, 'conditionType');
+      return;
+    }
+
+    let data = [...mainRuleData];
 
     if (address_type === "conditionValueType") {
       obj.conditionValue = '';
@@ -608,14 +619,17 @@ function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editDa
                 <div className="w-1.5 h-1.5 rounded-full bg-sky-500"></div>
                 {t("Conditions")}
               </div>
-              <ShadcnButton type="button" variant="default" onClick={addConditionHandler}>
-                <AiOutlinePlus size={14} className="mr-1" /> {t("Add Condition")}
-              </ShadcnButton>
+              {!isNoConditionSelected(mainRuleData) && (
+                <ShadcnButton type="button" variant="default" onClick={addConditionHandler}>
+                  <AiOutlinePlus size={14} className="mr-1" /> {t("Add Condition")}
+                </ShadcnButton>
+              )}
             </div>
 
             {mainRuleData?.map((element, index) => {
               const conditionError = error?.conditions?.[index] || {};
-              const showOperators = ["Impressions", "Clicks", "Orders", "Sales", "ROAS", "ACOS", "Spend", "Bid"].includes(element.conditionType);
+              const isNoCondition = element.conditionType === NO_CONDITION_VALUE;
+              const showOperators = !isNoCondition && ["Impressions", "Clicks", "Orders", "Sales", "ROAS", "ACOS", "Spend", "Bid"].includes(element.conditionType);
               const isAcos = ["ACOS"].includes(element.conditionType);
               const isBetween = element.conditionOperator === "BETWEEN";
 
@@ -687,6 +701,11 @@ function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editDa
                         </SelectContent>
                       </Select>
                       {conditionError.conditionType && <p className="error">{conditionError.conditionType}</p>}
+                      {isNoCondition && (
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                          {t("Without conditions, this Search Term rule will act on all search terms in the selected campaigns.")}
+                        </p>
+                      )}
                     </div>
 
                     {showOperators && (
@@ -877,7 +896,7 @@ function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editDa
               {t("Cancel")}
             </ShadcnButton>
             <ShadcnButton
-              id="search-term-rule-submit"
+              id="search-term-rule-submit"  
               type="submit"
               disabled={submitting}
               className="improve add_btn px-4 py-2 bg-[#1A9FD4] text-white hover:opacity-90 rounded-md text-sm font-semibold flex items-center justify-center"
@@ -896,6 +915,7 @@ function AddSearchTermRule({ setaddModalFlag, editId, setEditId, getRule, editDa
       </form>
       <RuleCreationCampaignModal
         draft={creationDraft}
+        noConditionWarning={creationDraft && (!creationDraft.conditions || creationDraft.conditions.length === 0) ? t("Without conditions, this Search Term rule will act on all search terms in the selected campaigns.") : ""}
         onCancel={() => setCreationDraft(null)}
         createRule={ApiCreateSearchTermRule}
         onCreated={(result) => {

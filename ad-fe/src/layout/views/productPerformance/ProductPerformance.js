@@ -9,11 +9,13 @@ import { Button } from "../../../components/ui/button";
 import { Popover, PopoverTrigger, PopoverContent } from "../../../components/ui/popover";
 import { Dialog, DialogContent } from "../../../components/ui/dialog";
 import { Checkbox } from "../../../components/ui/checkbox";
-import { ApiGetProductTrend } from "../../../api-wrapper/productPerformance/ApiProductPerformance";
+import { ApiGetProductTrend, ApiSyncVendorSales } from "../../../api-wrapper/productPerformance/ApiProductPerformance";
+import { formatFullRegionalCurrency as formatMoney } from "../../../utility/regionalNumberFormat";
+import { useTranslation } from "react-i18next";
 
 const METRICS = [
   { value: "sales", label: "Total Sales", type: "currency" },
-  { value: "orders", label: "Orders", type: "integer" },
+  { value: "orders", label: "Purchases", type: "integer" },
   { value: "adSpend", label: "Ad Spend", type: "currency" },
   { value: "adSales", label: "Ad Sales", type: "currency" },
   { value: "acos", label: "ACoS", type: "percent", lowerIsBetter: true },
@@ -41,7 +43,7 @@ const PRESETS = [
 const formatValue = (val, type) => {
   if (val === null || val === undefined || isNaN(val)) {
     if (type === "integer") return "0";
-    if (type === "currency") return "₹0";
+    if (type === "currency") return formatMoney(0);
     if (type === "percent") return "0.00%";
     if (type === "ratio") return "0.00x";
     return "0";
@@ -49,10 +51,7 @@ const formatValue = (val, type) => {
   const n = Number(val);
   switch (type) {
     case "currency":
-      return `₹${n.toLocaleString("en-IN", {
-        minimumFractionDigits: n % 1 === 0 ? 0 : 2,
-        maximumFractionDigits: 2,
-      })}`;
+      return formatMoney(n);
     case "percent":
       return `${n.toFixed(2)}%`;
     case "ratio":
@@ -166,6 +165,8 @@ const InventoryPopover = ({ row }) => {
   const inTransfer = inv.inTransfer ?? 0;
   const sellerFlex = inv.sellerFlex ?? 0;
   const warehouses = inv.warehouses || [];
+  const isVendorStock = inv.accountType === "VENDOR";
+  const reserved = inv.reserved ?? 0;
 
   return (
     <div
@@ -187,7 +188,7 @@ const InventoryPopover = ({ row }) => {
               {onHand === null || onHand === undefined ? "-" : Number(onHand).toLocaleString("en-IN")}
             </span>
             <span className="text-[9px] font-semibold text-slate-400 group-hover:text-blue-500 uppercase mt-0.5 tracking-wider">
-              FBA
+              {isVendorStock ? "VENDOR" : "FBA"}
             </span>
           </button>
         </PopoverTrigger>
@@ -210,62 +211,76 @@ const InventoryPopover = ({ row }) => {
           {/* Stock Breakdown */}
           <div className="space-y-1.5 text-xs text-slate-600 dark:text-slate-400">
             <div className="flex items-center justify-between">
-              <span>Available</span>
+              <span>{isVendorStock ? "Sellable On Hand" : "Available"}</span>
               <span className="font-semibold text-slate-900 dark:text-slate-100">{Number(available).toLocaleString("en-IN")}</span>
             </div>
             <div className="flex items-center justify-between">
-              <span>In transfer between FCs</span>
+              <span>{isVendorStock ? "Open PO / Inbound" : "In transfer between FCs"}</span>
               <span className="font-semibold text-slate-900 dark:text-slate-100">{Number(inTransfer).toLocaleString("en-IN")}</span>
             </div>
+            {isVendorStock && (
+              <div className="flex items-center justify-between">
+                <span>Unsellable</span>
+                <span className="font-semibold text-slate-900 dark:text-slate-100">{Number(reserved).toLocaleString("en-IN")}</span>
+              </div>
+            )}
             <div className="flex items-center justify-between font-bold text-slate-900 dark:text-slate-100 pt-1 border-t border-slate-100 dark:border-slate-800">
               <span>On hand</span>
               <span>{Number(onHand).toLocaleString("en-IN")}</span>
             </div>
           </div>
 
-          {/* Inventory by Warehouse Section */}
-          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-slate-800 dark:text-slate-200 text-[11px]">Inventory by warehouse</span>
-              {inv.reportDate && (
-                <span className="text-[10px] text-slate-400">{inv.reportDate}</span>
-              )}
-            </div>
-
-            {/* Seller Flex vs Amazon FC Cards */}
-            <div className="grid grid-cols-2 gap-2">
-              <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-center">
-                <div className="text-[10px] text-slate-400">Seller Flex</div>
-                <div className="text-sm font-bold text-slate-800 dark:text-slate-200 mt-0.5">{sellerFlex}</div>
-              </div>
-              <div className="p-2 rounded-lg bg-orange-50/70 dark:bg-orange-950/20 border border-orange-100 dark:border-orange-900/30 text-center">
-                <div className="text-[10px] text-orange-600 dark:text-orange-400 font-medium">Amazon FC</div>
-                <div className="text-sm font-bold text-orange-600 dark:text-orange-400 mt-0.5">{Number(onHand).toLocaleString("en-IN")}</div>
-              </div>
-            </div>
-
-            {/* Where it sits */}
-            <div className="pt-1">
-              <div className="text-[9px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">WHERE IT SITS</div>
-              <div className="max-h-40 overflow-y-auto pr-1 space-y-1.5 custom-scrollbar">
-                {warehouses.length > 0 ? (
-                  warehouses.map((w, idx) => (
-                    <div key={idx} className="flex items-center justify-between text-xs py-0.5">
-                      <div className="flex items-center gap-2">
-                        <span className="w-1.5 h-1.5 rounded-full bg-orange-500 shrink-0" />
-                        <span className="font-semibold text-slate-700 dark:text-slate-300">{w.fcCode}</span>
-                      </div>
-                      <span className="font-bold text-slate-800 dark:text-slate-200">
-                        {Number(w.qty || w.available || 0).toLocaleString("en-IN")}
-                      </span>
-                    </div>
-                  ))
-                ) : (
-                  <div className="text-[11px] text-slate-400 text-center py-2">No warehouse stock data</div>
+          {!isVendorStock ? (
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-slate-800 dark:text-slate-200 text-[11px]">Inventory by warehouse</span>
+                {inv.reportDate && (
+                  <span className="text-[10px] text-slate-400">{inv.reportDate}</span>
                 )}
               </div>
+
+              {/* Seller Flex vs Amazon FC Cards */}
+              <div className="grid grid-cols-2 gap-2">
+                <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-center">
+                  <div className="text-[10px] text-slate-400">Seller Flex</div>
+                  <div className="text-sm font-bold text-slate-800 dark:text-slate-200 mt-0.5">{sellerFlex}</div>
+                </div>
+                <div className="p-2 rounded-lg bg-orange-50/70 dark:bg-orange-950/20 border border-orange-100 dark:border-orange-900/30 text-center">
+                  <div className="text-[10px] text-orange-600 dark:text-orange-400 font-medium">Amazon FC</div>
+                  <div className="text-sm font-bold text-orange-600 dark:text-orange-400 mt-0.5">{Number(onHand).toLocaleString("en-IN")}</div>
+                </div>
+              </div>
+
+              {/* Where it sits */}
+              <div className="pt-1">
+                <div className="text-[9px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">WHERE IT SITS</div>
+                <div className="max-h-40 overflow-y-auto pr-1 space-y-1.5 custom-scrollbar">
+                  {warehouses.length > 0 ? (
+                    warehouses.map((w, idx) => (
+                      <div key={idx} className="flex items-center justify-between text-xs py-0.5">
+                        <div className="flex items-center gap-2">
+                          <span className="w-1.5 h-1.5 rounded-full bg-orange-500 shrink-0" />
+                          <span className="font-semibold text-slate-700 dark:text-slate-300">{w.fcCode}</span>
+                        </div>
+                        <span className="font-bold text-slate-800 dark:text-slate-200">
+                          {Number(w.qty || w.available || 0).toLocaleString("en-IN")}
+                        </span>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="text-[11px] text-slate-400 text-center py-2">No warehouse stock data</div>
+                  )}
+                </div>
+              </div>
             </div>
-          </div>
+          ) : (
+            inv.reportDate && (
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-500">
+                <span>Vendor Inventory Snapshot</span>
+                <span className="font-medium">{inv.reportDate}</span>
+              </div>
+            )
+          )}
         </PopoverContent>
       </Popover>
     </div>
@@ -275,13 +290,13 @@ const InventoryPopover = ({ row }) => {
 // Available metric rows for the product detail modal matching reference screenshot
 const METRIC_ROWS = [
   { key: "sales", label: "Total Sales", type: "currency", color: "emerald" },
-  { key: "orders", label: "Total Orders", type: "integer", color: "rose" },
+  { key: "orders", label: "Total Purchases", type: "integer", color: "rose" },
   { key: "units", label: "Total Units", type: "integer", color: "rose" },
   { key: "organicSales", label: "Organic Sales", type: "currency", color: "emerald" },
   { key: "organicOrders", label: "Organic Units", type: "integer", color: "rose" },
   { key: "adSpend", label: "Ad Spend", type: "currency", color: "indigo" },
   { key: "adSales", label: "Ad Sales", type: "currency", color: "blue" },
-  { key: "adOrders", label: "Ad Orders", type: "integer", color: "amber" },
+  { key: "adOrders", label: "Ad Purchases", type: "integer", color: "amber" },
   { key: "roas", label: "ROAS", type: "ratio", color: "blue" },
   { key: "acos", label: "ACOS", type: "percent", color: "amber", lowerIsBetter: true },
   { key: "tacos", label: "TACOS", type: "percent", color: "amber", lowerIsBetter: true },
@@ -625,6 +640,7 @@ const ProductDetailModal = ({
 };
 
 const ProductPerformance = () => {
+  const { t } = useTranslation();
   const { profileId, selectedConfig, storeDara, profileData } = useContext(ProfileContext);
 
   const activeProfileId = useMemo(() => {
@@ -694,6 +710,9 @@ const ProductPerformance = () => {
   const [totalRecords, setTotalRecords] = useState(0);
   const [exporting, setExporting] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState(null);
+  const [accountType, setAccountType] = useState("SELLER");
+  const [vendorSalesSyncInProgress, setVendorSalesSyncInProgress] = useState(false);
+  const [syncingVendorSales, setSyncingVendorSales] = useState(false);
 
   const metricMeta = METRICS.find((m) => m.value === metric) || METRICS[0];
 
@@ -759,6 +778,8 @@ const ProductPerformance = () => {
         setNextPeriodLabel(res.data?.nextPeriodLabel || "");
         setGrandTotal(res.data?.grandTotal || null);
         setTotalRecords(res.data?.totalRecords || 0);
+        setAccountType(res.data?.accountType || "SELLER");
+        setVendorSalesSyncInProgress(Boolean(res.data?.vendorSalesSyncInProgress));
       } else {
         setRows([]);
         setBuckets([]);
@@ -776,6 +797,37 @@ const ProductPerformance = () => {
   useEffect(() => {
     fetchData();
   }, [fetchData]);
+
+  useEffect(() => {
+    if (!vendorSalesSyncInProgress) return undefined;
+    const timer = setTimeout(() => {
+      fetchData();
+    }, 10000);
+    return () => clearTimeout(timer);
+  }, [vendorSalesSyncInProgress, fetchData]);
+
+  const handleSyncVendorSales = async () => {
+    if (!activeProfileId || syncingVendorSales) return;
+    setSyncingVendorSales(true);
+    try {
+      const res = await ApiSyncVendorSales({
+        profileId: activeProfileId,
+        configId: activeConfigId || undefined,
+        startDate,
+        endDate,
+      });
+      if (res?.isSuccess) {
+        Toast.success(res.message || "Vendor sales synced.");
+        fetchData();
+      } else {
+        Toast.error(res?.message || "Vendor sales sync failed.");
+      }
+    } catch {
+      Toast.error("Failed to sync vendor sales.");
+    } finally {
+      setSyncingVendorSales(false);
+    }
+  };
 
   // Export Data as CSV
   const handleExport = async () => {
@@ -842,7 +894,7 @@ const ProductPerformance = () => {
 
     return [
       {
-        headerName: "PRODUCT",
+        headerName: t("Product"),
         field: "asin",
         width: 320,
         pinned: "left",
@@ -900,7 +952,7 @@ const ProductPerformance = () => {
         },
       },
       {
-        headerName: "TREND",
+        headerName: t("Trend"),
         colId: "trend",
         width: 90,
         cellClass: "flex items-center justify-center text-center",
@@ -917,7 +969,7 @@ const ProductPerformance = () => {
         ),
       },
       {
-        headerName: "INV",
+        headerName: t("Inventory"),
         field: "stock",
         width: 90,
         cellClass: "flex items-center justify-center text-center",
@@ -934,12 +986,12 @@ const ProductPerformance = () => {
         ),
       },
       {
-        headerName: "FORECAST",
-        title: "FORECAST",
+        headerName: t("Forecast"),
+        title: t("Forecast"),
         headerComponent: TwoLineHeader,
         headerComponentParams: {
-          title: "FORECAST ⓘ",
-          subLabel: nextPeriodLabel || "NEXT PERIOD",
+          title: `${t("Forecast")} ⓘ`,
+          subLabel: nextPeriodLabel || t("Next Period"),
         },
         colId: `forecast_${nextPeriodLabel || "init"}`,
         width: 140,
@@ -972,7 +1024,7 @@ const ProductPerformance = () => {
                 {formatValue(f.amount, metricMeta.type)}
               </span>
               <span className="text-[10px] text-slate-400 mt-0.5">
-                Last Month: {formatValue(f.lastMonth, metricMeta.type)}
+                {t("Last Month:")} {formatValue(f.lastMonth, metricMeta.type)}
               </span>
               <span className={`text-[10px] font-bold ${isUp ? "text-emerald-600" : "text-red-500"}`}>
                 {isUp ? "+" : ""}{f.growth?.toFixed(2)}%
@@ -982,12 +1034,12 @@ const ProductPerformance = () => {
         },
       },
       {
-        headerName: "RANGE TOTAL",
-        title: "RANGE TOTAL",
+        headerName: t("Range Total"),
+        title: t("Range Total"),
         headerComponent: TwoLineHeader,
         headerComponentParams: {
-          title: "RANGE TOTAL",
-          subLabel: rangeLabel || "SELECTED RANGE",
+          title: t("Range Total"),
+          subLabel: rangeLabel || t("Selected Date Range"),
         },
         colId: `rangeTotal_${rangeLabel || "init"}`,
         width: 140,
@@ -1018,7 +1070,7 @@ const ProductPerformance = () => {
                 {formatValue(val, metricMeta.type)}
               </span>
               <span className="text-[10px] font-medium text-amber-500/80 mt-0.5">
-                ⤹ Range
+                ⤹ {t("Range")}
               </span>
             </div>
           );
@@ -1045,7 +1097,7 @@ const ProductPerformance = () => {
         cellRenderer: (p) => bucketCell(p.value, p.data?.buckets?.[i + 1]?.[metric]),
       })),
     ];
-  }, [buckets, metric, metricMeta, granularity, nextPeriodLabel, rangeLabel]);
+  }, [buckets, metric, metricMeta, granularity, nextPeriodLabel, rangeLabel, t]);
 
   // Comparison label text
   const prevDateRangeText = useMemo(() => {
@@ -1060,15 +1112,15 @@ const ProductPerformance = () => {
   return (
     <div className="product-performance-page w-full flex flex-col bg-slate-50/60 dark:bg-slate-950/60 p-2.5 sm:p-3.5 gap-2.5">
       {/* Top Control Bar with Date Range */}
-      <div className="flex items-center justify-between gap-3 px-4 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-sm shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-sm shrink-0">
         {/* Date Range Picker Display */}
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="text-slate-400 font-medium">Date Range</span>
+        <div id="product-performance-date-range" className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-slate-400 font-medium">{t("Date Range")}</span>
           <div className="flex items-center gap-1.5 px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 font-semibold text-slate-700 dark:text-slate-300">
             <i className="fa-regular fa-calendar text-[11px] text-slate-400 mr-1" />
             <span>{moment(startDate).format("MMM D, YYYY")} - {moment(endDate).format("MMM D, YYYY")}</span>
           </div>
-          <span className="text-slate-400 text-[11px] mx-1">compared to</span>
+          <span className="text-slate-400 text-[11px] mx-1">{t("compared to")}</span>
           <div className="px-2.5 py-1 rounded-lg border border-dashed border-slate-200 dark:border-slate-800 text-[11px] text-slate-500">
             {prevDateRangeText}
           </div>
@@ -1080,10 +1132,10 @@ const ProductPerformance = () => {
         {/* Secondary Controls Bar */}
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             {/* Search Input */}
-            <div className="relative flex-1 min-w-[200px] sm:max-w-xs">
+            <div id="product-performance-search" className="relative flex-1 min-w-[200px] sm:max-w-xs">
               <Input
                 type="text"
-                placeholder="Search by ASIN, product name..."
+                placeholder={t("Search by ASIN, product name...")}
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
                 className="h-9 text-xs pr-8 bg-slate-50/50 dark:bg-slate-800/40"
@@ -1099,56 +1151,79 @@ const ProductPerformance = () => {
             </div>
 
             {/* Metric Dropdown */}
-            <div className="w-36">
+            <div id="product-performance-metric" className="w-36">
               <Select value={metric} onValueChange={(v) => { setMetric(v); setPage(1); }}>
-                <SelectTrigger className="h-9 text-xs"><SelectValue placeholder="Metric" /></SelectTrigger>
+                <SelectTrigger className="h-9 text-xs"><SelectValue placeholder={t("Metric")} /></SelectTrigger>
                 <SelectContent>
-                  {METRICS.map((m) => <SelectItem key={m.value} value={m.value}>{m.label}</SelectItem>)}
+                  {METRICS.map((m) => <SelectItem key={m.value} value={m.value}>{t(m.label)}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
 
             {/* Granularity Dropdown (Daily, Weekly, Bi-Weekly, Monthly) */}
-            <div className="w-36">
+            <div id="product-performance-granularity" className="w-36">
               <Select value={granularity} onValueChange={(v) => { setGranularity(v); setPage(1); }}>
-                <SelectTrigger className="h-9 text-xs"><SelectValue placeholder="Granularity" /></SelectTrigger>
+                <SelectTrigger className="h-9 text-xs"><SelectValue placeholder={t("Granularity")} /></SelectTrigger>
                 <SelectContent>
-                  {GRANULARITIES.map((g) => <SelectItem key={g.value} value={g.value}>{g.label}</SelectItem>)}
+                  {GRANULARITIES.map((g) => <SelectItem key={g.value} value={g.value}>{t(g.label)}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
 
             {/* Date Preset Dropdown */}
-            <div className="w-36">
+            <div id="product-performance-date-preset" className="w-36">
               <Select value={preset} onValueChange={handlePreset}>
                 <SelectTrigger className="h-9 text-xs">
-                  <SelectValue placeholder="Date Range" />
+                  <SelectValue placeholder={t("Date Range")} />
                 </SelectTrigger>
                 <SelectContent>
                   {PRESETS.map((p) => (
                     <SelectItem key={p.value} value={p.value}>
-                      {p.label}
+                      {t(p.label)}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
 
+            {/* Vendor Sync Sales Button */}
+            {accountType === "VENDOR" && (
+              <Button
+                id="product-performance-sync-sales"
+                variant="outline"
+                size="sm"
+                className="h-9 text-xs font-semibold ml-auto"
+                onClick={handleSyncVendorSales}
+                disabled={syncingVendorSales}
+              >
+                <i className={`fa-solid fa-rotate mr-1.5 ${syncingVendorSales ? "fa-spin" : ""}`} />
+                {syncingVendorSales ? t("Syncing Sales...") : t("Sync Sales")}
+              </Button>
+            )}
+
             {/* Export Data Button */}
             <Button
+              id="product-performance-export"
               variant="outline"
               size="sm"
-              className="h-9 text-xs ml-auto font-semibold"
+              className={`h-9 text-xs font-semibold ${accountType === "VENDOR" ? "" : "ml-auto"}`}
               onClick={handleExport}
               disabled={exporting || !rows.length}
             >
               <i className="fa-solid fa-download mr-1.5" />
-              {exporting ? "Exporting..." : "Export Data"}
+              {exporting ? t("Exporting...") : t("Export Data")}
             </Button>
           </div>
 
+          {accountType === "VENDOR" && vendorSalesSyncInProgress && (
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300 text-xs">
+              <i className="fa-solid fa-spinner fa-spin" />
+              <span>Syncing Vendor Retail Sales from Amazon SP-API in the background — Total Sales & TACoS will update shortly.</span>
+            </div>
+          )}
+
           {/* Table Grid */}
-          <div className="w-full data_table">
+          <div id="product-performance-table" className="w-full data_table">
             <AgTable
               defaultColDef={{
                 cellClass: "flex items-center justify-center text-center",

@@ -1,7 +1,9 @@
 import { useTranslation } from "react-i18next";
 import { Formik } from "formik";
 import { registerSchema, registerSchemaInvited } from "../../utility/validator";
-import { Building2 as BusinessIcon, User as PersonIcon, Mail as EmailIcon, Lock as LockIcon, Phone as PhoneIcon, Eye as VisibilityIcon, EyeOff as VisibilityOffIcon } from "lucide-react";
+import { Building2 as BusinessIcon, User as PersonIcon, Mail as EmailIcon, Lock as LockIcon, Eye as VisibilityIcon, EyeOff as VisibilityOffIcon } from "lucide-react";
+import PhoneNumberInput from "../../components/ui/PhoneNumberInput";
+import { validateInternationalPhone } from "../../helper/phone/phoneValidation";
 import Logo from "../logo/logo.png";
 import LanguageSelector from "../../components/LanguageSelector";
 import { Link, useLocation } from "react-router-dom";
@@ -33,6 +35,7 @@ function Registration() {
     email: prefillEmail || "",
     password: "",
     confirmPassword: "",
+    countryCode: "IN",
     phoneNumber: "",
   };
 
@@ -46,10 +49,22 @@ function Registration() {
   const submitHandler = async (values) => {
     setLoading(true);
     try {
+      const phoneCheck = validateInternationalPhone(values.phoneNumber, values.countryCode);
+      if (!phoneCheck.isValid) {
+        Toast.error(t(phoneCheck.message || "Please enter a valid mobile number"));
+        setLoading(false);
+        return;
+      }
+
+      const normalizedValues = {
+        ...values,
+        phoneNumber: phoneCheck.e164,
+        countryCode: phoneCheck.detectedCountry || values.countryCode,
+      };
       const finalToken = invitationToken || sessionStorage.getItem("invitationToken") || localStorage.getItem("invitationToken");
       const payload = finalToken
-        ? { ...values, invitationToken: finalToken, companyName: values.companyName || "" }
-        : values;
+        ? { ...normalizedValues, invitationToken: finalToken, companyName: normalizedValues.companyName || "" }
+        : normalizedValues;
       const res = await ApiRegistration(payload);
 
       if (res?.isSuccess) {
@@ -408,7 +423,7 @@ function Registration() {
             validationSchema={hasInvitation ? registerSchemaInvited : registerSchema}
             onSubmit={submitHandler}
           >
-            {({ values, errors, touched, handleChange, handleBlur, handleSubmit }) => (
+            {({ values, errors, touched, handleChange, handleBlur, handleSubmit, setFieldValue, setFieldTouched }) => (
               <form onSubmit={handleSubmit}>
 
                 {/* Company Name — full width (hidden if invited) */}
@@ -450,18 +465,20 @@ function Registration() {
                     )}
                   </div>
                   <div className="auth-field-col">
-                    <div className={`auth-field${touched.phoneNumber && errors.phoneNumber ? " is-error" : ""}`}>
-                      <span className="auth-field-icon"><PhoneIcon /></span>
-                      <input
-                        name="phoneNumber"
-                        placeholder={t("Mobile number")}
-                        value={values.phoneNumber}
-                        onChange={handleChange}
-                        onBlur={handleBlur}
-                        className="auth-input"
-                        autoComplete="tel"
-                      />
-                    </div>
+                    <PhoneNumberInput
+                      value={values.phoneNumber}
+                      countryCode={values.countryCode}
+                      onPhoneChange={(val) => setFieldValue("phoneNumber", val)}
+                      onCountryChange={(code) => {
+                        setFieldValue("countryCode", code, false);
+                        if (values.phoneNumber) {
+                          setFieldTouched("phoneNumber", true, true);
+                        }
+                      }}
+                      onBlur={() => setFieldTouched("phoneNumber", true)}
+                      placeholder={t("Mobile number")}
+                      hasError={Boolean(touched.phoneNumber && errors.phoneNumber)}
+                    />
                     {touched.phoneNumber && errors.phoneNumber && (
                       <p className="auth-error-msg">{errors.phoneNumber}</p>
                     )}

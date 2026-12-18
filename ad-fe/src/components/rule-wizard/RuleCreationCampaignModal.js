@@ -7,7 +7,7 @@ import Toast from '../../common/helper/toast/Toast';
 import { assignCampaignsToDraft } from '../../utility/ruleCreationAssignment';
 
 // A rule remains a local draft until campaign selection and Save both succeed.
-export default function RuleCreationCampaignModal({ draft, onCancel, createRule, onCreated, allRules = [] }) {
+export default function RuleCreationCampaignModal({ draft, onCancel, createRule, onCreated, allRules = [], maxCampaigns, noConditionWarning }) {
   const { t } = useTranslation();
   const [campaigns, setCampaigns] = useState([]);
   const [selectedIds, setSelectedIds] = useState([]);
@@ -42,9 +42,21 @@ export default function RuleCreationCampaignModal({ draft, onCancel, createRule,
     return () => { active = false; };
   }, [draft, retry]);
 
+  const exceedsCampaignLimit = Number.isInteger(maxCampaigns) && selectedIds.length > maxCampaigns;
+
   const save = async () => {
     if (savingRef.current || loading || loadError) return;
-    const payload = assignCampaignsToDraft(draft, selectedIds, campaigns);
+    if (exceedsCampaignLimit) {
+      Toast.error(t("You can select at most {{max}} campaigns when No Condition is selected.", { max: maxCampaigns }));
+      return;
+    }
+    let payload;
+    try {
+      payload = assignCampaignsToDraft(draft, selectedIds, campaigns);
+    } catch (error) {
+      Toast.error(error?.message || t('Unable to create rule'));
+      return;
+    }
     if (!payload) {
       Toast.error(t('Select at least one campaign to create this rule.'));
       return;
@@ -77,9 +89,19 @@ export default function RuleCreationCampaignModal({ draft, onCancel, createRule,
       closeOnBackdrop={!saving}
       actions={[
         { label: t('Cancel'), cancel: true, icon: 'close', disabled: saving, onClick: onCancel },
-        { label: saving ? t('Submitting...') : t('save'), variant: 'primary', icon: 'save', disabled: saving || loading || Boolean(loadError) || !selectedIds.length, onClick: save },
+        { label: saving ? t('Submitting...') : t('save'), variant: 'primary', icon: 'save', disabled: saving || loading || Boolean(loadError) || !selectedIds.length || exceedsCampaignLimit, onClick: save },
       ]}
     >
+      {noConditionWarning && (
+        <div className="mb-3 rounded-md border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-700 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+          {noConditionWarning}
+        </div>
+      )}
+      {exceedsCampaignLimit && (
+        <div role="alert" className="mb-3 rounded-md border border-red-300 bg-red-50 dark:bg-red-950/30 dark:border-red-700 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+          {t("You can select at most {{max}} campaigns when No Condition is selected.", { max: maxCampaigns })}
+        </div>
+      )}
       {loading && <p role="status">{t('Loading campaigns...')}</p>}
       {loadError && <div role="alert"><p>{t(loadError)}</p><button type="button" onClick={() => setRetry((value) => value + 1)}>{t('Retry')}</button></div>}
       {!loading && !loadError && !campaigns.length && <p>{t('No campaigns available. Create or select a profile with campaigns first.')}</p>}

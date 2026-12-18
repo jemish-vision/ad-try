@@ -1,4 +1,5 @@
 import axios from "axios";
+import { getMarketplaceMinBid } from "../../helper/currencyCode/CurrencyCode";
 
 const api = `${process.env.REACT_APP_API_BASE}/api/recommendation/`
 const authToken = localStorage.getItem('sellerToken')
@@ -42,8 +43,13 @@ const ApiGetRecommendation = (data) => {
         .then(res => res.data).catch(res => res.data)
 }
 
+const ApiReorderRecommendations = (data) => {
+    return axios.post(`${api}reorderRecommendations`, data, { headers, skipLoader: true })
+        .then(res => res.data).catch(res => res.data)
+}
+
 const ApiGetTotalRecommendationCount = (data) => {
-    return axios.post(`${api}getTotalRecommendationCount`, data, { headers })
+    return axios.post(`${api}getTotalRecommendationCount`, data, { headers: { ...headers, 'x-skip-loader': true }, skipLoader: true })
         .then(res => res.data).catch(res => res.data)
 }
 
@@ -52,15 +58,41 @@ const ApiGetRecommendationData = (id, data) => {
         .then(res => res.data).catch(res => res.data)
 }
 
+export function getInitialRecommendationDetailParams(gridName, currencyCode, countryCode) {
+    return {
+        page: 1,
+        perPage: 25,
+        ...(gridName === "Targeting" && {
+            targetingModal: true,
+            filterType: "all",
+            minimumBid: getMarketplaceMinBid(currencyCode, countryCode, null),
+            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        }),
+    };
+}
+
 const ApiDeleteRecommendation = (id, data) => {
     return axios.post(`${api}deleteRecommendation/${id}`, data, { headers, timeout: 120000 })
         .then(res => res.data).catch(res => res.data)
 }
 
-const ApiApplyRuleRecommendation = (id, data) => {
-    return axios.post(`${api}applyRuleRecommendation/${id}`, data, { headers, timeout: 180000 })
+const ApiApplyRuleRecommendation = (id, data, options = {}) => {
+    return axios.post(`${api}applyRuleRecommendation/${id}`, data, {
+        headers: { ...headers, ...(options.headers || {}) },
+        timeout: 180000,
+    })
         .then(res => res.data).catch(res => res.data)
 }
+
+const ApiBulkUpdateRuleDateFilter = (data) => {
+    return axios.post(`${api}bulkUpdateRuleDateFilter`, data, { headers })
+        .then(res => res.data).catch(res => res.data);
+};
+
+const ApiCopyRulesToProfiles = (data) => {
+    return axios.post(`${api}copyRulesToProfiles`, data, { headers })
+        .then(res => res.data).catch(res => res.data);
+};
 
 const ApiExportRecommandationRule = (data) => {
     return axios.post(`${api}exportRecommandationRule`, data, { headers, responseType: "blob" })
@@ -72,7 +104,38 @@ const ApiImportRecommandationRule = (data) => {
         .then(res => res.data).catch(res => res.data)
 }
 
+const ApiGetRecommendationsHub = (data) => {
+    const dashboardApi = `${process.env.REACT_APP_API_BASE}/api/dashboard/`;
+    return axios.post(`${dashboardApi}recommendations-hub`, data, { headers: { ...headers, 'x-skip-loader': true }, skipLoader: true })
+        .then(res => res.data).catch(res => res.data);
+};
+
+// Tags for recommendation configurations
+const ApiGetRecommendationTags = (data) => {
+    return axios.post(`${api}tags`, data, { headers: { ...headers, 'x-skip-loader': true }, skipLoader: true })
+        .then(res => res.data).catch(res => res?.response?.data || res?.data)
+}
+
+const ApiCreateRecommendationTag = (data) => {
+    return axios.post(`${api}tags/create`, data, { headers: { ...headers, 'x-skip-loader': true }, skipLoader: true })
+        .then(res => res.data).catch(res => res?.response?.data || res?.data)
+}
+
+const ApiRenameRecommendationTag = (data) => {
+    return axios.post(`${api}tags/rename`, data, { headers })
+        .then(res => res.data).catch(res => res?.response?.data || res?.data)
+}
+
+const ApiDeleteRecommendationTag = (data) => {
+    return axios.post(`${api}tags/delete`, data, { headers })
+        .then(res => res.data).catch(res => res?.response?.data || res?.data)
+}
+
 export {
+    ApiGetRecommendationTags,
+    ApiCreateRecommendationTag,
+    ApiRenameRecommendationTag,
+    ApiDeleteRecommendationTag,
     ApiGetRules,
     ApiGetRuleById,
     ApiUpdateRules,
@@ -81,13 +144,17 @@ export {
     ApiDeleteRule,
 
     ApiGetRecommendation,
+    ApiReorderRecommendations,
     ApiGetTotalRecommendationCount,
     ApiGetRecommendationData,
     ApiDeleteRecommendation,
 
     ApiApplyRuleRecommendation,
 
+    ApiBulkUpdateRuleDateFilter,
+    ApiCopyRulesToProfiles,
     ApiExportRecommandationRule,
     ApiImportRecommandationRule,
+    ApiGetRecommendationsHub,
 };
 

@@ -1,7 +1,6 @@
 node_modules
 logs
-.env*
-.env.*
+.env
 nodemon.json
 uploads/*
 api-server/public/productImages

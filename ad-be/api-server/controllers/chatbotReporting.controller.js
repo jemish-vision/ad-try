@@ -54,6 +54,19 @@ function createChatController({
 } = {}) {
   return async function handleChat(req, res) {
     try {
+      // AI credits (when the route is metered): hold credits before any model call.
+      if (req.aiMeter) {
+        try {
+          await req.aiMeter.reserve();
+        } catch (creditErr) {
+          const { AiCreditsError } = require('../services/aiCredits/aiCredit.service');
+          if (!(creditErr instanceof AiCreditsError)) throw creditErr;
+          const { creditErrorBody } = require('../services/aiCredits/withAiCredits');
+          const body = creditErrorBody(creditErr);
+          // 200 + error code, like the other AI routes (/customer/chatbot, analyzeListingWithAI)
+          return res.status(200).json({ isSuccess: false, error: { code: body.code, message: body.message, aiCredits: body.aiCredits }, replyMessage: body.message });
+        }
+      }
       const profileIds = req.body?.profileIds || [];
       let activeProfile = req.body?.activeProfile;
       if (!activeProfile && profileIds.length) {
@@ -85,6 +98,8 @@ function createChatController({
       });
 
       if (result.error) {
+        req.aiMeter?.markFailed(result.error.code || result.error.message || 'Chat error');
+        await req.aiMeter?.finalize?.(res);
         return res.status(result.error.statusCode || 500).json({
           isSuccess: false,
           error: result.error,
@@ -92,6 +107,7 @@ function createChatController({
         });
       }
 
+      await req.aiMeter?.finalize?.(res);
       return res.status(200).json({
         isSuccess: true,
         ...result,

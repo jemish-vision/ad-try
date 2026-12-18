@@ -12,7 +12,7 @@ import { ProfileContext } from "../../../../helper/usecontext/useContext";
 import useSpConnection from "../../../../helper/hooks/useSpConnection";
 import SpAccountNotConnected from "../../../../common/components/SpAccountNotConnected";
 import { SYSTEM_PAGES, PAGE_ACTIONS } from "src/common/constants";
-import { PermissionCheck } from "../../../../helper/permission/PermissionCheck";
+import { PermissionCheck, getCurrentProfileType } from "../../../../helper/permission/PermissionCheck";
 
 import { ShadcnDateRangePicker as DateRangePicker } from "../../../../components/ui/date-range-picker";
 import { predefinedRanges } from "../../../../common/helper/calendarValues/calendarValues";
@@ -50,6 +50,9 @@ const getStatusCfg = (status, isDark) => {
         IN_TRANSIT: { label: "In Transit", color: "#38bdf8", bg: "rgba(6, 182, 212, 0.15)", dot: "#06b6d4" },
         DELIVERED: { label: "Delivered", color: "#34d399", bg: "rgba(16, 185, 129, 0.15)", dot: "#22c55e" },
         CHECKED_IN: { label: "Checked In", color: "#60a5fa", bg: "rgba(59, 130, 246, 0.15)", dot: "#3b82f6" },
+        SHORTAGE: { label: "Shortage", color: "#f87171", bg: "rgba(239, 68, 68, 0.15)", dot: "#ef4444" },
+        MATCHED: { label: "Matched", color: "#34d399", bg: "rgba(16, 185, 129, 0.15)", dot: "#22c55e" },
+        OVER_RECEIVED: { label: "Over Received", color: "#fbbf24", bg: "rgba(245, 158, 11, 0.15)", dot: "#f59e0b" },
     } : {
         WORKING: { label: "Working", color: "#6b7280", bg: "#f3f4f6", dot: "#9ca3af" },
         READY_TO_SHIP: { label: "Ready to Ship", color: "#1d4ed8", bg: "#dbeafe", dot: "#3b82f6" },
@@ -62,6 +65,9 @@ const getStatusCfg = (status, isDark) => {
         IN_TRANSIT: { label: "In Transit", color: "#0e7490", bg: "#cffafe", dot: "#06b6d4" },
         DELIVERED: { label: "Delivered", color: "#14532d", bg: "#dcfce7", dot: "#22c55e" },
         CHECKED_IN: { label: "Checked In", color: "#1d4ed8", bg: "#dbeafe", dot: "#3b82f6" },
+        SHORTAGE: { label: "Shortage", color: "#991b1b", bg: "#fee2e2", dot: "#ef4444" },
+        MATCHED: { label: "Matched", color: "#14532d", bg: "#dcfce7", dot: "#22c55e" },
+        OVER_RECEIVED: { label: "Over Received", color: "#92400e", bg: "#fef3c7", dot: "#f59e0b" },
     };
     return variants[status] || defaultCfg;
 };
@@ -141,20 +147,27 @@ function Reconciliation({ isDark }) {
     const [loading, setLoading] = useState(false);
 
     const [rowData, setRowData] = useState([]);
+    const isVendor = getCurrentProfileType() === "vendor";
 
-    const [statusOptions] = useState([
-        { value: "WORKING", label: "WORKING" },
-        { value: "READY_TO_SHIP", label: "READY TO SHIP" },
-        { value: "SHIPPED", label: "SHIPPED" },
-        { value: "RECEIVING", label: "RECEIVING" },
-        { value: "CANCELLED", label: "CANCELLED" },
-        { value: "DELETED", label: "DELETED" },
-        { value: "CLOSED", label: "CLOSED" },
-        { value: "ERROR", label: "ERROR" },
-        { value: "IN_TRANSIT", label: "IN TRANSIT" },
-        { value: "DELIVERED", label: "DELIVERED" },
-        { value: "CHECKED_IN", label: "CHECKED IN" },
-    ]);
+    const statusOptions = isVendor
+        ? [
+            { value: "SHORTAGE", label: "SHORTAGE" },
+            { value: "MATCHED", label: "MATCHED" },
+            { value: "OVER_RECEIVED", label: "OVER RECEIVED" },
+        ]
+        : [
+            { value: "WORKING", label: "WORKING" },
+            { value: "READY_TO_SHIP", label: "READY TO SHIP" },
+            { value: "SHIPPED", label: "SHIPPED" },
+            { value: "RECEIVING", label: "RECEIVING" },
+            { value: "CANCELLED", label: "CANCELLED" },
+            { value: "DELETED", label: "DELETED" },
+            { value: "CLOSED", label: "CLOSED" },
+            { value: "ERROR", label: "ERROR" },
+            { value: "IN_TRANSIT", label: "IN TRANSIT" },
+            { value: "DELIVERED", label: "DELIVERED" },
+            { value: "CHECKED_IN", label: "CHECKED IN" },
+        ];
 
     const [pagination, setPagination] = useState({ currentPage: 1, perPage: 25, totalRecords: 0 });
 
@@ -279,7 +292,7 @@ function Reconciliation({ isDark }) {
     // ── COLUMNS ───────────────────────────────────────────────────────────────────
     const columns = [
         {
-            headerName: t("Shipment Name"),
+            headerName: isVendor ? t("PO / Vendor Code") : t("Shipment Name"),
             field: "shipmentName",
             minWidth: 300,
             flex: 1,
@@ -359,7 +372,7 @@ function Reconciliation({ isDark }) {
         },
 
         {
-            headerName: t("SKUs"),
+            headerName: isVendor ? t("Items") : t("SKUs"),
             field: "totalSkus",
             width: 80,
             sortable: true,
@@ -387,7 +400,7 @@ function Reconciliation({ isDark }) {
         },
 
         {
-            headerName: t("Units (Received / Expected)"),
+            headerName: isVendor ? t("Units (Received / Ordered)") : t("Units (Received / Expected)"),
             field: "totalShippedUnits",
             minWidth: 250,
             sortable: true,
@@ -512,7 +525,7 @@ function Reconciliation({ isDark }) {
                                 background: cfg.dot,
                                 flexShrink: 0,
                             }} />
-                            {cfg.label}
+                            {t(cfg.label)}
                         </span>
                     </div>
                 );
@@ -545,7 +558,7 @@ function Reconciliation({ isDark }) {
                                     setShowDetailsModal(true);
                                 }}
                             >
-                                View Shipment →
+                                {t("View Shipment")} →
                                 {isClosed && missingUnits > 0 && (
                                     <span style={{
                                         display: "inline-flex",

@@ -42,6 +42,10 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
     const [productsCurrentPage, setProductsCurrentPage] = useState(1);
     const [productsHasMore, setProductsHasMore] = useState(true);
     const [selectedProduct, setSelectedProduct] = useState(null);
+    const [showUnpricedCompetitors, setShowUnpricedCompetitors] = useState(false);
+    // Vendor accounts without a sibling Seller profile have no offer prices.
+    const [priceAvailable, setPriceAvailable] = useState(true);
+    const [dataUpdatedOn, setDataUpdatedOn] = useState(null);
 
     // ── Brands Tab State ──────────────────────────────────────────────────────
     const [brandsLoading, setBrandsLoading] = useState(false);
@@ -88,6 +92,9 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
         setProductsCurrentPage(1);
         setProductsHasMore(true);
         setSelectedProduct(null);
+        setShowUnpricedCompetitors(false);
+        setPriceAvailable(true);
+        setDataUpdatedOn(null);
         setBrandsData(null);
         setSelectedBrand(null);
         setBrandProducts([]);
@@ -117,6 +124,9 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
             const res = await ApiGetCompetitorsLists(body);
             if (res?.isSuccess) {
                 const lists = res.data.lists || [];
+                setShowUnpricedCompetitors(Boolean(res.data.showUnpriced));
+                setPriceAvailable(res.data.priceAvailable !== false);
+                setDataUpdatedOn(res.data.dataUpdatedOn || null);
                 if (isLoadMore) {
                     setAllProducts(p => [...p, ...lists]);
                 } else {
@@ -166,6 +176,9 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
             const res = await ApiGetCompetitorsLists(body);
             if (res?.isSuccess) {
                 const lists = res.data.lists || [];
+                setShowUnpricedCompetitors(Boolean(res.data.showUnpriced));
+                setPriceAvailable(res.data.priceAvailable !== false);
+                setDataUpdatedOn(res.data.dataUpdatedOn || null);
                 isLoadMore ? setBrandProducts(p => [...p, ...lists]) : setBrandProducts(lists);
                 setBrandProductsCurrentPage(res.data.currentPage);
                 setBrandProductsHasMore(res.data.currentPage < res.data.totalPages);
@@ -257,6 +270,8 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
     // ── Sort label helper ─────────────────────────────────────────────────────
     const getSortLabel = (fieldName, sortOrder) => {
         if (fieldName === "price") return sortOrder === 1 ? t("Price: Low to High") : t("Price: High to Low");
+        if (fieldName === "classificationRanks") return t("Best sales rank first");
+        if (fieldName === "brand") return t("Brand A to Z");
         return t("Custom");
     };
 
@@ -355,11 +370,17 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
             {/* Right: price + CTA */}
             <div className="product-right">
                 <div style={{ textAlign: "end" }}>
-                    <p className="price">{formatPrice(product.price)}</p>
-                    {product.price?.amount && product.unitValue && product.unitType && (
-                        <p className="per-unit">
-                            {getCurrencySymbol(product.price?.currency || currencyCode)}{(product.price.amount / product.unitValue).toFixed(2)}/{product.unitType}
-                        </p>
+                    {priceAvailable ? (
+                        <>
+                            <p className="price">{formatPrice(product.price)}</p>
+                            {product.price?.amount && product.unitValue && product.unitType && (
+                                <p className="per-unit">
+                                    {getCurrencySymbol(product.price?.currency || currencyCode)}{(product.price.amount / product.unitValue).toFixed(2)}/{product.unitType}
+                                </p>
+                            )}
+                        </>
+                    ) : (
+                        <p className="per-unit">{t("Price not available")}</p>
                     )}
                 </div>
                 <button
@@ -478,7 +499,9 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
                     <div className="detail-footer">
                         <div>
                             <span className="detail-label">{t("Price")}</span>
-                            <p className="detail-price">{formatPrice(product.price)}</p>
+                            <p className="detail-price">
+                                {priceAvailable ? formatPrice(product.price) : t("Not available for this account type")}
+                            </p>
                         </div>
                         <button
                             type="button"
@@ -498,7 +521,7 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
         const sym = getCurrencySymbol(currencyCode);
         return (
             <div className="applied-chips-row">
-                {filters.minPrice && (
+                {priceAvailable && filters.minPrice && (
                     <span className="applied-chip">
                         {t("Min")} {sym}{filters.minPrice}
                         <button className="chip-remove" onClick={() => {
@@ -508,7 +531,7 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
                         }}>×</button>
                     </span>
                 )}
-                {filters.maxPrice && (
+                {priceAvailable && filters.maxPrice && (
                     <span className="applied-chip">
                         {t("Max")} {sym}{filters.maxPrice}
                         <button className="chip-remove" onClick={() => {
@@ -556,11 +579,11 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
                     <AppliedFilterChips />
                     <p className="list-meta">
                         <i className="fa fa-box list-meta-icon" />
-                        {t("{{count}} products found", { count: productsData?.totalRecords || allProducts?.filter(x => x?.price)?.length })}
+                        {t("{{count}} products found", { count: productsData?.totalRecords || allProducts?.length })}
                     </p>
                 </div>
                 <div className="products-list">
-                    {allProducts?.filter(x => x?.price)?.map((product, index) => (
+                    {allProducts?.filter(x => x?.price || showUnpricedCompetitors)?.map((product, index) => (
                         <ProductCard
                             key={`${product.asin}_${index}`}
                             product={product?.amazonData}
@@ -607,7 +630,7 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
                             <span className="brand-product-count">— {t("{{count}} products", { count: selectedBrand?.count })}</span>
                         </div>
                     </div>
-                    {brandProducts?.filter(x => x?.price && x?.price)?.map((product, index) => (
+                    {brandProducts?.filter(x => x?.price || showUnpricedCompetitors)?.map((product, index) => (
                         <ProductCard
                             key={`${product.asin}_${index}`}
                             product={product?.amazonData}
@@ -677,6 +700,11 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
                             {!isDrillDown && (
                                 <p className="header-subtitle text-xs text-slate-500 dark:text-white/50 font-medium mt-0.5">{t("Analyze competitors & their products")}</p>
                             )}
+                            {!isDrillDown && dataUpdatedOn && (
+                                <p className="text-[11px] text-slate-400 dark:text-white/40 mt-0.5">
+                                    {t("Competitor data updated on {{date}}", { date: dataUpdatedOn })}
+                                </p>
+                            )}
                         </div>
                     </div>
                 </DialogHeader>
@@ -730,6 +758,7 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
 
                 <div className="filter-modal-body p-4 max-h-[60vh] overflow-y-auto">
                     {/* ── Price Range ─────────────────────────────────────── */}
+                    {priceAvailable ? (
                     <div className="filter-section">
                         <p className="filter-section-label">
                             {t("Price Range")} ({getCurrencySymbol(currencyCode)})
@@ -760,6 +789,14 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
                             </div>
                         </div>
                     </div>
+                    ) : (
+                    <div className="filter-section">
+                        <p className="filter-section-label">{t("Price")}</p>
+                        <p className="text-xs text-slate-500 dark:text-white/50 m-0">
+                            {t("Prices are not available for a Vendor account without a connected Seller profile.")}
+                        </p>
+                    </div>
+                    )}
 
                     <div className="filter-section">
                         <p className="filter-section-label">
@@ -767,8 +804,12 @@ function CompetitorModal({ isOpen, onClose, profileId, asin }) {
                         </p>
                         <div className="sort-options">
                             {[
-                                { fieldName: "price", sortOrder: 1, label: t("Price: Low to High"), icon: "fa-arrow-up" },
-                                { fieldName: "price", sortOrder: -1, label: t("Price: High to Low"), icon: "fa-arrow-down" },
+                                ...(priceAvailable ? [
+                                    { fieldName: "price", sortOrder: 1, label: t("Price: Low to High"), icon: "fa-arrow-up" },
+                                    { fieldName: "price", sortOrder: -1, label: t("Price: High to Low"), icon: "fa-arrow-down" },
+                                ] : []),
+                                { fieldName: "classificationRanks", sortOrder: 1, label: t("Best sales rank first"), icon: "fa-arrow-up" },
+                                { fieldName: "brand", sortOrder: 1, label: t("Brand A to Z"), icon: "fa-arrow-down-a-z" },
                             ].map(opt => {
                                 const active = draftFilters.fieldName === opt.fieldName && draftFilters.sortOrder === opt.sortOrder;
                                 return (

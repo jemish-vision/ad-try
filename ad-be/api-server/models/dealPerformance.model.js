@@ -37,6 +37,15 @@ const dealPerformanceSchema = new mongoose.Schema(
       type: Number,
       trim: true,
     },
+    accountType: {
+      type: String,
+      enum: ["SELLER", "VENDOR"],
+      default: "SELLER",
+    },
+    vendorId: {
+      type: String,
+      trim: true,
+    },
     promotionId: {
       type: String,
       required: true,
@@ -95,10 +104,13 @@ const dealPerformanceSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-// Unique index to prevent duplicate deals per profile
-dealPerformanceSchema.index({ profileId: 1, promotionId: 1 }, { unique: true });
+// Account-scoped identity supports multiple configs and Seller/Vendor sources.
+dealPerformanceSchema.index(
+  { configId: 1, profileId: 1, accountType: 1, promotionId: 1 },
+  { unique: true, name: "configId_1_profileId_1_accountType_1_promotionId_1" }
+);
 
 // Index for dashboard queries
-dealPerformanceSchema.index({ profileId: 1, startDateTime: -1, status: 1 });
+dealPerformanceSchema.index({ configId: 1, profileId: 1, accountType: 1, startDateTime: -1, status: 1 });
 
 module.exports = mongoose.model("dealPerformance", dealPerformanceSchema);

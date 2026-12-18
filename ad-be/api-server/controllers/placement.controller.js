@@ -1,5 +1,10 @@
+const { runWithRuleSlot } = require("../services/automation/ruleSlotExecution.service");
+const { CUSTOM_SLOT_TYPE, validateCustomHourlySchedule, findCustomHourlySlot, isHourlyIntervalDue, isBaselineWindow, assertCustomWindowOpen, restoreCustomHourlyChanges } = require("../helpers/customHourlySchedule");
+const { isExpiredAutoRevertRule, autoRevertExpiredTimeBasedRule } = require("../helpers/timeBasedRuleAutoRevert");
+const { runHistoricalAdsReportPhase } = require("../services/historicalAdsReportPhase.service");
 const { getConditionRows, captureManualSelection, prepareSnapshotBulkUpdates, updateSnapshotHistory } = require("../helpers/ruleConditionSnapshotHelper");
 const { validateCampaignAssignment } = require("../helper/ruleCampaignAssignment");
+const { isNoConditionRule, aggregateNoConditionCampaignChunks, checkLowStockInChunks } = require("../helper/ruleNoCondition.helper");
 
 const { sanitizeQueryObject } = require("../helper/sanitizeQuery");
 const moment = require("moment-timezone");
@@ -9,7 +14,6 @@ const crypto = require("crypto");
 const mongoose = require("mongoose");
 const { ObjectId } = mongoose.Types;
 const fs = require("fs");
-const zlib = require("node:zlib");
 const path = require("path");
 const axios = require("axios");
 const ExcelJS = require("exceljs");
@@ -21,11 +25,13 @@ const { streamArray } = require("stream-json/streamers/StreamArray");
 
 const cronJobSchema = require("../models/cronJob.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
+const { reportRequestFailureReason, syncNotCompletedReason, SB_REPORT_UNSUPPORTED, SB_REPORT_RETRY, recordSponsoredBrandsRequestError } = require("../helpers/cronHistoryError.helper");
 const placementRulesSchema = require("../models/placementRules.model");
 const profileSchema = require("../models/profiles.model");
 const placementSchema = require("../models/placement.model");
 // const campaignSchema = require("../models/campaign.model");
 const { logAudit } = require("../helpers/auditHelper");
+const { auditValues, readAuditValues, ruleAuditFields } = require("../helpers/auditChanges");
 const campaignChangeHistorySchema = require("../models/campaignChangeHistory.model");
 const reportsSchema = require("../models/report.model");
 const placementRuleHistorySchema = require("../models/placementRuleHistory.model");
@@ -47,7 +53,6 @@ const {
   getAccessToken,
   getProfile,
   getRuleDate,
-  unzipReport,
   calcMetrics,
   removeCampaignIdFromQuery,
   safeJSON,
@@ -58,7 +63,6 @@ const {
   getRuleSettings,
   safeJsonParse,
   getAllowedSyncProfiles,
-  validateReportFile,
   getAxiosErrorMessage,
 } = require("../helper/common");
 
@@ -70,12 +74,23 @@ const { isDuplicatePlacementRule, checkDuplicatePlacementRule } = require("../he
 const amazonAxios = require("../helper/amazonAxios");
 const { processBatchUpdates } = require("../services/amazonBatchService");
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
-const { stageReportFileInRedis } = require("../services/reportFileStager.service");
+const { stageDownloadedAdsReport } = require("../services/adsReportImport.service");
 const { processStagedReportBatches } = require("../services/reportBatchWriter.service");
 const { getRunManifest } = require("../services/reportStaging.service");
-const { linkReportHistory } = require("../services/reportHistoryCompletion.service");
+const { linkReportHistory, finalizeReportHistory } = require("../services/reportHistoryCompletion.service");
 
 exports.cronGeneratePlacementReport = async (generateWeeklyReport = false, generateBiWeeklyReport = false, pastSyncObj = null) => {
+  const historicalScope = pastSyncObj || (typeof generateBiWeeklyReport === "object" ? generateBiWeeklyReport : null);
+  if (historicalScope?.reportPhase) {
+    return runHistoricalAdsReportPhase(historicalScope, {
+      group: "TARGETING", reportName: "PLACEMENTS", getAllowedSyncProfiles, getAccessToken,
+      types: [
+        { reportTypeId: "spCampaigns", entity: "placement", run: (profile, credentials, phase) => spGenerateReport(profile.profileId, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, profile.timezone, profile.currencyCode, false, phase) },
+        { reportTypeId: "sbCampaignPlacement", entity: "sbPlacement", run: (profile, credentials, phase) => sbGenerateReport(profile.profileId, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, profile.timezone, profile.currencyCode, false, phase) }
+      ],
+    });
+  }
+
   try {
     if (typeof generateBiWeeklyReport === "object" && generateBiWeeklyReport !== null) {
       pastSyncObj = generateBiWeeklyReport;
@@ -85,9 +100,9 @@ exports.cronGeneratePlacementReport = async (generateWeeklyReport = false, gener
     const { profileId, configId, cronjobid, recurring = true } = pastSyncObj ?? {};
     const cronName = generateBiWeeklyReport
       ? "BiWeekly Report"
-      : generateWeeklyReport || pastSyncObj != null
-      ? "Weekly Report"
-      : "Placement Report";
+      : generateWeeklyReport || pastSyncObj?.isWeekly
+        ? "Weekly Report"
+        : "Placement Report";
 
     const allowedProfiles = await getAllowedSyncProfiles("TARGETING", "ads", recurring);
     const getProfileId = (await profileSchema.find({ isActive: true, isAdsSyncEnabled: true, ...(profileId && { profileId }), ...(configId && { configId }) }).lean())
@@ -99,7 +114,7 @@ exports.cronGeneratePlacementReport = async (generateWeeklyReport = false, gener
       if (cronjobid) {
         await cronJobHistorySchema.findByIdAndUpdate(
           cronjobid,
-          { status: "FAILED" },
+          { status: "FAILED", error: syncNotCompletedReason("TARGETING", "ads") },
           { new: true }
         );
       }
@@ -138,22 +153,28 @@ exports.cronGeneratePlacementReport = async (generateWeeklyReport = false, gener
           if (pastSyncObj.endDate) endDate = pastSyncObj.endDate;
         }
 
-        let getCronData;
+        let getCronData = null;
         if (recurring) {
-          getCronData = await cronJobHistorySchema.findOneAndUpdate(
-            {
+          try {
+            getCronData = new cronJobHistorySchema({
               configId: profile.configId,
               profileId: profile.profileId,
               cronName: cronName,
               historyDate: currentDate,
-            },
-            {
-              $set: {
-                status: "PENDING",
-              }
-            },
-            { new: true, upsert: true }
-          ).lean();
+              status: "PENDING",
+              details: {
+                startedAt: new Date().toISOString(),
+                startDate,
+                endDate,
+              },
+            });
+            await getCronData.save();
+          } catch (saveErr) {
+            cron_logs({
+              message: `[${cronName}] Failed to create cron history for profile ${profile.profileId}: ${saveErr.message}`,
+              log_type: "warn",
+            });
+          }
         }
 
         const reportSpResponse = await spGenerateReport(
@@ -198,12 +219,12 @@ exports.cronGeneratePlacementReport = async (generateWeeklyReport = false, gener
           if (recurring && getCronData?._id) {
             await cronJobHistorySchema.findByIdAndUpdate(
               getCronData._id,
-              { status: "FAILED" },
+              { status: "FAILED", error: reportRequestFailureReason({ SP: reportSpResponse, SB: reportSbResponse }) },
               { new: true }
             );
           }
           return "ERROR";
-        } else if (recurring && reportSpResponse === "COMPLETED" && reportSbResponse === "COMPLETED") {
+        } else if (recurring && reportSpResponse === "COMPLETED" && (reportSbResponse === "COMPLETED" || reportSbResponse === SB_REPORT_UNSUPPORTED)) {
           if (getCronData?._id) {
             await cronJobHistorySchema.findByIdAndUpdate(
               getCronData._id,
@@ -214,7 +235,7 @@ exports.cronGeneratePlacementReport = async (generateWeeklyReport = false, gener
           return "COMPLETED";
         }
 
-        if (!recurring && cronjobid && reportSpResponse == "COMPLETED" && reportSbResponse == "COMPLETED") {
+        if (!recurring && cronjobid && reportSpResponse == "COMPLETED" && (reportSbResponse === "COMPLETED" || reportSbResponse === SB_REPORT_UNSUPPORTED)) {
           await cronJobHistorySchema.findByIdAndUpdate(
             cronjobid,
             { status: "COMPLETED" },
@@ -223,7 +244,7 @@ exports.cronGeneratePlacementReport = async (generateWeeklyReport = false, gener
           return "COMPLETED";
         }
 
-        return reportSpResponse;
+        return reportSbResponse === SB_REPORT_RETRY ? "PENDING" : reportSpResponse;
 
       } else {
         return cron_logs({
@@ -256,12 +277,20 @@ async function spGenerateReport(
   configId,
   timezone,
   currencyCode,
-  recurring = false
+  recurring = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
   const getAccount = await getProfile(configId, profileId);
 
   let existing;
-  if (!recurring) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring) {
     existing = await reportsSchema.findOne({
       startDate,
       endDate,
@@ -287,6 +316,10 @@ async function spGenerateReport(
     }).sort({ createdAt: -1 }).lean();
   }
 
+  if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+
   if (!existing) {
     let createResp;
     try {
@@ -294,7 +327,7 @@ async function spGenerateReport(
       const purchasesCol = isVendor ? "purchases14d" : "purchases7d";
       const salesCol = isVendor ? "sales14d" : "sales7d";
       const unitsCol = isVendor ? "unitsSoldClicks14d" : "unitsSoldClicks7d";
-      createResp = await retryWithBackoff(() => amazonAxios({
+      createResp = await phaseRetry(() => amazonAxios({
         method: "POST",
         url: `${getAccount.amazonUrl}/reporting/reports`,
         headers: {
@@ -344,27 +377,37 @@ async function spGenerateReport(
       return "ERROR";
     }
 
+    if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
+
     await reportsSchema.create({
       profileId,
       configId,
       reportId: createResp?.data?.reportId,
-      startDate: createResp?.data?.startDate,
-      endDate: createResp?.data?.endDate,
+      startDate: historicalPhase ? startDate : createResp?.data?.startDate,
+      endDate: historicalPhase ? endDate : createResp?.data?.endDate,
       status: createResp?.data?.status,
       adProduct: createResp?.data?.configuration?.adProduct,
-      reportTypeId: createResp?.data?.configuration?.reportTypeId,
+      reportTypeId: historicalPhase ? "spCampaigns" : createResp?.data?.configuration?.reportTypeId,
       reportName: "PLACEMENTS",
     });
 
     return createResp.data.status;
   }
 
-  if (existing.status === "STAGED" && existing.importRunId && await getRunManifest(existing.importRunId)) {
-    return "STAGED";
+  if (existing.status === "STAGED") {
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+    if (lastActivity < twoHoursAgo) {
+      await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+      existing = null;
+    } else {
+      processStagedReportBatches(["placement"]).catch(() => { });
+      return "STAGED";
+    }
   }
 
   // 2️⃣ Poll status
-  const statusResp = await retryWithBackoff(() => amazonAxios({
+  const statusResp = await phaseRetry(() => amazonAxios({
     method: "GET",
     url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
     headers: {
@@ -375,32 +418,18 @@ async function spGenerateReport(
     meta: { configId: configId, tokenKey: "adsAccessToken" }
   }));
 
+  if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
   if (statusResp.data.status !== "COMPLETED") {
     return statusResp.data.status;
   }
 
   // 3️⃣ Download file
-  const zipPath = path.resolve(__dirname, "../../uploads/placements/sp-report", `${existing.reportId}.gz.json`);
-  const extractionPath = zipPath.replace(".gz.json", ".json");
-
-  await downloadFile(statusResp.data.url, zipPath);
-  await unzipReport(zipPath, extractionPath);
-
-  const check = validateReportFile(extractionPath);
-  if (!check.isValid) {
-    cron_logs({
-      message: `[Placement Report SP] Skipping profile ${profileId} because report JSON is invalid: ${check.reason}`,
-      log_type: "warn"
-    });
-    await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "FAILED" } });
-    return "FAILED";
-  }
-
-  await stagePlacementReport({
-    entity: "placement", existing, extractionPath, profileId, configId,
+  return await stagePlacementReport({
+      url: statusResp.data.url, retryOnFailure: Boolean(historicalPhase),
+    entity: "placement", existing, profileId, configId,
     accountType: getAccount?.type, startDate, endDate,
   });
-  return "STAGED";
 
 };
 
@@ -412,12 +441,20 @@ async function sbGenerateReport(
   configId,
   timezone,
   currencyCode,
-  recurring = false
+  recurring = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
   const getAccount = await getProfile(configId, profileId);
 
   let existing;
-  if (!recurring) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring) {
     existing = await reportsSchema.findOne({
       startDate,
       endDate,
@@ -443,10 +480,14 @@ async function sbGenerateReport(
     }).sort({ createdAt: -1 }).lean();
   }
 
+  if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+
   if (!existing) {
     let createResp;
     try {
-      createResp = await retryWithBackoff(() => amazonAxios({
+      const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
         method: "POST",
         url: `${getAccount.amazonUrl}/reporting/reports`,
         headers: {
@@ -457,7 +498,7 @@ async function sbGenerateReport(
         },
         data: {
           name: "",
-          startDate: startDate,
+          startDate: reqStartDate,
           endDate: endDate,
           configuration: {
             adProduct: "SPONSORED_BRANDS",
@@ -485,35 +526,51 @@ async function sbGenerateReport(
         },
         meta: { configId, tokenKey: "adsAccessToken" },
       }));
+      createResp = historicalPhase?.postWithRetention
+        ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+        : await submitPost(startDate);
+      if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
     } catch (createErr) {
       cron_logs({
         message: `[Placement Report SB] Report creation failed for profile ${profileId}: ${getAxiosErrorMessage(createErr)}`,
         log_type: "warn"
       });
-      return "ERROR";
+      return recordSponsoredBrandsRequestError(reportsSchema, {
+        profileId, configId, reportName: "PLACEMENTS", reportTypeId: "sbCampaignPlacement", startDate, endDate,
+      }, createErr, getAxiosErrorMessage);
     }
+
+    if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
 
     await reportsSchema.create({
       profileId,
       configId,
       reportId: createResp?.data?.reportId,
-      startDate: createResp?.data?.startDate,
-      endDate: createResp?.data?.endDate,
+      startDate: historicalPhase ? startDate : createResp?.data?.startDate,
+      endDate: historicalPhase ? endDate : createResp?.data?.endDate,
       status: createResp?.data?.status,
       adProduct: createResp?.data?.configuration?.adProduct,
-      reportTypeId: createResp?.data?.configuration?.reportTypeId,
+      reportTypeId: historicalPhase ? "sbCampaignPlacement" : createResp?.data?.configuration?.reportTypeId,
       reportName: "PLACEMENTS",
     });
 
     return createResp.data.status;
   }
 
-  if (existing.status === "STAGED" && existing.importRunId && await getRunManifest(existing.importRunId)) {
-    return "STAGED";
+  if (existing.status === "STAGED") {
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+    if (lastActivity < twoHoursAgo) {
+      await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+      existing = null;
+    } else {
+      processStagedReportBatches(["sbPlacement"]).catch(() => { });
+      return "STAGED";
+    }
   }
 
   // 2️⃣ Poll status
-  const statusResp = await retryWithBackoff(() => amazonAxios({
+  const statusResp = await phaseRetry(() => amazonAxios({
     method: "GET",
     url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
     headers: {
@@ -524,76 +581,38 @@ async function sbGenerateReport(
     meta: { configId: configId, tokenKey: "adsAccessToken" }
   }));
 
+  if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
   if (statusResp.data.status !== "COMPLETED") {
     return statusResp.data.status;
   }
 
   // 3️⃣ Download file
-  const zipPath = path.resolve(__dirname, "../../uploads/placements/sb-report", `${existing.reportId}.gz.json`);
-  const extractionPath = zipPath.replace(".gz.json", ".json");
-
-  await downloadFile(statusResp.data.url, zipPath);
-  await unzipReport(zipPath, extractionPath);
-
-  const check = validateReportFile(extractionPath);
-  if (!check.isValid) {
-    cron_logs({
-      message: `[Placement Report SB] Skipping profile ${profileId} because report JSON is invalid: ${check.reason}`,
-      log_type: "warn"
-    });
-    await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "FAILED" } });
-    return "FAILED";
-  }
-
-  await stagePlacementReport({
-    entity: "sbPlacement", existing, extractionPath, profileId, configId,
+  return await stagePlacementReport({
+      url: statusResp.data.url, retryOnFailure: Boolean(historicalPhase),
+    entity: "sbPlacement", existing, profileId, configId,
     accountType: getAccount?.type, startDate, endDate,
   });
-  return "STAGED";
 
 };
 
 const stagePlacementReport = async ({
-  entity, existing, extractionPath, profileId, configId, accountType, startDate, endDate,
+  entity, existing, url, retryOnFailure, profileId, configId, accountType, startDate, endDate,
 }) => {
-  const importRunId = `run_${entity}_${existing.reportId}_${Date.now()}`;
-  try {
-    await stageReportFileInRedis({
-      importRunId,
-      entity,
-      filePath: extractionPath,
-      meta: {
-        profileId,
-        configId,
-        accountType,
-        reportId: existing.reportId,
-        reportTypeId: existing.reportTypeId,
-        startDate,
-        endDate,
-        reportCreatedAt: existing.createdAt,
-      },
+  const status = await stageDownloadedAdsReport({
+    report: existing, url, entity, runPrefix: `run_${entity}`, downloadFile, retryOnFailure,
+    meta: {
+      profileId, configId, accountType, reportId: existing.reportId, startDate, endDate,
+      reportTypeId: existing.reportTypeId,
+      reportCreatedAt: existing.createdAt,
+    },
+  });
+  if (status === "STAGED") {
+    processStagedReportBatches([entity]).catch((error) => {
+      cron_logs({ message: `[Placement Report ${entity}] Background writer failed: ${error.message}`, log_type: "error" });
     });
-    await reportsSchema.updateOne(
-      { _id: existing._id },
-      { $set: { status: "STAGED", importRunId } },
-    );
-    processStagedReportBatches([entity]).catch((err) => {
-      cron_logs({
-        message: `[Placement Report ${entity}] Background batch writer failed: ${err.message}`,
-        log_type: "error",
-      });
-    });
-  } catch (err) {
-    cron_logs({
-      message: `[Placement Report ${entity}] Staging failed for ${existing.reportId}: ${err.message}`,
-      log_type: "error",
-    });
-    await reportsSchema.updateOne(
-      { _id: existing._id },
-      { $set: { status: "FAILED" } },
-    );
-    throw err;
   }
+  return status;
 };
 
 const processReportFileStream = async (
@@ -628,7 +647,7 @@ const processReportFileStream = async (
       } else if (
         value.placementClassification == "Detail Page on-Amazon"
       ) {
-        placementName = "Product pages";
+        placementName = "Product Pages";
       } else if (
         value.placementClassification == "Top of Search on-Amazon" ||
         value.placementClassification == "Top of Search"
@@ -745,23 +764,16 @@ exports.manualGenerateReport = async (req, res) => {
     const endDate = moment().tz(profile.timezone).format("YYYY-MM-DD");
     const checkConfigAds = await getAccessToken(profile.configId);
     if (checkConfigAds && checkConfigAds.adsAccessToken) {
-      const getCronData = await cronJobHistorySchema.findOne({
+      const createCronHistory = new cronJobHistorySchema({
         configId: profile.configId,
         profileId: profile.profileId,
         cronName: "Placement Report",
         status: "PENDING",
         historyDate: startDate,
-      }).lean();
-      if (!getCronData) {
-        const createCronHistory = new cronJobHistorySchema({
-          configId: profile.configId,
-          profileId: profile.profileId,
-          cronName: "Placement Report",
-          status: "PENDING",
-          historyDate: startDate,
-        });
-        await createCronHistory.save();
-      }
+        details: { mode: "manual", triggeredAt: new Date() },
+      });
+      await createCronHistory.save();
+      const cronHistoryId = createCronHistory._id;
       let responseSPStatus = "PENDING";
       let responseSBStatus = "IN_PROGRESS";
       while (responseSPStatus != "COMPLETED" || responseSBStatus != "SUCCESS") {
@@ -797,16 +809,9 @@ exports.manualGenerateReport = async (req, res) => {
           }
         }
       }
-      const getUpdateCronData = await cronJobHistorySchema.findOne({
-        configId: configId,
-        profileId: profileId,
-        cronName: "Placement Report",
-        status: "PENDING",
-        historyDate: startDate,
-      }).lean();
-      if (getUpdateCronData) {
+      if (cronHistoryId) {
         await cronJobHistorySchema.findByIdAndUpdate(
-          { _id: getUpdateCronData._id },
+          { _id: cronHistoryId },
           {
             status: "COMPLETED",
           },
@@ -824,7 +829,7 @@ exports.manualGenerateReport = async (req, res) => {
       });
     }
   } catch (error) {
-      write_logs({ message: `[manualGenerateReport Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[manualGenerateReport Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -859,6 +864,7 @@ const createHistory = async (campaignIds, placement, newValue, configId, profile
           profileId,
           changeLevel: camp?.campaignId,
           changeType: `Update ${placement} Placement Bid`,
+          placement,
           oldValue: camp?.placementModifier,
           newValue,
           updatedFrom: "Placement",
@@ -963,11 +969,11 @@ exports.updatePlacementBid = async (req, res) => {
         );
       }
       if (productPageBid !== undefined && productPageBid !== null && productPageBid !== "") {
-        await createHistory(campaignIds, "Product pages", productPageBid, configId, profileId, userId);
+        await createHistory(campaignIds, "Product Pages", productPageBid, configId, profileId, userId);
         await placementSchema.updateMany(
           {
             campaignId: { $in: campaignIds },
-            placement: "Product pages"
+            placement: "Product Pages"
           },
           {
             $set: { placementModifier: productPageBid }
@@ -1051,7 +1057,7 @@ exports.updatePlacementBidInDB = async (req, res) => {
       if (p.productPageBid !== undefined && p.productPageBid !== null) {
         singlePlacementPromises.push(
           placementSchema.updateMany(
-            { ...campaignQuery, placement: "Product pages" },
+            { ...campaignQuery, placement: "Product Pages" },
             { $set: { placementModifier: p.productPageBid } }
           )
         );
@@ -1070,7 +1076,7 @@ exports.updatePlacementBidInDB = async (req, res) => {
       isSuccess: true,
     });
   } catch (error) {
-      write_logs({ message: `[updatePlacementBidInDB Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[updatePlacementBidInDB Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -1216,10 +1222,10 @@ exports.updatePlacementBidApplyInAmazon = async (req, res) => {
         );
       }
       if (p.productPageBid !== undefined && p.productPageBid !== null) {
-        await createHistory([campaignId], "Product pages", p?.productPageBid, configId, profileId, userId)
+        await createHistory([campaignId], "Product Pages", p?.productPageBid, configId, profileId, userId)
         singlePlacementPromises.push(
           placementSchema.updateMany(
-            { ...campaignQuery, placement: "Product pages" },
+            { ...campaignQuery, placement: "Product Pages" },
             { $set: { placementModifier: p.productPageBid } }
           )
         );
@@ -1237,7 +1243,7 @@ exports.updatePlacementBidApplyInAmazon = async (req, res) => {
       amazonResponse: amazonResponse.data,
     });
   } catch (error) {
-      write_logs({ message: `[updatePlacementBidApplyInAmazon Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[updatePlacementBidApplyInAmazon Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -1247,6 +1253,9 @@ exports.updatePlacementBidApplyInAmazon = async (req, res) => {
 };
 
 exports.createRule = async (req, res) => {
+  const scheduleError = validateCustomHourlySchedule(req.body.hourlyConfig);
+  if (scheduleError) return res.status(203).send({ isSuccess: false, message: scheduleError });
+
   const configId = req?.config?.configId;
   const userId = req.user._id;
   const {
@@ -1298,6 +1307,7 @@ exports.createRule = async (req, res) => {
       ruleType,
       startDate,
       endDate,
+      autoRevertOnEnd: ruleType === "T" && req.body.autoRevertOnEnd === true,
       allowMultiTimeChanges,
       daysSinceCreation,
       isDaysSinceCreation,
@@ -1322,6 +1332,7 @@ exports.createRule = async (req, res) => {
           ruleType,
           startDate,
           endDate,
+          autoRevertOnEnd: rule.autoRevertOnEnd,
           allowMultiTimeChanges,
           daysSinceCreation,
           reportDate,
@@ -1334,7 +1345,7 @@ exports.createRule = async (req, res) => {
         });
       })
       .catch((error) => {
-          write_logs({ message: `[createRule Promise Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+        write_logs({ message: `[createRule Promise Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
         return res.status(203).send({
           message: "Something went wrong, please try again!",
           isSuccess: false,
@@ -1342,7 +1353,7 @@ exports.createRule = async (req, res) => {
         });
       });
   } catch (error) {
-      write_logs({ message: `[createRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[createRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -1352,6 +1363,9 @@ exports.createRule = async (req, res) => {
 };
 
 exports.updateRule = async (req, res) => {
+  const scheduleError = validateCustomHourlySchedule(req.body.hourlyConfig);
+  if (scheduleError) return res.status(203).send({ isSuccess: false, message: scheduleError });
+
   const ruleId = req.params.ruleId;
   const configId = req?.config?.configId;
   const userId = req.user._id;
@@ -1373,8 +1387,16 @@ exports.updateRule = async (req, res) => {
     delete updateData._id;
     delete updateData.isActive;
 
+    const ruleFilter = { _id: ruleId, ...(configId && { configId }) };
+    const previousValue = await readAuditValues(placementRulesSchema, ruleFilter, ruleAuditFields);
+    if (updateData.ruleType !== undefined && updateData.ruleType !== "T") {
+      updateData.autoRevertOnEnd = false;
+    } else if (updateData.autoRevertOnEnd !== undefined) {
+      const effectiveRuleType = updateData.ruleType ?? previousValue?.ruleType;
+      updateData.autoRevertOnEnd = effectiveRuleType === "T" && updateData.autoRevertOnEnd === true;
+    }
     await placementRulesSchema
-      .findOneAndUpdate({ _id: ruleId, ...(configId && { configId }) }, updateData, { new: true })
+      .findOneAndUpdate(ruleFilter, updateData, { new: true })
       .then(async (rule) => {
         if (!rule) {
           return res
@@ -1407,6 +1429,8 @@ exports.updateRule = async (req, res) => {
         };
 
         await logAudit("PLACEMENT_RULE_UPDATE", `Updated placement rule: ${rule.ruleName}`, {
+          configId: rule.configId, profileId: rule.profileId, resourceType: "rule", resourceId: String(rule._id),
+          previousValue, newValue: auditValues(rule, ruleAuditFields),
           ruleName: rule?.ruleName,
           conditions: rule?.conditions,
           actionType: rule?.actionType,
@@ -1415,6 +1439,7 @@ exports.updateRule = async (req, res) => {
           ruleType: rule?.ruleType,
           startDate: rule?.startDate,
           endDate: rule?.endDate,
+          autoRevertOnEnd: rule?.autoRevertOnEnd,
           allowMultiTimeChanges: rule?.allowMultiTimeChanges,
           daysSinceCreation: rule?.daysSinceCreation,
           reportDate: rule?.reportDate,
@@ -1427,7 +1452,7 @@ exports.updateRule = async (req, res) => {
         });
       })
       .catch((error) => {
-          write_logs({ message: `[updateRule Promise Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+        write_logs({ message: `[updateRule Promise Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
         return res.status(203).send({
           error: "An internal server error occurred",
           message: "Something went wrong, please try again!",
@@ -1435,7 +1460,7 @@ exports.updateRule = async (req, res) => {
         });
       });
   } catch (error) {
-      write_logs({ message: `[updateRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[updateRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -1484,7 +1509,7 @@ exports.changeStatus = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[changeStatus Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[changeStatus Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -1513,7 +1538,7 @@ exports.deleteRule = async (req, res) => {
           .send({ message: "Rule deleted successfully.", isSuccess: true });
       })
       .catch((error) => {
-          write_logs({ message: `[deleteRule Promise Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+        write_logs({ message: `[deleteRule Promise Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
         return res.status(203).send({
           error: "An internal server error occurred",
           message: "Something went wrong, please try again!",
@@ -1521,7 +1546,7 @@ exports.deleteRule = async (req, res) => {
         });
       });
   } catch (error) {
-      write_logs({ message: `[deleteRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[deleteRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -1655,7 +1680,7 @@ exports.getPlacementRules = async (req, res) => {
       adminBlockedSchedule,
     });
   } catch (error) {
-      write_logs({ message: `[getPlacementRules Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getPlacementRules Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -1675,7 +1700,7 @@ exports.getRule = async (req, res) => {
       isSuccess: true,
     });
   } catch (error) {
-      write_logs({ message: `[getRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -1807,7 +1832,7 @@ exports.placamentPipeline = (query, lastDate, adType = "SP") => {
   return commonPipeline;
 }
 
-const createBidHistory = async (campaignId, placement, newValue, configId, profileId, title, userId, type, explicitSource) => {
+const createBidHistory = async (campaignId, placement, newValue, configId, profileId, title, userId, type, explicitSource, ruleId) => {
 
   const getPlacementSchema = type === "SB" ? sbPlacementSchema : placementSchema;
   const profile = await getProfile(configId, profileId);
@@ -1829,10 +1854,12 @@ const createBidHistory = async (campaignId, placement, newValue, configId, profi
       profileId,
       changeLevel: findPlacement?.campaignId,
       changeType: title,
+      placement,
       oldValue: findPlacement?.placementModifier,
       newValue,
       updatedFrom: "Placement",
       source: computedSource,
+      ruleId,
       userId,
       type: type || "SP"
     })
@@ -1853,7 +1880,8 @@ exports.executePlacementRulesForProfile = async (profile, scheduledFor = new Dat
     isActive: true,
     $or: [
       { times: { $ne: [] } },
-      { isHourlyBid: true }
+      { isHourlyBid: true },
+      { ruleType: "T", autoRevertOnEnd: true, endDate: { $lt: currentDate } },
     ],
     ...(!isQueue && { isRunning: false })
   }).lean();
@@ -1876,6 +1904,37 @@ exports.executePlacementRulesForProfile = async (profile, scheduledFor = new Dat
 
   const finalRulesToRun = [];
   for (const rule of rules) {
+    if (rule.autoRevertOnEnd && isExpiredAutoRevertRule(rule, currentDate)) {
+      try {
+        await autoRevertExpiredTimeBasedRule({
+          rule, ruleSchema: "PlacementRule", profile, currentDate, getAccessToken,
+          handlers: { SP: revertedSPRuleEffect, SB: revertedSBRuleEffect },
+        });
+      } catch (error) {
+        write_logs({
+          message: `[PlacementRule] Auto-revert failed for rule ${rule._id}: ${error?.message || error}`,
+          log_type: "error",
+        });
+      }
+      continue;
+    }
+
+    const isCustomHourly = rule.isHourlyBid && rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE;
+    const intervalDue = isCustomHourly && await isHourlyIntervalDue(rule, now, ruleRunHistorySchema, "PlacementRule");
+    const customSlot = isCustomHourly ? findCustomHourlySlot(rule, now, intervalDue) : undefined;
+    if (isCustomHourly) {
+      const liveNow = moment().tz(profile.timezone);
+      const liveSlot = findCustomHourlySlot(rule, liveNow, intervalDue);
+      if (liveNow.format("YYYY-MM-DD") !== currentDate || liveSlot?.startTime !== customSlot?.startTime) continue;
+    }
+    if (isCustomHourly && (!customSlot || isBaselineWindow(rule, customSlot))) {
+      await restoreCustomHourlyChanges({
+        model: affectedCampaignByRuleSchema, rule, ruleSchema: "PlacementRule", profile, getAccessToken,
+        handlers: { SP: revertedSPRuleEffect, SB: revertedSBRuleEffect },
+      });
+      continue;
+    }
+
 
     if (rule.ruleType === "T" && !moment(currentDate).isBetween(rule.startDate, rule.endDate, "day", "[]")) {
       continue;
@@ -1886,10 +1945,10 @@ exports.executePlacementRulesForProfile = async (profile, scheduledFor = new Dat
       const isWeekend = ["Saturday", "Sunday"].includes(currentDay);
       if (frequency === "WEEKDAY" && isWeekend) continue;
       if (frequency === "WEEKEND" && !isWeekend) continue;
-      if (rule.days && rule.days.length > 0 && !rule.days.includes(currentDay)) continue;
+      if (!isCustomHourly && rule.days?.length && !rule.days.includes(currentDay)) continue;
 
       const nowHour = now.hour();
-      const activeSlot = (rule.hourlyConfig?.slots || []).find(s => {
+      const activeSlot = isCustomHourly ? customSlot : (rule.hourlyConfig?.slots || []).find(s => {
         const startHour = parseInt(s.startTime?.split(":")[0], 10);
         const endHour = parseInt(s.endTime?.split(":")[0], 10);
         if (endHour === 0) return nowHour >= startHour && nowHour < 24;
@@ -1976,11 +2035,35 @@ exports.executePlacementRulesForProfile = async (profile, scheduledFor = new Dat
       const checkConfigAds = await getAccessToken(profile?.configId);
       if (!checkConfigAds?.adsAccessToken) return { success: false, reason: "ACCOUNT_DISCONNECTED" };
 
-      const spStatus = await runSponsoredProductRule(finalRulesToRun, checkConfigAds, profile, currentDate, currentTime);
-      const sbStatus = await runSponsoredBrandRule(finalRulesToRun, checkConfigAds, profile, currentDate, currentTime);
+      const runPlacements = async (rules, execution) => {
+        const spStatus = await runSponsoredProductRule(rules, checkConfigAds, profile, currentDate, currentTime, undefined, false, execution);
+        const sbStatus = await runSponsoredBrandRule(rules, checkConfigAds, profile, currentDate, currentTime, undefined, false, execution);
+        if (!spStatus || !sbStatus) throw new Error("Something went wrong during placement rule execution");
+      };
 
-      if (!spStatus || !sbStatus) {
-        throw new Error("Something went wrong during placement rule execution");
+      const legacy = finalRulesToRun.filter(({ rule }) => rule.hourlyConfig?.slotType !== CUSTOM_SLOT_TYPE);
+      if (legacy.length) await runPlacements(legacy);
+      for (const slot of finalRulesToRun.filter(({ rule }) => rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE)) {
+        await runWithRuleSlot({
+          configId: profile.configId, profileId: profile.profileId, ruleSchema: "PlacementRule",
+          ruleId: slot.rule._id, ruleDate: currentDate, scheduledTime: slot.scheduledTime,
+        }, async ({ assertActive }) => {
+          await assertActive();
+          await restoreCustomHourlyChanges({
+            model: affectedCampaignByRuleSchema, rule: slot.rule, ruleSchema: "PlacementRule",
+            profile, getAccessToken: async () => checkConfigAds,
+            handlers: { SP: revertedSPRuleEffect, SB: revertedSBRuleEffect },
+            currentSlot: { date: currentDate, startTime: slot.scheduledTime },
+          });
+          await assertActive();
+          await runPlacements([slot], {
+            assertActive,
+            beforeRequest: async () => {
+              await assertActive();
+              assertCustomWindowOpen(slot.rule, moment().tz(profile.timezone), currentDate, slot.scheduledTime);
+            },
+          });
+        });
       }
 
       cron_logs({
@@ -2049,7 +2132,7 @@ exports.CronPlacementRule = async (req, res) => {
   }
 }
 
-const runSponsoredProductRule = async (finalRulesToRun, checkConfigAds, profile, currentDate, currentTime, data, isManual = false) => {
+const runSponsoredProductRule = async (finalRulesToRun, checkConfigAds, profile, currentDate, currentTime, data, isManual = false, execution = {}) => {
   /** ---------------- Campaign Map ---------------- */
   const campaignMap = {};
 
@@ -2143,11 +2226,12 @@ const runSponsoredProductRule = async (finalRulesToRun, checkConfigAds, profile,
           userId: rule.userId,
           ruleSchema: "PlacementRule",
           ruleId: rule._id,
-          ruleDate: currentDate,
+          ...(rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE ? { isActive: true, isReverted: { $ne: true } } : { ruleDate: currentDate }),
           type: "SP"
         }).lean();
 
-        const affectedSet = new Set(affectedCampaigns.map(a => `${a.campaignId}_${a.placement}`));
+        const affectedByPlacement = new Map(affectedCampaigns.map(a => [`${a.campaignId}_${a.placement}`, a]));
+        const isCustomHourly = rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE;
 
         await Promise.all(
           eligiblePlacement.map(async (pm) => {
@@ -2165,25 +2249,27 @@ const runSponsoredProductRule = async (finalRulesToRun, checkConfigAds, profile,
               else if (action.placement == "Rest of Search") {
                 placementName = "PLACEMENT_REST_OF_SEARCH";
               }
-              else if (action.placement == "Product pages") {
+              else if (action.placement == "Product Pages") {
                 placementName = "PLACEMENT_PRODUCT_PAGE";
               }
 
               const affectedKey = `${pm.campaignId}_${pm.placement}`;
-              if (!rule.allowMultiTimeChanges && affectedSet.has(affectedKey)) {
+              if (!isCustomHourly && !rule.allowMultiTimeChanges && affectedByPlacement.has(affectedKey)) {
                 return null;
               }
 
-              let newBid = pm.placementModifier ?? 0;
-              let actionValue = action.actionValue;
+              const activeChange = affectedByPlacement.get(affectedKey);
+              const baseline = Number(isCustomHourly && activeChange ? activeChange.oldValue : pm.placementModifier ?? 0);
+              let newBid = baseline;
+              let actionValue = Number(action.actionValue);
 
               if (action.actionValueType === "Percentage") {
-                actionValue = ((pm.placementModifier ?? 0) * actionValue) / 100;
+                actionValue = (baseline * actionValue) / 100;
               }
 
               if (action.actionName === "Increase Bid") newBid += actionValue;
               if (action.actionName === "Decrease Bid") newBid -= actionValue;
-              if (action.actionName === "Set Bid") newBid = actionValue;
+              if (action.actionName === "Set Bid" && (!isCustomHourly || actionValue !== 0)) newBid = actionValue;
 
               if (bidThreshold?.maxBid && newBid > bidThreshold?.maxBid) newBid = bidThreshold?.maxBid;
               if (bidThreshold?.minBid && newBid < bidThreshold?.minBid) newBid = bidThreshold?.minBid;
@@ -2211,7 +2297,7 @@ const runSponsoredProductRule = async (finalRulesToRun, checkConfigAds, profile,
                   conditionSnapshot: pm.conditionSnapshot,
                   campaignId: pm.campaignId,
                   placement: pm.placement,
-                  oldBid: pm.placementModifier,
+                  oldBid: baseline,
                   newBid,
                   campaignName: pm.campaignName,
                   rule,
@@ -2232,21 +2318,21 @@ const runSponsoredProductRule = async (finalRulesToRun, checkConfigAds, profile,
         { new: true, upsert: true }
       );
 
-      if (!isManual) {
+      if (!isManual && rule.hourlyConfig?.slotType !== CUSTOM_SLOT_TYPE) {
         await ruleRunHistorySchema.findOneAndUpdate(
-        {
-          configId: profile.configId,
-          profileId: profile.profileId,
-          ruleId: rule._id,
-          ruleSchema: "PlacementRule",
-          ruleDate: currentDate,
-          ruleTime: finalRule.scheduledTime
-        },
-        {
-          $set: { isRun: true }
-        },
-        { new: true, upsert: true }
-      ).lean();
+          {
+            configId: profile.configId,
+            profileId: profile.profileId,
+            ruleId: rule._id,
+            ruleSchema: "PlacementRule",
+            ruleDate: currentDate,
+            ruleTime: finalRule.scheduledTime
+          },
+          {
+            $set: { isRun: true }
+          },
+          { new: true, upsert: true }
+        ).lean();
       }
 
     })
@@ -2269,12 +2355,14 @@ const runSponsoredProductRule = async (finalRulesToRun, checkConfigAds, profile,
   /** ---------------- Amazon API (BATCHED) ---------------- */
   const { successfulItems } = await processBatchUpdates({
     updates: campaignsPayload,
+    beforeRequest: execution.beforeRequest,
     entityType: "SP_CAMPAIGNS",
     profile,
     checkConfigAds,
     configId: profile.configId,
   });
 
+  await execution.assertActive?.();
   const successCampaignIds = new Set(successfulItems.map(c => String(c.campaignId)));
   if (successCampaignIds.size === 0) {
     return false;
@@ -2287,7 +2375,7 @@ const runSponsoredProductRule = async (finalRulesToRun, checkConfigAds, profile,
       .filter((c) => successCampaignIds.has(String(c.campaignId)))
       .flatMap((c) =>
         c.history.map(async (h) => {
-          await recordRuleExecutionChange({
+          const recorded = await recordRuleExecutionChange({
             conditionSnapshot: h.conditionSnapshot,
             configId: h?.rule?.configId,
             profileId: h?.rule?.profileId,
@@ -2317,6 +2405,10 @@ const runSponsoredProductRule = async (finalRulesToRun, checkConfigAds, profile,
             notes: "Placement rule SP execution",
           });
 
+          if (execution.assertActive && recorded === null && Number(h.oldBid) !== Number(h.newBid)) {
+            throw new Error("Placement lifecycle persistence failed after update; recovery required");
+          }
+
           const isDayparting = Boolean(h?.rule?.isHourlyBid || h?.rule?.hourlyConfig?.slots?.length);
           const title = isDayparting
             ? `Dayparting Rule Run (${h?.rule?.ruleName || "Placement"}): Placement Bid Update`
@@ -2331,7 +2423,8 @@ const runSponsoredProductRule = async (finalRulesToRun, checkConfigAds, profile,
             title,
             h?.rule?.userId,
             "SP",
-            isDayparting ? "DAYPARTING" : "RULE"
+            isDayparting ? "DAYPARTING" : "RULE",
+            h.rule._id,
           );
 
           bulkPlacementOps.push({
@@ -2355,11 +2448,11 @@ const runSponsoredProductRule = async (finalRulesToRun, checkConfigAds, profile,
     await placementSchema.bulkWrite(bulkPlacementOps);
   }
 
-  return true;
+  return !execution.beforeRequest || campaignsPayload.every((campaign) => successCampaignIds.has(String(campaign.campaignId)));
 
 }
 
-const runSponsoredBrandRule = async (finalRulesToRun, checkConfigAds, profile, currentDate, currentTime, data, isManual = false) => {
+const runSponsoredBrandRule = async (finalRulesToRun, checkConfigAds, profile, currentDate, currentTime, data, isManual = false, execution = {}) => {
   /** ---------------- Campaign Map ---------------- */
   const campaignMap = {};
 
@@ -2421,11 +2514,12 @@ const runSponsoredBrandRule = async (finalRulesToRun, checkConfigAds, profile, c
           userId: rule.userId,
           ruleSchema: "PlacementRule",
           ruleId: rule._id,
-          ruleDate: currentDate,
+          ...(rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE ? { isActive: true, isReverted: { $ne: true } } : { ruleDate: currentDate }),
           type: "SB"
         }).lean();
 
-        const affectedSet = new Set(affectedCampaigns.map(a => `${a.campaignId}_${a.placement}`));
+        const affectedByPlacement = new Map(affectedCampaigns.map(a => [`${a.campaignId}_${a.placement}`, a]));
+        const isCustomHourly = rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE;
 
         await Promise.all(
           eligiblePlacement.map(async (pm) => {
@@ -2443,25 +2537,27 @@ const runSponsoredBrandRule = async (finalRulesToRun, checkConfigAds, profile, c
               else if (action.placement == "Rest of Search") {
                 placementName = "OTHER";
               }
-              else if (action.placement == "Product pages") {
+              else if (action.placement == "Product Pages") {
                 placementName = "DETAIL_PAGE";
               }
 
               const affectedKey = `${pm.campaignId}_${pm.placement}`;
-              if (!rule.allowMultiTimeChanges && affectedSet.has(affectedKey)) {
+              if (!isCustomHourly && !rule.allowMultiTimeChanges && affectedByPlacement.has(affectedKey)) {
                 return null;
               }
 
-              let newBid = pm.placementModifier ?? 0;
-              let actionValue = action.actionValue;
+              const activeChange = affectedByPlacement.get(affectedKey);
+              const baseline = Number(isCustomHourly && activeChange ? activeChange.oldValue : pm.placementModifier ?? 0);
+              let newBid = baseline;
+              let actionValue = Number(action.actionValue);
 
               if (action.actionValueType === "Percentage") {
-                actionValue = ((pm.placementModifier ?? 0) * actionValue) / 100;
+                actionValue = (baseline * actionValue) / 100;
               }
 
               if (action.actionName === "Increase Bid") newBid += actionValue;
               if (action.actionName === "Decrease Bid") newBid -= actionValue;
-              if (action.actionName === "Set Bid") newBid = actionValue;
+              if (action.actionName === "Set Bid" && (!isCustomHourly || actionValue !== 0)) newBid = actionValue;
 
               if (bidThreshold?.maxBid && newBid > bidThreshold?.maxBid) newBid = bidThreshold?.maxBid;
               if (bidThreshold?.minBid && newBid < bidThreshold?.minBid) newBid = bidThreshold?.minBid;
@@ -2489,7 +2585,7 @@ const runSponsoredBrandRule = async (finalRulesToRun, checkConfigAds, profile, c
                   conditionSnapshot: pm.conditionSnapshot,
                   campaignId: pm.campaignId,
                   placement: pm.placement,
-                  oldBid: pm.placementModifier,
+                  oldBid: baseline,
                   newBid,
                   campaignName: pm.campaignName,
                   rule,
@@ -2509,21 +2605,21 @@ const runSponsoredBrandRule = async (finalRulesToRun, checkConfigAds, profile, c
         { new: true, upsert: true }
       );
 
-      if (!isManual) {
+      if (!isManual && rule.hourlyConfig?.slotType !== CUSTOM_SLOT_TYPE) {
         await ruleRunHistorySchema.findOneAndUpdate(
-        {
-          configId: profile.configId,
-          profileId: profile.profileId,
-          ruleId: rule._id,
-          ruleSchema: "PlacementRule",
-          ruleDate: currentDate,
-          ruleTime: finalRule.scheduledTime
-        },
-        {
-          $set: { isRun: true }
-        },
-        { new: true, upsert: true }
-      ).lean();
+          {
+            configId: profile.configId,
+            profileId: profile.profileId,
+            ruleId: rule._id,
+            ruleSchema: "PlacementRule",
+            ruleDate: currentDate,
+            ruleTime: finalRule.scheduledTime
+          },
+          {
+            $set: { isRun: true }
+          },
+          { new: true, upsert: true }
+        ).lean();
       }
 
     })
@@ -2546,12 +2642,14 @@ const runSponsoredBrandRule = async (finalRulesToRun, checkConfigAds, profile, c
   /** ---------------- Amazon API (BATCHED) ---------------- */
   const { successfulItems } = await processBatchUpdates({
     updates: campaignsPayload,
+    beforeRequest: execution.beforeRequest,
     entityType: "SB_CAMPAIGNS",
     profile,
     checkConfigAds,
     configId: profile.configId,
   });
 
+  await execution.assertActive?.();
   const successCampaignIds = new Set(successfulItems.map(c => String(c.campaignId)));
   if (successCampaignIds.size === 0) {
     return false;
@@ -2562,76 +2660,81 @@ const runSponsoredBrandRule = async (finalRulesToRun, checkConfigAds, profile, c
     Object.values(campaignMap)
       .filter((c) => successCampaignIds.has(String(c.campaignId)))
       .flatMap((c) =>
-      c.history.map(async (h) => {
-        await recordRuleExecutionChange({
-          conditionSnapshot: h.conditionSnapshot,
-          configId: h?.rule?.configId,
-          profileId: h?.rule?.profileId,
-          userId: h?.rule?.userId,
-          ruleSchema: "PlacementRule",
-          ruleId: h?.rule?._id,
-          ruleDate: currentDate,
-          ruleTime: h?.currentTime ?? currentTime,
-          type: "SB",
-          campaignId: h.campaignId,
-          placement: h.placement,
-          name: h?.campaignName,
-          oldValue: h?.oldBid,
-          newValue: h?.newBid,
-          changed: "bidAdjustment",
-          metrics: {
-            impressions: h?.impressions || 0,
-            clicks: h?.clicks || 0,
-            spend: h?.spend || 0,
-            sales: h?.sales || 0,
-            orders: h?.orders || 0,
-            acos: h?.acos || 0,
-            roas: h?.roas || 0,
-            cpc: h?.cpc || 0,
-            ctr: h?.ctr || 0,
-          },
-          notes: "Placement rule SB execution",
-        });
-
-        const isDayparting = Boolean(h?.rule?.isHourlyBid || h?.rule?.hourlyConfig?.slots?.length);
-        const title = isDayparting
-          ? `Dayparting Rule Run (${h?.rule?.ruleName || "Placement"}): Placement Bid Update`
-          : `Cron Rule Run (${h?.rule?.ruleName || "Placement"}): Placement Bid Update`;
-
-        await createBidHistory(
-          h.campaignId,
-          h.placement,
-          h.newBid,
-          profile.configId,
-          profile.profileId,
-          title,
-          h?.rule?.userId,
-          "SB",
-          isDayparting ? "DAYPARTING" : "RULE"
-        );
-
-        const result = await sbPlacementSchema.findOneAndUpdate(
-          {
-            configId: profile.configId,
-            profileId: profile.profileId,
+        c.history.map(async (h) => {
+          const recorded = await recordRuleExecutionChange({
+            conditionSnapshot: h.conditionSnapshot,
+            configId: h?.rule?.configId,
+            profileId: h?.rule?.profileId,
+            userId: h?.rule?.userId,
+            ruleSchema: "PlacementRule",
+            ruleId: h?.rule?._id,
+            ruleDate: currentDate,
+            ruleTime: h?.currentTime ?? currentTime,
+            type: "SB",
             campaignId: h.campaignId,
             placement: h.placement,
-            reportDate: currentDate,
-          },
-          { $set: { placementModifier: h.newBid } },
-          { new: true, upsert: true }
-        ).lean();
+            name: h?.campaignName,
+            oldValue: h?.oldBid,
+            newValue: h?.newBid,
+            changed: "bidAdjustment",
+            metrics: {
+              impressions: h?.impressions || 0,
+              clicks: h?.clicks || 0,
+              spend: h?.spend || 0,
+              sales: h?.sales || 0,
+              orders: h?.orders || 0,
+              acos: h?.acos || 0,
+              roas: h?.roas || 0,
+              cpc: h?.cpc || 0,
+              ctr: h?.ctr || 0,
+            },
+            notes: "Placement rule SB execution",
+          });
 
-        cron_logs({
-          message: `runSponsoredBrandRule -> Placement Updated: ${JSON.stringify(result)}`,
-          log_type: "info",
-        });
+          if (execution.assertActive && recorded === null && Number(h.oldBid) !== Number(h.newBid)) {
+            throw new Error("Placement lifecycle persistence failed after update; recovery required");
+          }
 
-      })
-    )
+          const isDayparting = Boolean(h?.rule?.isHourlyBid || h?.rule?.hourlyConfig?.slots?.length);
+          const title = isDayparting
+            ? `Dayparting Rule Run (${h?.rule?.ruleName || "Placement"}): Placement Bid Update`
+            : `Cron Rule Run (${h?.rule?.ruleName || "Placement"}): Placement Bid Update`;
+
+          await createBidHistory(
+            h.campaignId,
+            h.placement,
+            h.newBid,
+            profile.configId,
+            profile.profileId,
+            title,
+            h?.rule?.userId,
+            "SB",
+            isDayparting ? "DAYPARTING" : "RULE",
+            h.rule._id,
+          );
+
+          const result = await sbPlacementSchema.findOneAndUpdate(
+            {
+              configId: profile.configId,
+              profileId: profile.profileId,
+              campaignId: h.campaignId,
+              placement: h.placement,
+              reportDate: currentDate,
+            },
+            { $set: { placementModifier: h.newBid } },
+            { new: true, upsert: true }
+          ).lean();
+
+          cron_logs({
+            message: `runSponsoredBrandRule -> Placement Updated: ${JSON.stringify(result)}`,
+            log_type: "info",
+          });
+
+        })
+      )
   );
 
-  return true;
+  return !execution.beforeRequest || campaignsPayload.every((campaign) => successCampaignIds.has(String(campaign.campaignId)));
 
 }
 
@@ -2684,7 +2787,7 @@ const getTypeBasedRuleData = async (rule, type, model, capture = false) => {
     configId: rule.configId,
     profileId: rule.profileId,
     campaignId: { $in: targetCampaignIds },
-    placement: { $in: ["Top of Search", "Rest of Search", "Product pages"] },
+    placement: { $in: ["Top of Search", "Rest of Search", "Product Pages"] },
   };
 
   let { fromDate, toDate } = getRuleDate(rule.timezone, rule.reportDate, rule.toDate);
@@ -2695,9 +2798,7 @@ const getTypeBasedRuleData = async (rule, type, model, capture = false) => {
   }
 
   const pipeline = await this.placamentPipeline(query, toDate, type);
-
   const conditionStages = [];
-
   if (rule.query && rule?.query?.[type]) {
     let parsedQuery = sanitizeQueryObject(safeJsonParse(rule?.query?.[type]));
     conditionStages.push({ $match: parsedQuery });
@@ -2705,6 +2806,33 @@ const getTypeBasedRuleData = async (rule, type, model, capture = false) => {
 
   if (rule.isDaysSinceCreation) {
     conditionStages.push({ $match: { daysSinceCreation: { $gte: Number(rule.daysSinceCreation || 0) } } });
+  }
+
+  if (isNoConditionRule(rule) && !capture) {
+    const placementList = await aggregateNoConditionCampaignChunks({
+      model,
+      campaignIds: targetCampaignIds,
+      chunkSize: 500,
+      buildPipeline: async (campaignIds) => {
+        const chunkPipeline = await this.placamentPipeline(
+          { ...query, campaignId: { $in: campaignIds } },
+          toDate,
+          type
+        );
+        return [...chunkPipeline, ...conditionStages];
+      },
+    });
+    const foundIds = [...new Set(placementList.map((c) => c.campaignId))];
+    const lowStockIds = await checkLowStockInChunks({
+      checkFn: checkCampaignProductAvailability,
+      configId: rule.configId,
+      profileId: rule.profileId,
+      campaignIds: foundIds,
+      currentDate,
+      type,
+      chunkSize: 500,
+    });
+    return placementList.map((c) => ({ ...c, isEligible: !lowStockIds.has(c.campaignId) }));
   }
 
   const placementList = await getConditionRows({ rule, ruleType: "placement", adType: type, model, pipeline, conditionStages, capture, ruleModel: placementRulesSchema });
@@ -2738,7 +2866,7 @@ exports.ruleEffectedPlacement = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[ruleEffectedPlacement Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[ruleEffectedPlacement Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -2806,13 +2934,16 @@ exports.manualRunPlacementRule = async (req, res) => {
 
     if (rule.isHourlyBid) {
       const nowHour = now.hour();
-      const activeSlot = (rule.hourlyConfig?.slots || []).find(s => {
+      const activeSlot = rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE ? findCustomHourlySlot(rule, now, await isHourlyIntervalDue(rule, now, ruleRunHistorySchema, "PlacementRule")) : (rule.hourlyConfig?.slots || []).find(s => {
         const startHour = parseInt(s.startTime?.split(":")[0], 10);
         const endHour = parseInt(s.endTime?.split(":")[0], 10);
         if (endHour === 0) return nowHour >= startHour && nowHour < 24;
         return nowHour >= startHour && nowHour < endHour;
       });
 
+      if (rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE && (!activeSlot || isBaselineWindow(rule, activeSlot))) {
+        return res.status(203).send({ isSuccess: false, message: "There is no active time slot." });
+      }
       if (activeSlot && activeSlot.enabled) {
         // Retain activeSlot configuration without overriding scheduledTime with slot startTime
         // This preserves distinct manual run history and avoids merging into scheduled cron records.
@@ -2841,7 +2972,7 @@ exports.manualRunPlacementRule = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[manualRunPlacementRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[manualRunPlacementRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       isSuccess: false,
       message: "Something went wrong",
@@ -2953,128 +3084,128 @@ exports.ruleHistory = async (req, res) => {
 
     pipeline.push({
       $facet: {
-          data: [
-            { $skip: perPage * (pageNo - 1) },
-            { $limit: perPage },
-            {
-              $lookup: {
-                from: "affectedcampaignbyrules",
-                let: {
-                  ruleId: "$ruleId",
-                  ruleDate: "$ruleDate",
-                  ruleTime: "$ruleTime",
-                  profileId: "$profileId",
-                },
-                pipeline: [
-                  {
-                    $match: {
-                      $expr: {
-                        $and: [
-                          { $eq: ["$profileId", "$$profileId"] },
-                          { $eq: ["$ruleSchema", "PlacementRule"] },
-                          { $eq: ["$ruleId", "$$ruleId"] },
-                          { $eq: ["$ruleDate", "$$ruleDate"] },
-                          { $eq: ["$ruleTime", "$$ruleTime"] }
-                        ]
-                      }
-                    }
-                  },
-                  {
-                    $group: {
-                      _id: "$campaignId",
-                      campaignId: { $first: "$campaignId" },
-                      name: { $first: "$name" },
-                      type: { $first: "$type" },
-                      ruleDate: { $first: "$ruleDate" },
-                      ruleTime: { $first: "$ruleTime" },
-                    }
-                  },
-                  {
-                    $project: {
-                      _id: 0,
-                      campaignId: 1,
-                      name: 1,
-                      ruleDate: 1,
-                      ruleTime: 1,
-                      type: 1,
+        data: [
+          { $skip: perPage * (pageNo - 1) },
+          { $limit: perPage },
+          {
+            $lookup: {
+              from: "affectedcampaignbyrules",
+              let: {
+                ruleId: "$ruleId",
+                ruleDate: "$ruleDate",
+                ruleTime: "$ruleTime",
+                profileId: "$profileId",
+              },
+              pipeline: [
+                {
+                  $match: {
+                    $expr: {
+                      $and: [
+                        { $eq: ["$profileId", "$$profileId"] },
+                        { $eq: ["$ruleSchema", "PlacementRule"] },
+                        { $eq: ["$ruleId", "$$ruleId"] },
+                        { $eq: ["$ruleDate", "$$ruleDate"] },
+                        { $eq: ["$ruleTime", "$$ruleTime"] }
+                      ]
                     }
                   }
-                ],
-                as: "affectedCampaigns"
-              }
-            },
-            {
-              $lookup: {
-                from: "affectedcampaignbyrules",
-                let: {
-                  ruleId: "$ruleId",
-                  ruleDate: "$ruleDate",
-                  ruleTime: "$ruleTime",
-                  profileId: "$profileId",
                 },
-                pipeline: [
-                  {
-                    $match: {
-                      $expr: {
-                        $and: [
-                          { $eq: ["$profileId", "$$profileId"] },
-                          { $eq: ["$ruleSchema", "PlacementRule"] },
-                          { $eq: ["$ruleId", "$$ruleId"] },
-                          { $eq: ["$ruleDate", "$$ruleDate"] },
-                          { $eq: ["$ruleTime", "$$ruleTime"] }
-                        ]
-                      }
-                    }
-                  },
-                  {
-                    $project: {
-                      _id: 1,
-                      campaignId: 1,
-                      placement: 1,
-                      name: 1,
-                      oldValue: 1,
-                      newValue: 1,
-                      ruleDate: 1,
-                      ruleTime: 1,
-                      type: 1,
-                      changed: 1,
-                      isReverted: 1,
-                      isActive: 1,
-                      closedAt: 1,
-                      impressions: 1,
-                      clicks: 1,
-                      spend: 1,
-                      sales: 1,
-                      orders: 1,
-                      acos: 1,
-                      roas: 1,
-                      cpc: 1,
-                      ctr: 1,
-                    }
-                  },
-                ],
-                as: "affectedPlacements"
-              }
-            },
-            {
-              $lookup: {
-                from: "campaignproducteligiblestatusbyrules",
-                let: { ruleId: "$ruleId", ruleDate: "$ruleDate", profileId: "$profileId", configId: "$configId" },
-                pipeline: [
-                  {
-                    $match: { $expr: { $and: [{ $eq: ["$ruleId", "$$ruleId"] }, { $eq: ["$ruleDate", "$$ruleDate"] }, { $eq: ["$profileId", "$$profileId"] }, { $eq: ["$configId", "$$configId"] }] } },
-                  },
-                  { $count: "count" },
-                ],
-                as: "lowProductStats",
-              },
+                {
+                  $group: {
+                    _id: "$campaignId",
+                    campaignId: { $first: "$campaignId" },
+                    name: { $first: "$name" },
+                    type: { $first: "$type" },
+                    ruleDate: { $first: "$ruleDate" },
+                    ruleTime: { $first: "$ruleTime" },
+                  }
+                },
+                {
+                  $project: {
+                    _id: 0,
+                    campaignId: 1,
+                    name: 1,
+                    ruleDate: 1,
+                    ruleTime: 1,
+                    type: 1,
+                  }
+                }
+              ],
+              as: "affectedCampaigns"
             }
-          ],
-          totalCount: [
-            { $count: "count" }
-          ]
-        }
-      });
+          },
+          {
+            $lookup: {
+              from: "affectedcampaignbyrules",
+              let: {
+                ruleId: "$ruleId",
+                ruleDate: "$ruleDate",
+                ruleTime: "$ruleTime",
+                profileId: "$profileId",
+              },
+              pipeline: [
+                {
+                  $match: {
+                    $expr: {
+                      $and: [
+                        { $eq: ["$profileId", "$$profileId"] },
+                        { $eq: ["$ruleSchema", "PlacementRule"] },
+                        { $eq: ["$ruleId", "$$ruleId"] },
+                        { $eq: ["$ruleDate", "$$ruleDate"] },
+                        { $eq: ["$ruleTime", "$$ruleTime"] }
+                      ]
+                    }
+                  }
+                },
+                {
+                  $project: {
+                    _id: 1,
+                    campaignId: 1,
+                    placement: 1,
+                    name: 1,
+                    oldValue: 1,
+                    newValue: 1,
+                    ruleDate: 1,
+                    ruleTime: 1,
+                    type: 1,
+                    changed: 1,
+                    isReverted: 1,
+                    isActive: 1,
+                    closedAt: 1,
+                    impressions: 1,
+                    clicks: 1,
+                    spend: 1,
+                    sales: 1,
+                    orders: 1,
+                    acos: 1,
+                    roas: 1,
+                    cpc: 1,
+                    ctr: 1,
+                  }
+                },
+              ],
+              as: "affectedPlacements"
+            }
+          },
+          {
+            $lookup: {
+              from: "campaignproducteligiblestatusbyrules",
+              let: { ruleId: "$ruleId", ruleDate: "$ruleDate", profileId: "$profileId", configId: "$configId" },
+              pipeline: [
+                {
+                  $match: { $expr: { $and: [{ $eq: ["$ruleId", "$$ruleId"] }, { $eq: ["$ruleDate", "$$ruleDate"] }, { $eq: ["$profileId", "$$profileId"] }, { $eq: ["$configId", "$$configId"] }] } },
+                },
+                { $count: "count" },
+              ],
+              as: "lowProductStats",
+            },
+          }
+        ],
+        totalCount: [
+          { $count: "count" }
+        ]
+      }
+    });
 
     const result = await placementRuleHistorySchema.aggregate(pipeline);
     const getRules = await enrichWithCampaignMetrics(result[0].data, profileId, "PlacementRule");
@@ -3088,7 +3219,7 @@ exports.ruleHistory = async (req, res) => {
       data: getRules,
     });
   } catch (error) {
-      write_logs({ message: `[ruleHistory Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[ruleHistory Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -3150,7 +3281,7 @@ exports.ruleReverted = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[ruleReverted Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[ruleReverted Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -3159,7 +3290,12 @@ exports.ruleReverted = async (req, res) => {
   }
 };
 
-const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
+const buildRevertedPlacementAdjustments = (placementsMap, currentAdjustments) => [
+  ...(currentAdjustments ?? []).filter(item => !placementsMap.has(item.placement)),
+  ...Array.from(placementsMap.values(), ({ placement, percentage }) => ({ placement, percentage })),
+];
+
+const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile, { autoRevertOnEnd, beforeRequest } = {}) => {
   const now = moment().tz(profile.timezone);
   const currentDate = now.format("YYYY-MM-DD");
 
@@ -3175,7 +3311,7 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
       let placementName = "";
       if (item.placement === "Top of Search") placementName = "PLACEMENT_TOP";
       else if (item.placement === "Rest of Search") placementName = "PLACEMENT_REST_OF_SEARCH";
-      else if (item.placement === "Product pages") placementName = "PLACEMENT_PRODUCT_PAGE";
+      else if (item.placement === "Product Pages") placementName = "PLACEMENT_PRODUCT_PAGE";
 
       if (!placementName) {
         failed.push({ _id: item._id, reason: `Unknown placement: ${item.placement}` });
@@ -3211,15 +3347,16 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
       campaignMap[item.campaignId].history.push(item);
     });
 
-    const campaignsPayload = Object.values(campaignMap).map(c => ({
-      campaignId: c.campaignId,
-      dynamicBidding: {
-        placementBidding: Array.from(c.placementsMap.values()).map(p => ({
-          placement: p.placement,
-          percentage: p.percentage,
-        })),
-      },
-    }));
+    const campaignsPayload = Object.values(campaignMap).map(c => {
+      const currentBidding = autoRevertOnEnd ? c.history[0].liveEntity?.dynamicBidding : undefined;
+      return {
+        campaignId: c.campaignId,
+        dynamicBidding: {
+          ...currentBidding,
+          placementBidding: buildRevertedPlacementAdjustments(c.placementsMap, currentBidding?.placementBidding),
+        },
+      };
+    });
 
     if (!campaignsPayload.length) return { succeeded, failed };
 
@@ -3234,7 +3371,7 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
         "Content-Type": "application/vnd.spCampaign.v3+json",
       },
       data: { campaigns: campaignsPayload },
-      meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+      meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
     };
 
     const response = await retryWithBackoff(() => amazonAxios(options));
@@ -3298,7 +3435,9 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
             rule.profileId,
             "Revert: Placement Bid Update",
             rule.userId,
-            "SP"
+            "SP",
+            "RULE",
+            rule._id,
           );
 
           await placementSchema.findOneAndUpdate(
@@ -3328,7 +3467,7 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
   return { succeeded, failed };
 }
 
-const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
+const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile, { autoRevertOnEnd, beforeRequest } = {}) => {
   const now = moment().tz(profile.timezone);
   const currentDate = now.format("YYYY-MM-DD");
 
@@ -3344,7 +3483,7 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
       let placementName = "";
       if (item.placement === "Top of Search") placementName = "TOP_OF_SEARCH";
       else if (item.placement === "Rest of Search") placementName = "OTHER";
-      else if (item.placement === "Product pages") placementName = "DETAIL_PAGE";
+      else if (item.placement === "Product Pages") placementName = "DETAIL_PAGE";
 
       if (!placementName) {
         failed.push({ _id: item._id, reason: `Unknown placement: ${item.placement}` });
@@ -3379,16 +3518,16 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
       campaignMap[item.campaignId].history.push(item);
     });
 
-    const campaignsPayload = Object.values(campaignMap).map(c => ({
-      campaignId: c.campaignId,
-      bidding: {
-        bidOptimization: false,
-        bidAdjustmentsByPlacement: Array.from(c.placementsMap.values()).map(p => ({
-          placement: p.placement,
-          percentage: p.percentage,
-        })),
-      },
-    }));
+    const campaignsPayload = Object.values(campaignMap).map(c => {
+      const currentBidding = autoRevertOnEnd ? c.history[0].liveEntity?.bidding : { bidOptimization: false };
+      return {
+        campaignId: c.campaignId,
+        bidding: {
+          ...currentBidding,
+          bidAdjustmentsByPlacement: buildRevertedPlacementAdjustments(c.placementsMap, currentBidding?.bidAdjustmentsByPlacement),
+        },
+      };
+    });
 
     if (!campaignsPayload.length) return { succeeded, failed };
 
@@ -3403,7 +3542,7 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
         "Content-Type": "application/vnd.sbcampaignresource.v4+json",
       },
       data: { campaigns: campaignsPayload },
-      meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+      meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
     };
 
     const response = await retryWithBackoff(() => amazonAxios(options));
@@ -3467,7 +3606,9 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
             rule.profileId,
             "Revert: Placement Bid Update",
             rule.userId,
-            "SB"
+            "SB",
+            "RULE",
+            rule._id,
           );
 
           await sbPlacementSchema.findOneAndUpdate(
@@ -3620,7 +3761,7 @@ exports.exportBidPlacementRule = async (req, res) => {
     return res.end();
 
   } catch (error) {
-      write_logs({ message: `[exportBidPlacementRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[exportBidPlacementRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     console.error(error);
     return res.status(500).send({
       isSuccess: false,
@@ -3772,7 +3913,7 @@ exports.importBidPlacementRule = async (req, res) => {
           });
         }
       } catch (err) {
-          write_logs({ message: `[importBidPlacementRule Error] ${err?.message || err} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+        write_logs({ message: `[importBidPlacementRule Error] ${err?.message || err} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
         errors.push({
           row: rowNumber,
           message: err.message,
@@ -3795,7 +3936,7 @@ exports.importBidPlacementRule = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[importBidPlacementRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[importBidPlacementRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       isSuccess: false,
       message: "Import failed",
@@ -3806,6 +3947,7 @@ exports.importBidPlacementRule = async (req, res) => {
 
 
 exports.getAllPlacements = async (req, res) => {
+  if (req.user?.isMockUser) return require("../services/mockTestingData.service").getAllPlacements(req, res);
   try {
     const configId = req?.config?.configId;
     const { adTypePlacementSchema } = req.models;
@@ -3840,7 +3982,21 @@ exports.getAllPlacements = async (req, res) => {
     const timezone = profile.timezone;
     const reportDate = {
       $gte: fromDate,
+      ...(toDate && { $lte: toDate }),
     };
+
+    let searchCampaignIds = null;
+    if (searchName) {
+      const { adTypeCampaignSchema } = req.models;
+      if (adTypeCampaignSchema) {
+        const matchedCamps = await adTypeCampaignSchema.find({
+          configId,
+          profileId: Number(profileId),
+          name: { $regex: new RegExp(RegExp.escape(`${searchName}`.trim()), "i") }
+        }).select("campaignId").lean();
+        searchCampaignIds = matchedCamps.map(c => c.campaignId);
+      }
+    }
 
     const hasActiveCampaigns = await campaignSchema.exists({
       configId,
@@ -3857,7 +4013,12 @@ exports.getAllPlacements = async (req, res) => {
           reportDate,
           ...(campaignId && { campaignId }),
           ...(filteredPlacements.length > 0 && { $or: filteredPlacements }),
-          ...(searchName && { campaignName: { $regex: new RegExp(RegExp.escape(`${searchName}`?.trim()), "i") } }),
+          ...(searchName && {
+            $or: [
+              { campaignName: { $regex: new RegExp(RegExp.escape(`${searchName}`?.trim()), "i") } },
+              ...(searchCampaignIds?.length ? [{ campaignId: { $in: searchCampaignIds } }] : [])
+            ]
+          }),
         }
       },
       {
@@ -3995,6 +4156,85 @@ exports.getAllPlacements = async (req, res) => {
     const placementResult = result[0]?.data || [];
     const totalRecords = result[0].totalRecords[0]?.count || 0;
 
+    const missingCampaignIds = [
+      ...new Set(
+        placementResult
+          .filter(p => !p.campaignName || p.placementModifier == null || !p.biddingStartegy)
+          .map(p => p.campaignId)
+          .filter(Boolean)
+      )
+    ];
+
+    if (missingCampaignIds.length > 0) {
+      const { adTypeCampaignSchema } = req.models;
+      if (adTypeCampaignSchema) {
+        const campaigns = await adTypeCampaignSchema.find({
+          configId,
+          profileId: Number(profileId),
+          campaignId: { $in: missingCampaignIds }
+        }).select("campaignId name status dynamicBidding").sort({ reportDate: -1 }).lean();
+
+        const campaignMap = new Map();
+        for (const camp of campaigns) {
+          if (!campaignMap.has(camp.campaignId)) {
+            campaignMap.set(camp.campaignId, camp);
+          }
+        }
+
+        const placementKeyMap = {
+          "Top of Search": "PLACEMENT_TOP",
+          "Product Pages": "PLACEMENT_PRODUCT_PAGE",
+          "Rest of Search": "PLACEMENT_REST_OF_SEARCH",
+          "Audience Segment": "AUDIENCE_SEGMENT",
+          "Business Placement": "SITE_AMAZON_BUSINESS",
+        };
+
+        for (const item of placementResult) {
+          const camp = campaignMap.get(item.campaignId);
+          if (camp) {
+            if (!item.campaignName && camp.name) {
+              item.campaignName = camp.name;
+            }
+            if (!item.campaignStatus && camp.status) {
+              item.campaignStatus = camp.status;
+            }
+            if (!item.biddingStartegy && camp.dynamicBidding?.strategy) {
+              const strat = camp.dynamicBidding.strategy;
+              item.biddingStartegy = ["legacy", "LEGACY_FOR_SALES"].includes(strat)
+                ? "Dynamic bids - down only"
+                : ["optimizeForSales", "AUTO_FOR_SALES"].includes(strat)
+                  ? "Dynamic bids - up and down"
+                  : "Fixed bid";
+            }
+            if (item.placementModifier == null) {
+              let percentage = 0;
+              const mappedKey = placementKeyMap[item.placement];
+              if (mappedKey) {
+                const pb = camp.dynamicBidding?.placementBidding?.find(p => p.placement === mappedKey);
+                if (pb && pb.percentage != null) {
+                  percentage = pb.percentage;
+                } else {
+                  const sc = camp.dynamicBidding?.shopperCohortBidding?.find(p => p.shopperCohortType === mappedKey);
+                  if (sc && sc.percentage != null) {
+                    percentage = sc.percentage;
+                  }
+                }
+              }
+              item.placementModifier = percentage;
+            }
+          } else if (item.placementModifier == null) {
+            item.placementModifier = 0;
+          }
+        }
+      }
+    }
+
+    for (const item of placementResult) {
+      if (item.placementModifier == null) {
+        item.placementModifier = 0;
+      }
+    }
+
     return res.status(200).send({
       isSuccess: true,
       getPlacement: placementResult,
@@ -4004,7 +4244,7 @@ exports.getAllPlacements = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[getAllPlacements Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getAllPlacements Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -4098,7 +4338,7 @@ exports.checkRuleBlockCampaign = async (req, res) => {
       data: campaignData,
     });
   } catch (error) {
-      write_logs({ message: `[checkRuleBlockCampaign Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[checkRuleBlockCampaign Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,

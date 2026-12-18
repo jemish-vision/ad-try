@@ -94,9 +94,4 @@ productSchema.index({
   sku: 1,
 });
 
-productSchema.index({
-  asin: 1,
-  reportDate: 1
-});
-
 module.exports = new mongoose.model("product", productSchema);

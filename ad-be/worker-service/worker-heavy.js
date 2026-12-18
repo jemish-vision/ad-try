@@ -10,15 +10,18 @@ const { cronGenerateAdProductReport, cronListProductAdsFromAmazon, cronListProdu
 const { cronGeneratePlacementReport } = require("../api-server/controllers/placement.controller");
 const { cronGenerateSearchTermReport } = require("../api-server/controllers/searchTerm.controller");
 const { cronGenerateTargetingReport } = require("../api-server/controllers/targeting.controller");
-const { cronGenerateOrderReport, cronGenerateRefundReport, cronBestSellerRank, monitorInventory, SyncProductListing } = require("../api-server/controllers/order.controller");
+const { cronGenerateOrderReport, cronGenerateRefundReport, cronBestSellerRank, monitorInventory, SyncProductListing, cronVendorCatalogSync, cronVendorOrderSync } = require("../api-server/controllers/order.controller");
+const { cronVendorRemittanceSync } = require("../api-server/controllers/vendorReturns.controller");
+const { cronListVendorCouponFromAmazon } = require("../api-server/controllers/coupon.controller");
+const { cronVendorSalesSync } = require("../api-server/services/vendorProfitAnalysis.service");
 const { SyncPastData } = require("../api-server/controllers/config.controller");
 const { cronGenerateTransactionsReport, cronReconcileTransactions } = require("../api-server/controllers/transactions.controller");
 const { cronFetchAPlusContentFromAmazon } = require("../api-server/controllers/aplusContent.controller");
 const { cronDeleteExpiredAccountsData } = require("../api-server/services/accountDataCleanup.service");
 const { cronDeleteOldReportFiles } = require("../api-server/services/reportCleanup.service");
 const { cronBrandAnalytics } = require("../api-server/controllers/brandAnalytics.controller");
-const { cronFetchCompetitorsFromAmazon } = require("../api-server/controllers/products.controller");
-const { cronGenerateInvetoryReport, cronDetectDeadInventory, cronInventoryForecastAlerts } = require("../api-server/controllers/inventory.controller");
+const { cronFetchCompetitorsFromAmazon, cronFetchVendorCompetitors } = require("../api-server/controllers/products.controller");
+const { cronGenerateInvetoryReport, cronGenerateVendorInventoryReport, cronDetectDeadInventory, cronInventoryForecastAlerts } = require("../api-server/controllers/inventory.controller");
 const { cronSyncDealPerformance } = require("../api-server/controllers/deals.controller");
 const { cronBestPerformerGoogleReportGenerate, cronKeywordAnalysisReportGenerate } = require("../api-server/controllers/google.controller");
 const { cronConsolidateHourlyData } = require("../api-server/services/hourlyDataConsolidation.service");
@@ -68,7 +71,9 @@ const taskHandlers = {
     BrandAnalyticsReport: async () => { await runJobSafely(CRON_JOBS.BRAND_ANALYTICS_REPORT, cronBrandAnalytics); },
     TransactionsReconciliation: async () => { await runJobSafely("Transactions Reconciliation", cronReconcileTransactions); },
     CompetitorAnalysis: async () => { await runJobSafely(CRON_JOBS.COMPETITOR_ANALYSIS, cronFetchCompetitorsFromAmazon); },
+    VendorCompetitorAnalysis: async () => { await runJobSafely(CRON_JOBS.VENDOR_COMPETITOR_ANALYSIS, cronFetchVendorCompetitors); },
     SyncInventory: async () => { await runJobSafely(CRON_JOBS.SYNC_INVENTORY, cronGenerateInvetoryReport); },
+    SyncVendorInventory: async () => { await runJobSafely(CRON_JOBS.SYNC_VENDOR_INVENTORY, cronGenerateVendorInventoryReport); },
     DetectDeadInventory: async () => { await runJobSafely(CRON_JOBS.DETECT_DEAD_INVENTORY, cronDetectDeadInventory); },
     SyncDealsDashboard: async () => { await runJobSafely(CRON_JOBS.SYNC_DEALS_DASHBOARD, cronSyncDealPerformance); },
     InventoryForecastAlerts: async () => { await runJobSafely("Inventory Forecast Alerts", cronInventoryForecastAlerts); },
@@ -78,8 +83,20 @@ const taskHandlers = {
     MonitorInventory: async () => { await runJobSafely("Monitor Inventory", monitorInventory); },
     ProductAdsListing: async () => { await runJobSafely(CRON_JOBS.PRODUCT_ADS_LISTING, cronListProductAdsFromAmazon); },
     ProductsListing: async () => { await runJobSafely(CRON_JOBS.PRODUCTS_LISTING, SyncProductListing); },
+    "AmazonVendorCatalog&BSRSync": async () => { await runJobSafely(CRON_JOBS.AMAZON_VENDOR_CATALOG_SYNC, cronVendorCatalogSync); },
+    AmazonVendorCatalogBSRSync: async () => { await runJobSafely(CRON_JOBS.AMAZON_VENDOR_CATALOG_SYNC, cronVendorCatalogSync); },
+    AmazonVendorPurchaseOrdersSync: async () => { await runJobSafely(CRON_JOBS.AMAZON_VENDOR_ORDER_SYNC, cronVendorOrderSync); },
+    AmazonVendorSalesSync: async () => { await runJobSafely(CRON_JOBS.AMAZON_VENDOR_SALES_SYNC, cronVendorSalesSync); },
+    VendorRemittanceSync: async () => { await runJobSafely(CRON_JOBS.VENDOR_REMITTANCE_SYNC, cronVendorRemittanceSync); },
+    SyncVendorCoupons: async () => { await runJobSafely(CRON_JOBS.SYNC_VENDOR_COUPONS, cronListVendorCouponFromAmazon); },
     ProductsMetaListing: async () => { await runJobSafely(CRON_JOBS.PRODUCTS_META_LISTING, cronListProductFromAmazon); },
-    HourlyDataConsolidation: async () => { await runJobSafely(CRON_JOBS.HOURLY_DATA_CONSOLIDATION, cronConsolidateHourlyData); },
+    HourlyDataConsolidation: async () => {
+        await runJobSafely(CRON_JOBS.HOURLY_DATA_CONSOLIDATION, async () => {
+            const result = await cronConsolidateHourlyData();
+            if (!result.success) throw new Error(result.errors.join("; "));
+            return { recordsCount: result.totalHourlyCount, details: result };
+        });
+    },
 };
 
 const running = new Set();
@@ -95,13 +112,11 @@ const JOB_TIMEOUT_MS = {
     HourlyDataConsolidation: 3 * 60 * 60 * 1000,
 };
 
-const withTimeout = (promise, ms, name) => {
-    let timer;
-    const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`Job ${name} exceeded ${ms}ms timeout`)), ms);
-    });
-    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-};
+const { withDrainingTimeout } = require("./drainingTimeout.helper");
+const withTimeout = (promise, ms, name) => withDrainingTimeout(promise, ms, name, error => {
+    cron_logs({ message: `[worker-heavy] ${error.message}; retaining task guard and worker slot until execution settles`, log_type: "error" });
+    return sendThrottledCronAlert(name, error);
+});
 
 function scheduleJobs(jobList) {
     jobList.forEach(job => {

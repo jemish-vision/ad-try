@@ -27,6 +27,7 @@ import {
   ApiSaveWarehouseLocation,
   ApiGetFcSkuMatrix,
 } from "../../../api-wrapper/inventoryManagement/ApiFcInventory";
+import { formatFullRegionalCurrency as formatMoney } from "../../../utility/regionalNumberFormat";
 
 // ─── Storage Fee Cutoff Helper ───────────────────────────────────────────────
 // Storage fee billing month based on 16th cutoff rule:
@@ -149,10 +150,10 @@ const MonthPicker = ({ value, onChange, formatBadge }) => {
                 disabled={isFuture}
                 onClick={() => handleSelectMonth(m.index)}
                 className={`py-2 px-1 text-sm font-semibold rounded-lg transition-all text-center ${isSelected
-                    ? "bg-blue-600 text-white shadow-sm font-bold"
-                    : isFuture
-                      ? "text-slate-300 dark:text-slate-600 cursor-not-allowed"
-                      : "text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  ? "bg-blue-600 text-white shadow-sm font-bold"
+                  : isFuture
+                    ? "text-slate-300 dark:text-slate-600 cursor-not-allowed"
+                    : "text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                   }`}
               >
                 {m.label}
@@ -406,8 +407,8 @@ const WarehouseDetails = () => {
   const [matrixFcStates, setMatrixFcStates] = useState({});
   const [matrixDays, setMatrixDays] = useState("30");
   const [matrixCustomRange, setMatrixCustomRange] = useState(() => [
-    moment().subtract(29, "days").toDate(),
-    new Date(),
+    moment().subtract(30, "days").toDate(),
+    moment().subtract(1, "days").toDate(),
   ]);
   const [matrixPeriodStart, setMatrixPeriodStart] = useState(null);
   const [exporting, setExporting] = useState(false);
@@ -599,9 +600,9 @@ const WarehouseDetails = () => {
         date: selectedSingleDate || undefined,
         ...(isCustom
           ? {
-              fromDate: moment(matrixCustomRange[0]).format("YYYY-MM-DD"),
-              toDate: moment(matrixCustomRange[1]).format("YYYY-MM-DD"),
-            }
+            fromDate: moment(matrixCustomRange[0]).format("YYYY-MM-DD"),
+            toDate: moment(matrixCustomRange[1]).format("YYYY-MM-DD"),
+          }
           : { days: Number(matrixDays) || 30 }),
         fcCode: selectedFc,
         search: searchQuery,
@@ -657,9 +658,9 @@ const WarehouseDetails = () => {
           date: selectedSingleDate || undefined,
           ...(isCustom
             ? {
-                fromDate: moment(matrixCustomRange[0]).format("YYYY-MM-DD"),
-                toDate: moment(matrixCustomRange[1]).format("YYYY-MM-DD"),
-              }
+              fromDate: moment(matrixCustomRange[0]).format("YYYY-MM-DD"),
+              toDate: moment(matrixCustomRange[1]).format("YYYY-MM-DD"),
+            }
             : { days: Number(matrixDays) || 30 }),
           fcCode: selectedFc,
           search: searchQuery,
@@ -684,11 +685,11 @@ const WarehouseDetails = () => {
           ...fcCodesList.flatMap((fc) => {
             const st = fcStatesMap[fc];
             const label = st && st !== "Unknown" ? `${fc} (${st})` : fc;
-            return [`${label} Stock`, `${label} Orders`, `${label} Send`];
+            return [`${label} Stock`, `${label} Purchases`, `${label} Send`];
           }),
           "Total Stock",
-          `Total Orders (${effectiveMatrixDays}D)`,
-          "Avg Orders / Day",
+          `Total Purchases (${effectiveMatrixDays}D)`,
+          "Avg Purchases / Day",
           "Total Send",
         ];
 
@@ -866,7 +867,10 @@ const WarehouseDetails = () => {
   }, [activeTab, fetchGrid, fetchStorageFees, fetchWarehouseMaster, fetchMatrix]);
 
   // ── Column Definitions ──────────────────────────────────────────────────────
-  const ledgerColumns = [
+  // Memoized so AG Grid receives a stable columnDefs reference. A new array on
+  // every render makes AG Grid re-apply the default widths/order, which is why
+  // resized/ moved columns snapped back to their original size and position.
+  const ledgerColumns = React.useMemo(() => [
     {
       headerName: "Fulfillment Center",
       field: "fcCode",
@@ -981,9 +985,9 @@ const WarehouseDetails = () => {
         </span>
       ),
     },
-  ];
+  ], []);
 
-  const storageColumns = [
+  const storageColumns = React.useMemo(() => [
     {
       headerName: "Fulfillment Center",
       field: "fcCode",
@@ -1029,13 +1033,13 @@ const WarehouseDetails = () => {
       width: 180,
       cellRenderer: (p) => (
         <span className="font-bold text-amber-600 dark:text-amber-400">
-          ₹{(p.value || 0).toFixed(2)}
+          {formatMoney(p.value || 0)}
         </span>
       ),
     },
-  ];
+  ], []);
 
-  const masterColumns = [
+  const masterColumns = React.useMemo(() => [
     {
       headerName: "FC Code",
       field: "fcCode",
@@ -1091,7 +1095,7 @@ const WarehouseDetails = () => {
         );
       },
     },
-  ];
+  ], []);
 
   // SKU x FC matrix: product info + totals, then Stock / Orders / Send for every FC
   const numCell = (val, cls = "text-slate-700 dark:text-slate-300") => (
@@ -1116,12 +1120,13 @@ const WarehouseDetails = () => {
     return Number(matrixDays) || 30;
   }, [matrixDays, matrixCustomRange]);
 
-  const matrixColumns = [
+  const matrixColumns = React.useMemo(() => [
+    // Apply default widths only when a column is created so refetches keep user widths.
     {
       headerName: "PRODUCT (SKU / ASIN)",
       field: "sku",
       minWidth: 320,
-      width: 380,
+      initialWidth: 380,
       pinned: "left",
       wrapText: true,
       autoHeight: true,
@@ -1143,21 +1148,21 @@ const WarehouseDetails = () => {
           {
             headerName: "Stock",
             colId: `${fc}_stock`,
-            width: 80,
+            initialWidth: 80,
             valueGetter: (p) => p.data?.fcs?.[fc]?.stock || 0,
             cellRenderer: (p) => numCell(p.value),
           },
           {
-            headerName: "Orders",
+            headerName: "Purchases",
             colId: `${fc}_orders`,
-            width: 85,
+            initialWidth: 85,
             valueGetter: (p) => p.data?.fcs?.[fc]?.orders || 0,
             cellRenderer: (p) => numCell(p.value, "text-blue-600 dark:text-blue-400"),
           },
           {
             headerName: "Send",
             colId: `${fc}_send`,
-            width: 80,
+            initialWidth: 80,
             valueGetter: (p) => p.data?.fcs?.[fc]?.send || 0,
             cellRenderer: (p) => numCell(p.value, p.value > 0 ? "text-amber-600 font-semibold" : "text-slate-400"),
           },
@@ -1169,7 +1174,7 @@ const WarehouseDetails = () => {
       headerName: "Total Stock",
       field: "totalStock",
       colId: "totalStock",
-      width: 105,
+      initialWidth: 105,
       pinned: "right",
       wrapHeaderText: true,
       autoHeaderHeight: true,
@@ -1178,37 +1183,37 @@ const WarehouseDetails = () => {
       cellRenderer: (p) => numCell(p.value, "font-bold text-slate-800 dark:text-slate-100"),
     },
     {
-      headerName: `Total Orders (${effectiveMatrixDays}d)`,
+      headerName: `Total Purchases (${effectiveMatrixDays}d)`,
       field: "totalOrders",
       colId: "totalOrders",
-      width: 110,
+      initialWidth: 110,
       pinned: "right",
       wrapHeaderText: true,
       autoHeaderHeight: true,
       headerComponent: MultiLineHeader,
       headerComponentParams: {
-        title: "TOTAL ORDERS",
+        title: "TOTAL PURCHASES",
         subLabel: `(${effectiveMatrixDays}D)`,
       },
       cellRenderer: (p) => numCell(p.value, "font-bold text-blue-600 dark:text-blue-400"),
     },
     {
-      headerName: "Avg Orders / Day",
+      headerName: "Avg Purchases / Day",
       field: "avgDailyOrders",
       colId: "avgDailyOrders",
-      width: 110,
+      initialWidth: 110,
       pinned: "right",
       wrapHeaderText: true,
       autoHeaderHeight: true,
       headerComponent: MultiLineHeader,
-      headerComponentParams: { title: "AVG ORDERS", subLabel: "/ DAY" },
+      headerComponentParams: { title: "AVG PURCHASES", subLabel: "/ DAY" },
       cellRenderer: (p) => numCell(p.value, "font-bold text-slate-700 dark:text-slate-200"),
     },
     {
       headerName: "Total Send",
       field: "totalSend",
       colId: "totalSend",
-      width: 105,
+      initialWidth: 105,
       pinned: "right",
       wrapHeaderText: true,
       autoHeaderHeight: true,
@@ -1216,7 +1221,7 @@ const WarehouseDetails = () => {
       headerComponentParams: { title: "TOTAL SEND" },
       cellRenderer: (p) => numCell(p.value, p.value > 0 ? "font-bold text-amber-600 dark:text-amber-400" : "text-slate-400"),
     },
-  ];
+  ], [matrixFcCodes, matrixFcStates, effectiveMatrixDays]);
 
   if (isSpLoaded && !isSpConnected) {
     return (
@@ -1234,7 +1239,7 @@ const WarehouseDetails = () => {
       {/* ── Top Global Filter Bar ────────────────────────────────────────── */}
       <Filter nameShow={false} dateShow={false} profileShow={true} />
 
-      <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 space-y-6 pt-4 pb-6">
+      <div className="mx-auto space-y-6">
         {/* ── Sticky Top Header (Single Date Picker) ────────────────────── */}
         <div
           className={`glass-sticky-header ${!isMobile ? "sticky-top" : ""}`}
@@ -1310,7 +1315,7 @@ const WarehouseDetails = () => {
             <div>
               <div className="text-xs text-slate-500 font-medium">Est. Monthly Storage Fee</div>
               <div className="text-2xl font-bold text-slate-900 dark:text-slate-100">
-                ₹{(cardsData?.estimatedMonthlyStorageFee || 0).toLocaleString()}
+                {formatMoney(cardsData?.estimatedMonthlyStorageFee || 0)}
               </div>
               <div className="text-xs text-slate-400 mt-0.5">
                 Vol: {cardsData?.totalVolumeCft || 0} Cu. Ft.
@@ -1371,8 +1376,8 @@ const WarehouseDetails = () => {
               <button
                 onClick={() => setActiveTab("LEDGER")}
                 className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all ${activeTab === "LEDGER"
-                  ? "bg-white dark:bg-slate-900 text-blue-600 shadow-sm"
-                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900"
+                  ? "bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm"
+                  : "text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 hover:text-slate-900 dark:hover:bg-slate-700/60 dark:hover:text-slate-100"
                   }`}
               >
                 <i className="fa-solid fa-list-check mr-1.5" />
@@ -1381,8 +1386,8 @@ const WarehouseDetails = () => {
               <button
                 onClick={() => setActiveTab("STORAGE_FEES")}
                 className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all ${activeTab === "STORAGE_FEES"
-                  ? "bg-white dark:bg-slate-900 text-blue-600 shadow-sm"
-                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900"
+                  ? "bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm"
+                  : "text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 hover:text-slate-900 dark:hover:bg-slate-700/60 dark:hover:text-slate-100"
                   }`}
               >
                 <i className="fa-solid fa-coins mr-1.5" />
@@ -1391,8 +1396,8 @@ const WarehouseDetails = () => {
               <button
                 onClick={() => setActiveTab("WAREHOUSE_MASTER")}
                 className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all ${activeTab === "WAREHOUSE_MASTER"
-                  ? "bg-white dark:bg-slate-900 text-blue-600 shadow-sm"
-                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900"
+                  ? "bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm"
+                  : "text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 hover:text-slate-900 dark:hover:bg-slate-700/60 dark:hover:text-slate-100"
                   }`}
               >
                 <i className="fa-solid fa-building-circle-check mr-1.5" />
@@ -1401,8 +1406,8 @@ const WarehouseDetails = () => {
               <button
                 onClick={() => { setActiveTab("SKU_MATRIX"); setPage(1); }}
                 className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all ${activeTab === "SKU_MATRIX"
-                  ? "bg-white dark:bg-slate-900 text-blue-600 shadow-sm"
-                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900"
+                  ? "bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm"
+                  : "text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 hover:text-slate-900 dark:hover:bg-slate-700/60 dark:hover:text-slate-100"
                   }`}
               >
                 <i className="fa-solid fa-table-cells mr-1.5" />
@@ -1467,14 +1472,14 @@ const WarehouseDetails = () => {
                   <div className="w-44">
                     <Select value={matrixDays} onValueChange={(val) => { setMatrixDays(val); setPage(1); }}>
                       <SelectTrigger className="h-9 text-xs">
-                        <SelectValue placeholder="Orders period" />
+                        <SelectValue placeholder="Purchases period" />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="7">Orders: Last 7 days</SelectItem>
-                        <SelectItem value="15">Orders: Last 15 days</SelectItem>
-                        <SelectItem value="30">Orders: Last 30 days</SelectItem>
-                        <SelectItem value="60">Orders: Last 60 days</SelectItem>
-                        <SelectItem value="CUSTOM">Orders: Custom Date</SelectItem>
+                        <SelectItem value="7">Purchases: Last 7 days</SelectItem>
+                        <SelectItem value="15">Purchases: Last 15 days</SelectItem>
+                        <SelectItem value="30">Purchases: Last 30 days</SelectItem>
+                        <SelectItem value="60">Purchases: Last 60 days</SelectItem>
+                        <SelectItem value="CUSTOM">Purchases: Custom Date</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>

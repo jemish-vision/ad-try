@@ -1,7 +1,6 @@
+const { runHistoricalAdsReportPhase } = require("../services/historicalAdsReportPhase.service");
 const moment = require("moment-timezone");
 const fs = require("fs");
-const zlib = require("node:zlib");
-const path = require("path");
 const mongoose = require("mongoose");
 const { ObjectId } = mongoose.Types;
 const axios = require("axios");
@@ -17,12 +16,12 @@ const sdAdGroupsSchema = require("../models/sdAdGroups.model");
 const profileSchema = require("../models/profiles.model");
 const reportsSchema = require("../models/report.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
+const { reportRequestFailureReason, syncNotCompletedReason } = require("../helpers/cronHistoryError.helper");
 const cronJobSchema = require("../models/cronJob.model");
 
 const {
   getProfile,
   getAccessToken,
-  unzipReport,
   calcMetrics,
   parseStrictMetric,
   downloadFile,
@@ -30,9 +29,10 @@ const {
   getAllowedSyncProfiles,
   getAxiosErrorMessage
 } = require("../helper/common");
-const { stageReportFileInRedis } = require("../services/reportFileStager.service");
+const { stageDownloadedAdsReport } = require("../services/adsReportImport.service");
+const { withDownloadedReportFile } = require("../helper/reportFile.helper");
 const { processStagedReportBatches } = require("../services/reportBatchWriter.service");
-const { linkReportHistory } = require("../services/reportHistoryCompletion.service");
+const { linkReportHistory, finalizeReportHistory } = require("../services/reportHistoryCompletion.service");
 
 const { cron_logs } = require("../../winston/cronAutomation/logger");
 const { write_logs } = require("../../winston/adGroups/logger");
@@ -539,6 +539,18 @@ async function getSPAdGroups(
 }
 
 exports.cronGenerateAdGroupReport = async (generateWeeklyReport = false, generateBiWeeklyReport = false, pastSyncObj = null) => {
+  const historicalScope = pastSyncObj || (typeof generateBiWeeklyReport === "object" ? generateBiWeeklyReport : null);
+  if (historicalScope?.reportPhase) {
+    return runHistoricalAdsReportPhase(historicalScope, {
+      group: "CAMPAIGNS", reportName: "AD_GROUPS", getAllowedSyncProfiles, getAccessToken,
+      types: [
+        { reportTypeId: "spCampaigns", entity: "adGroup", run: (profile, credentials, phase) => spGenerateReport(profile.profileId, profile.configId, historicalScope.startDate, historicalScope.endDate, credentials, profile.timezone, false, false, phase) },
+        { reportTypeId: "sbAdGroup", entity: "sbAdGroup", run: (profile, credentials, phase) => sbGenerateReport(profile.profileId, profile.configId, historicalScope.startDate, historicalScope.endDate, credentials, profile.timezone, false, phase) },
+        { reportTypeId: "sdAdGroup", entity: "sdAdGroup", run: (profile, credentials, phase) => sdGenerateReport(profile.profileId, profile.configId, historicalScope.startDate, historicalScope.endDate, credentials, profile.timezone, false, phase) }
+      ],
+    });
+  }
+
   try {
     if (typeof generateBiWeeklyReport === "object" && generateBiWeeklyReport !== null) {
       pastSyncObj = generateBiWeeklyReport;
@@ -548,7 +560,7 @@ exports.cronGenerateAdGroupReport = async (generateWeeklyReport = false, generat
     const { profileId, configId, cronjobid, recurring = true } = pastSyncObj ?? {};
     const cronName = generateBiWeeklyReport
       ? "BiWeekly Report"
-      : generateWeeklyReport || pastSyncObj != null
+      : generateWeeklyReport || pastSyncObj?.isWeekly
       ? "Weekly Report"
       : "AdGroups Report";
 
@@ -587,23 +599,29 @@ exports.cronGenerateAdGroupReport = async (generateWeeklyReport = false, generat
             if (pastSyncObj.endDate) endDate = pastSyncObj.endDate;
           }
 
-          let getCronData;
-          if (recurring) {
-            getCronData = await cronJobHistorySchema.findOneAndUpdate(
-              {
-                configId: profile.configId,
-                profileId: profile.profileId,
-                cronName: cronName,
-                historyDate: currentDate,
-              },
-              {
-                $set: {
-                  status: "PENDING",
+          let getCronData = null;
+              if (recurring) {
+                try {
+                  getCronData = new cronJobHistorySchema({
+                    configId: profile.configId,
+                    profileId: profile.profileId,
+                    cronName: cronName,
+                    historyDate: currentDate,
+                    status: "PENDING",
+                    details: {
+                      startedAt: new Date().toISOString(),
+                      startDate,
+                      endDate,
+                    },
+                  });
+                  await getCronData.save();
+                } catch (saveErr) {
+                  cron_logs({
+                    message: `[${cronName}] Failed to create cron history for profile ${profile.profileId}: ${saveErr.message}`,
+                    log_type: "warn",
+                  });
                 }
-              },
-              { new: true, upsert: true }
-            ).lean();
-          }
+              }
 
           const reportSpResponse = await spGenerateReport(
             profile.profileId,
@@ -661,20 +679,13 @@ exports.cronGenerateAdGroupReport = async (generateWeeklyReport = false, generat
             if (getCronData?._id) {
               await cronJobHistorySchema.findByIdAndUpdate(
                 getCronData._id,
-                { status: "FAILED" },
+                { status: "FAILED", error: reportRequestFailureReason({ SP: reportSpResponse, SB: reportSbResponse, SD: reportSdResponse }) },
                 { new: true },
               );
             }
             return "ERROR";
-          } else if ([reportSpResponse, reportSbResponse, reportSdResponse].every(status => status === "COMPLETED") && recurring) {
-            if (getCronData?._id) {
-              await cronJobHistorySchema.findByIdAndUpdate(
-                getCronData._id,
-                { status: "COMPLETED" },
-                { new: true },
-              );
-            }
-            return "COMPLETED";
+          } else if (recurring && getCronData?._id) {
+            await finalizeReportHistory(getCronData._id);
           }
           if (!recurring && cronjobid && reportSpResponse == "COMPLETED" && reportSbResponse == "COMPLETED" && reportSdResponse == "COMPLETED") {
             await cronJobHistorySchema.findByIdAndUpdate(
@@ -723,13 +734,21 @@ async function spGenerateReport(
   checkConfigAds,
   timezone,
   recurring = false,
-  forceRefresh = false
+  forceRefresh = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
   try {
     const getAccount = await getProfile(configId, profileId);
 
     let existing;
-    if (!recurring && !forceRefresh) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring && !forceRefresh) {
       existing = await reportsSchema
         .findOne({
           startDate,
@@ -739,9 +758,21 @@ async function spGenerateReport(
           reportTypeId: "spCampaigns",
           reportName: "AD_GROUPS",
         })
+        .sort({ createdAt: -1 })
         .lean();
 
       if (existing && existing.status == "COMPLETED") return "COMPLETED";
+      if (existing && existing.status == "STAGED") {
+        const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+        const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+        if (lastActivity < twoHoursAgo) {
+          await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+          existing = null;
+        } else {
+          processStagedReportBatches(["adGroup"]).catch(() => {});
+          return "STAGED";
+        }
+      }
     } else if (!forceRefresh) {
       // 1️⃣ Check pending report
       existing = await reportsSchema
@@ -757,8 +788,12 @@ async function spGenerateReport(
         .lean();
     }
 
-    if (!existing) {
-      const createResp = await retryWithBackoff(() => amazonAxios({
+    if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+
+  if (!existing) {
+      const createResp = await phaseRetry(() => amazonAxios({
         method: "POST",
         url: `${getAccount.amazonUrl}/reporting/reports`,
         headers: {
@@ -799,15 +834,17 @@ async function spGenerateReport(
         meta: { configId, tokenKey: "adsAccessToken" },
       }));
 
+      if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
+
       await reportsSchema.create({
         profileId,
         configId,
         reportId: createResp?.data?.reportId,
-        startDate: createResp?.data?.startDate,
-        endDate: createResp?.data?.endDate,
+        startDate: historicalPhase ? startDate : createResp?.data?.startDate,
+        endDate: historicalPhase ? endDate : createResp?.data?.endDate,
         status: createResp?.data?.status,
         adProduct: createResp?.data?.configuration?.adProduct,
-        reportTypeId: createResp?.data?.configuration?.reportTypeId,
+        reportTypeId: historicalPhase ? "spCampaigns" : createResp?.data?.configuration?.reportTypeId,
         reportName: "AD_GROUPS",
       });
 
@@ -815,7 +852,7 @@ async function spGenerateReport(
     }
 
     // 2️⃣ Poll status
-    const statusResp = await retryWithBackoff(() => amazonAxios({
+    const statusResp = await phaseRetry(() => amazonAxios({
       method: "GET",
       url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
       headers: {
@@ -826,24 +863,26 @@ async function spGenerateReport(
       meta: { configId: configId, tokenKey: "adsAccessToken" }
     }));
 
+    if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
     if (statusResp.data.status !== "COMPLETED") {
+      if (["FAILED", "FATAL", "EXPIRED", "CANCELLED", "CANCELED"].includes(statusResp.data.status)) {
+        await reportsSchema.updateOne(
+          { _id: existing._id },
+          { $set: { status: statusResp.data.status } }
+        );
+      }
       return statusResp.data.status;
     }
 
-    // 3️⃣ Download file
-    const zipPath = path.resolve(__dirname, "../../uploads/ad-groups/sp-report", `${existing.reportId}.gz.json`);
-    const extractionPath = zipPath.replace(".gz.json", ".json");
-
-    await downloadFile(statusResp.data.url, zipPath);
-    await unzipReport(zipPath, extractionPath);
-
-    // 4️⃣ Stage report into Redis Streams for durable scheduled bulk writing
-    const importRunId = `run_adgroup_${existing.reportId}_${Date.now()}`;
     try {
-      await stageReportFileInRedis({
-        importRunId,
+      const status = await stageDownloadedAdsReport({
+        report: existing,
+        url: statusResp.data.url,
         entity: "adGroup",
-        filePath: extractionPath,
+        runPrefix: "run_adgroup",
+        downloadFile,
+        retryOnFailure: Boolean(historicalPhase),
         meta: {
           profileId,
           configId,
@@ -855,11 +894,7 @@ async function spGenerateReport(
           reportCreatedAt: existing.createdAt || statusResp.data?.createdAt || new Date().toISOString(),
         },
       });
-
-      await reportsSchema.updateOne(
-        { _id: existing._id },
-        { $set: { status: "STAGED", importRunId } }
-      );
+      if (status !== "STAGED") return status;
 
       // Trigger an immediate processing pass of staged batches
       processStagedReportBatches(["adGroup"]).catch((err) => {
@@ -873,10 +908,6 @@ async function spGenerateReport(
         message: `[Ad Group Report SP] Staging failed for report ${existing.reportId}: ${parseErr.message}`,
         log_type: "error",
       });
-      await reportsSchema.updateOne(
-        { _id: existing._id },
-        { $set: { status: "FAILED" } }
-      );
       throw parseErr;
     }
 
@@ -901,7 +932,7 @@ async function spGenerateReport(
       }
     }
 
-    return "COMPLETED";
+    return "STAGED";
   } catch (err) {
     cron_logs({
       message: `[AdGroups Report SP] Report creation failed for profile ${profileId}: ${getAxiosErrorMessage(err)}`,
@@ -918,13 +949,21 @@ async function sbGenerateReport(
   endDate,
   checkConfigAds,
   timezone,
-  recurring = false
+  recurring = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
 
   const getAccount = await getProfile(configId, profileId);
 
   let existing;
-  if (!recurring) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring) {
     existing = await reportsSchema
       .findOne({
         startDate,
@@ -934,9 +973,21 @@ async function sbGenerateReport(
         reportTypeId: "sbAdGroup",
         reportName: "AD_GROUPS",
       })
+      .sort({ createdAt: -1 })
       .lean();
 
     if (existing && existing.status == "COMPLETED") return "COMPLETED";
+    if (existing && existing.status == "STAGED") {
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+      if (lastActivity < twoHoursAgo) {
+        await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+        existing = null;
+      } else {
+        processStagedReportBatches(["sbAdGroup"]).catch(() => {});
+        return "STAGED";
+      }
+    }
   } else {
     // 1️⃣ Check pending report
     existing = await reportsSchema
@@ -952,10 +1003,14 @@ async function sbGenerateReport(
       .lean();
   }
 
+  if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+
   if (!existing) {
     let createResp;
     try {
-      createResp = await retryWithBackoff(() => amazonAxios({
+      const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
         method: "POST",
         url: `${getAccount.amazonUrl}/reporting/reports`,
         headers: {
@@ -966,7 +1021,7 @@ async function sbGenerateReport(
         },
         data: {
           name: "",
-          startDate,
+          startDate: reqStartDate,
           endDate,
           configuration: {
             adProduct: "SPONSORED_BRANDS",
@@ -990,6 +1045,10 @@ async function sbGenerateReport(
         },
         meta: { configId, tokenKey: "adsAccessToken" },
       }));
+      createResp = historicalPhase?.postWithRetention
+        ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+        : await submitPost(startDate);
+      if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
     } catch (err) {
       cron_logs({
         message: `[AdGroups Report SB] Report creation failed for profile ${profileId}: ${getAxiosErrorMessage(err)}`,
@@ -998,15 +1057,17 @@ async function sbGenerateReport(
       return "ERROR";
     }
 
+    if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
+
     await reportsSchema.create({
       profileId,
       configId,
       reportId: createResp?.data?.reportId,
-      startDate: createResp?.data?.startDate,
-      endDate: createResp?.data?.endDate,
+      startDate: historicalPhase ? startDate : createResp?.data?.startDate,
+      endDate: historicalPhase ? endDate : createResp?.data?.endDate,
       status: createResp?.data?.status,
       adProduct: createResp?.data?.configuration?.adProduct,
-      reportTypeId: createResp?.data?.configuration?.reportTypeId,
+      reportTypeId: historicalPhase ? "sbAdGroup" : createResp?.data?.configuration?.reportTypeId,
       reportName: "AD_GROUPS",
     });
 
@@ -1014,7 +1075,7 @@ async function sbGenerateReport(
   }
 
   // 2️⃣ Poll status
-  const statusResp = await retryWithBackoff(() => amazonAxios({
+  const statusResp = await phaseRetry(() => amazonAxios({
     method: "GET",
     url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
     headers: {
@@ -1025,22 +1086,20 @@ async function sbGenerateReport(
     meta: { configId: configId, tokenKey: "adsAccessToken" }
   }));
 
+  if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
   if (statusResp.data.status !== "COMPLETED") {
+    if (["FAILED", "FATAL", "EXPIRED", "CANCELLED", "CANCELED"].includes(statusResp.data.status)) {
+      await reportsSchema.updateOne(
+        { _id: existing._id },
+        { $set: { status: statusResp.data.status } }
+      );
+    }
     return statusResp.data.status;
   }
 
-  // 3️⃣ Download file
-  const zipPath = path.resolve(__dirname, "../../uploads/ad-groups/sb-report", `${existing.reportId}.gz.json`);
-  const extractionPath = zipPath.replace(".gz.json", ".json");
-
-  await downloadFile(statusResp.data.url, zipPath);
-  await unzipReport(zipPath, extractionPath);
-
-  // 4️⃣ Stream parse + write
-  await processReportFileStream(sbAdGroupsSchema, extractionPath, {
-    profileId,
-    configId
-  });
+  await withDownloadedReportFile(statusResp.data.url, downloadFile,
+    filePath => processReportFileStream(sbAdGroupsSchema, filePath, { profileId, configId }));
 
   await reportsSchema.updateOne(
     { _id: existing._id },
@@ -1078,13 +1137,21 @@ async function sdGenerateReport(
   endDate,
   checkConfigAds,
   timezone,
-  recurring = false
+  recurring = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
 
   const getAccount = await getProfile(configId, profileId);
 
   let existing;
-  if (!recurring) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring) {
     existing = await reportsSchema
       .findOne({
         startDate,
@@ -1097,7 +1164,17 @@ async function sdGenerateReport(
       .lean();
 
     if (existing && existing.status == "COMPLETED") return "COMPLETED";
-    if (existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+    if (existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) {
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+      if (lastActivity < twoHoursAgo) {
+        await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+        existing = null;
+      } else {
+        processStagedReportBatches(["sdAdGroup"]).catch(() => {});
+        return existing.status;
+      }
+    }
   } else {
     // Include staged reports so recurring polls do not request the same report again.
     existing = await reportsSchema
@@ -1111,13 +1188,27 @@ async function sdGenerateReport(
       })
       .lean();
     if (existing && existing.status == "COMPLETED") return "COMPLETED";
-    if (existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+    if (existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) {
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+      if (lastActivity < twoHoursAgo) {
+        await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+        existing = null;
+      } else {
+        processStagedReportBatches(["sdAdGroup"]).catch(() => {});
+        return existing.status;
+      }
+    }
   }
+
+  if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
 
   if (!existing) {
     let createResp;
     try {
-      createResp = await retryWithBackoff(() => amazonAxios({
+      const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
         method: "POST",
         url: `${getAccount.amazonUrl}/reporting/reports`,
         headers: {
@@ -1128,7 +1219,7 @@ async function sdGenerateReport(
         },
         data: {
           name: "",
-          startDate,
+          startDate: reqStartDate,
           endDate,
           configuration: {
             adProduct: "SPONSORED_DISPLAY",
@@ -1151,6 +1242,10 @@ async function sdGenerateReport(
         },
         meta: { configId, tokenKey: "adsAccessToken" },
       }));
+      createResp = historicalPhase?.postWithRetention
+        ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+        : await submitPost(startDate);
+      if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
     } catch (err) {
       cron_logs({
         message: `[AdGroups Report SD] Report creation failed for profile ${profileId}: ${getAxiosErrorMessage(err)}`,
@@ -1159,15 +1254,17 @@ async function sdGenerateReport(
       return "ERROR";
     }
 
+    if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
+
     await reportsSchema.create({
       profileId,
       configId,
       reportId: createResp?.data?.reportId,
-      startDate: createResp?.data?.startDate,
-      endDate: createResp?.data?.endDate,
+      startDate: historicalPhase ? startDate : createResp?.data?.startDate,
+      endDate: historicalPhase ? endDate : createResp?.data?.endDate,
       status: createResp?.data?.status,
       adProduct: createResp?.data?.configuration?.adProduct,
-      reportTypeId: createResp?.data?.configuration?.reportTypeId,
+      reportTypeId: historicalPhase ? "sdAdGroup" : createResp?.data?.configuration?.reportTypeId,
       reportName: "AD_GROUPS",
     });
 
@@ -1175,7 +1272,7 @@ async function sdGenerateReport(
   }
 
   // 2️⃣ Poll status
-  const statusResp = await retryWithBackoff(() => amazonAxios({
+  const statusResp = await phaseRetry(() => amazonAxios({
     method: "GET",
     url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
     headers: {
@@ -1186,24 +1283,20 @@ async function sdGenerateReport(
     meta: { configId: configId, tokenKey: "adsAccessToken" }
   }));
 
+  if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
   if (statusResp.data.status !== "COMPLETED") {
     return statusResp.data.status;
   }
 
-  // 3️⃣ Download file
-  const zipPath = path.resolve(__dirname, "../../uploads/ad-groups/sd-report", `${existing.reportId}.gz.json`);
-  const extractionPath = zipPath.replace(".gz.json", ".json");
-
-  await downloadFile(statusResp.data.url, zipPath);
-  await unzipReport(zipPath, extractionPath);
-
-  // Stage the full report; only the verified writer marks it COMPLETED.
-  const importRunId = `run_sdAdGroup_${existing.reportId}_${Date.now()}`;
   try {
-    await stageReportFileInRedis({
-      importRunId,
+    const status = await stageDownloadedAdsReport({
+      report: existing,
+      url: statusResp.data.url,
       entity: "sdAdGroup",
-      filePath: extractionPath,
+      runPrefix: "run_sdAdGroup",
+      downloadFile,
+      retryOnFailure: Boolean(historicalPhase),
       meta: {
         profileId,
         configId,
@@ -1215,16 +1308,12 @@ async function sdGenerateReport(
         reportCreatedAt: existing.createdAt || statusResp.data?.createdAt || new Date().toISOString(),
       },
     });
-    await reportsSchema.updateOne(
-      { _id: existing._id },
-      { $set: { status: "STAGED", importRunId } }
-    );
+    if (status !== "STAGED") return status;
     processStagedReportBatches(["sdAdGroup"]).catch((err) => {
       cron_logs({ message: `[AdGroups Report SD] Batch writer failed for report ${existing.reportId}: ${err.message}`, log_type: "error" });
     });
   } catch (stageErr) {
     cron_logs({ message: `[AdGroups Report SD] Staging failed for report ${existing.reportId}: ${stageErr.message}`, log_type: "error" });
-    await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "FAILED" } });
     throw stageErr;
   }
 
@@ -2863,23 +2952,18 @@ exports.manualGenerateReport = async (req, res) => {
     const endDate = moment().tz(getProfile.timezone).format("YYYY-MM-DD");
     const checkConfigAds = await getAccessToken(getProfile.configId);
     if (checkConfigAds && checkConfigAds.adsAccessToken) {
-      const getCronData = await cronJobHistorySchema.findOne({
+      const createCronHistory = new cronJobHistorySchema({
         configId: getProfile.configId,
         profileId: getProfile.profileId,
         cronName: "AdGroup Report",
         status: "PENDING",
         historyDate: startDate,
-      }).lean();
-      if (!getCronData) {
-        const createCronHistory = new cronJobHistorySchema({
-          configId: getProfile.configId,
-          profileId: getProfile.profileId,
-          cronName: "AdGroup Report",
-          status: "PENDING",
-          historyDate: startDate,
-        });
-        await createCronHistory.save();
-      }
+        details: {
+          startedAt: new Date().toISOString(),
+          manual: true,
+        },
+      });
+      await createCronHistory.save();
       let responseSPStatus = "PENDING";
       while (
         responseSPStatus != "COMPLETED"
@@ -2906,18 +2990,12 @@ exports.manualGenerateReport = async (req, res) => {
           }
         }
       }
-      const getUpdateCronData = await cronJobHistorySchema.findOne({
-        configId: configId,
-        profileId: profileId,
-        cronName: "AdGroup Report",
-        status: "PENDING",
-        historyDate: startDate,
-      }).lean();
-      if (getUpdateCronData) {
+      if (createCronHistory?._id) {
         await cronJobHistorySchema.findByIdAndUpdate(
-          { _id: getUpdateCronData._id },
+          createCronHistory._id,
           {
             status: "COMPLETED",
+            "details.completedAt": new Date().toISOString(),
           },
           { new: true }
         );
@@ -2943,6 +3021,10 @@ exports.manualGenerateReport = async (req, res) => {
 };
 
 exports.getAdGroupsByCampaign = async (req, res) => {
+  if (req.user?.isMockUser) {
+    const mockTestingDataService = require("../services/mockTestingData.service");
+    return mockTestingDataService.getAdGroupsByCampaign(req, res);
+  }
   try {
     const campaignId = Number(req.params.id);
     const configId = req.body.configId || req.query.configId || req?.config?.configId || req?.headers?.["x-config-id"];
@@ -3227,6 +3309,10 @@ exports.getAdGroupsByCampaign = async (req, res) => {
 };
 
 exports.getProductAdsByAdGroup = async (req, res) => {
+  if (req.user?.isMockUser) {
+    const mockTestingDataService = require("../services/mockTestingData.service");
+    return mockTestingDataService.getProductAdsByAdGroup(req, res);
+  }
   try {
     const adGroupId = Number(req.params.id);
     const configId = req.body.configId || req.query.configId || req?.config?.configId || req?.headers?.["x-config-id"];
@@ -3271,27 +3357,67 @@ exports.getProductAdsByAdGroup = async (req, res) => {
 
     const aggregatePipeline = [
       { $match: matchFilter },
-      { $sort: { reportDate: -1 } },
+      { $sort: { reportDate: -1, createdAt: -1 } },
       {
         $group: {
           _id: {
             adId: "$adId",
-            asin: "$asins",
-            sku: "$sku",
+            asinKey: { $cond: [{ $ne: ["$adId", null] }, null, "$asins"] },
+            skuKey: { $cond: [{ $ne: ["$adId", null] }, null, "$sku"] },
           },
           adId: { $first: "$adId" },
-          asin: { $first: "$asins" },
-          sku: { $first: "$sku" },
-          status: { $first: "$status" },
+          asinList: {
+            $push: {
+              $cond: [
+                { $and: [{ $ne: ["$asins", null] }, { $ne: ["$asins", ""] }] },
+                "$asins",
+                "$$REMOVE",
+              ],
+            },
+          },
+          skuList: {
+            $push: {
+              $cond: [
+                { $and: [{ $ne: ["$sku", null] }, { $ne: ["$sku", ""] }] },
+                "$sku",
+                "$$REMOVE",
+              ],
+            },
+          },
+          statusList: {
+            $push: {
+              $cond: [
+                { $and: [{ $ne: ["$status", null] }, { $ne: ["$status", ""] }] },
+                "$status",
+                "$$REMOVE",
+              ],
+            },
+          },
+          nameList: {
+            $push: {
+              $cond: [
+                { $and: [{ $ne: ["$name", null] }, { $ne: ["$name", ""] }] },
+                "$name",
+                "$$REMOVE",
+              ],
+            },
+          },
           campaignId: { $first: "$campaignId" },
           adGroupId: { $first: "$adGroupId" },
-          name: { $first: "$name" },
           totalSpend: { $sum: "$spend" },
           totalSales: { $sum: "$sales" },
           totalImpressions: { $sum: "$impressions" },
           totalClicks: { $sum: "$clicks" },
           totalOrders: { $sum: "$orders" },
           totalCpc: { $sum: "$cpc" },
+        },
+      },
+      {
+        $addFields: {
+          asin: { $ifNull: [{ $arrayElemAt: ["$asinList", 0] }, null] },
+          sku: { $ifNull: [{ $arrayElemAt: ["$skuList", 0] }, null] },
+          status: { $ifNull: [{ $arrayElemAt: ["$statusList", 0] }, null] },
+          name: { $ifNull: [{ $arrayElemAt: ["$nameList", 0] }, null] },
         },
       },
       {
@@ -3487,6 +3613,92 @@ exports.getProductAdsByAdGroup = async (req, res) => {
     }
 
     const groupedProducts = await productAdsModel.aggregate(aggregatePipeline);
+
+    // Fallback metadata lookup for adIds whose report rows in the selected date range lacked asin/sku/status
+    const missingMetaIds = groupedProducts
+      .filter((item) => item?.adId != null && (!item.asin || !item.sku || !item.status))
+      .map((item) => item.adId);
+
+    if (missingMetaIds.length > 0) {
+      const fallbackRows = await productAdsModel
+        .find(
+          {
+            profileId: Number(profileId),
+            ...(parsedConfigId && { configId: parsedConfigId }),
+            adId: { $in: missingMetaIds },
+            $or: [
+              { asins: { $nin: [null, ""] } },
+              { sku: { $nin: [null, ""] } },
+              { status: { $nin: [null, ""] } },
+            ],
+          },
+          { adId: 1, asins: 1, sku: 1, status: 1, name: 1, reportDate: 1 }
+        )
+        .sort({ reportDate: -1, createdAt: -1 })
+        .lean();
+
+      const fallbackMap = new Map();
+      for (const row of fallbackRows) {
+        const key = String(row.adId);
+        const existing = fallbackMap.get(key) || {};
+        fallbackMap.set(key, {
+          asin: existing.asin || row.asins || null,
+          sku: existing.sku || row.sku || null,
+          status: existing.status || row.status || null,
+          name: existing.name || row.name || null,
+        });
+      }
+
+      const recoveredAsins = [];
+      const recoveredSkus = [];
+      for (const item of groupedProducts) {
+        if (item?.adId == null) continue;
+        const fb = fallbackMap.get(String(item.adId));
+        if (!fb) continue;
+        if (!item.asin && fb.asin) { item.asin = fb.asin; recoveredAsins.push(fb.asin); }
+        if (!item.sku && fb.sku) { item.sku = fb.sku; recoveredSkus.push(fb.sku); }
+        if (!item.status && fb.status) item.status = fb.status;
+        if (!item.productName && fb.name) item.productName = fb.name;
+      }
+
+      if (recoveredAsins.length > 0 || recoveredSkus.length > 0) {
+        const productModel = require("../models/product.model");
+        const prodOr = [];
+        if (recoveredAsins.length > 0) prodOr.push({ asin: { $in: [...new Set(recoveredAsins)] } });
+        if (recoveredSkus.length > 0) prodOr.push({ sku: { $in: [...new Set(recoveredSkus)] } });
+
+        const prodDocs = await productModel
+          .find(
+            {
+              profileId: Number(profileId),
+              ...(parsedConfigId && { configId: parsedConfigId }),
+              $or: prodOr,
+            },
+            { asin: 1, sku: 1, title: 1, imageUrl: 1, amount: 1, mainImage: 1, reportDate: 1 }
+          )
+          .sort({ reportDate: -1 })
+          .lean();
+
+        const byAsin = new Map();
+        const bySku = new Map();
+        for (const p of prodDocs) {
+          if (p.asin && !byAsin.has(p.asin)) byAsin.set(p.asin, p);
+          if (p.sku && !bySku.has(p.sku)) bySku.set(p.sku, p);
+        }
+
+        for (const item of groupedProducts) {
+          const p = (item.asin && byAsin.get(item.asin)) || (item.sku && bySku.get(item.sku));
+          if (p) {
+            if (!item.productName || item.productName === item.asin) item.productName = p.title || item.productName;
+            if (!item.imageUrl) item.imageUrl = p.imageUrl || p.mainImage?.link || null;
+            if (!item.price) item.price = p.amount || 0;
+          } else if (!item.productName && item.asin) {
+            item.productName = item.asin;
+          }
+        }
+      }
+    }
+
     const totalRecords = groupedProducts.length;
 
     const totalRow = groupedProducts.reduce(

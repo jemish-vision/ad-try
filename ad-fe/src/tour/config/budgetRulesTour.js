@@ -32,9 +32,11 @@ export const addBudgetRuleTourConfig = {
         { target: "#budget-rule-date-filter", icon: Calendar, title: "Date Filter", content: "Select the lookback window for the performance data.", blockTargetInteraction: true },
         { target: "#budget-rule-days-since", icon: CalendarBlank, title: "Days Since", content: "Toggle and specify days since creation if applicable.", blockTargetInteraction: true },
         { target: "#budget-rule-type", icon: SlidersHorizontal, title: "Rule Type", content: "Choose when this rule should evaluate and run.", blockTargetInteraction: true },
+        { target: "#budget-auto-revert-on-end", icon: SlidersHorizontal, title: "Auto-revert changes after End Date", content: "Restores initial values unless someone or another rule changed them in the meantime.", blockTargetInteraction: true },
         { target: "#budget-rule-conditions", icon: Target, title: "Conditions", content: "Define performance thresholds that trigger the rule.", blockTargetInteraction: true },
         { target: "#budget-rule-actions", icon: Lightning, title: "Actions", content: "Specify exactly how much to adjust the budgets.", blockTargetInteraction: true },
         { target: "#budget-rule-rule-days", icon: Calendar, title: "Rule Days", content: "Select specific days of the week or intervals to run.", blockTargetInteraction: true },
+        { target: "#budget-rule-hourly-section", icon: Clock, title: "Enable Hourly-Based Changes", content: "Choose start and end times for each adjustment. The original value is restored when the schedule ends.", blockTargetInteraction: true },
         { target: "#budget-rule-rule-times", icon: Clock, title: "Rule Times", content: "Set the exact time slots when the rule is active.", blockTargetInteraction: true },
         { target: "#budget-rule-submit", icon: FloppyDisk, title: "Submit", content: "Save and activate your new automated rule.", blockTargetInteraction: true },
         { target: "#budget-rule-close .btn-close", icon: XCircle, title: "Close Window", content: "Click here to close the modal and return to the rules page.", requireClick: true }

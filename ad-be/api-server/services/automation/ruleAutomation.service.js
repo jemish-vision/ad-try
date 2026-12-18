@@ -1,3 +1,5 @@
+const ruleRunHistorySchema = require("../../models/ruleRunHistory.model");
+const { CUSTOM_SLOT_TYPE, findCustomHourlySlot, isHourlyIntervalDue } = require("../../helpers/customHourlySchedule");
 const moment = require("moment-timezone");
 const { getEligibleProfile } = require("./profileEligibility.service");
 const { isShadowModeEnabled } = require("../../../shared/automationMode");
@@ -53,9 +55,12 @@ async function dryRunBudgetRules({ profile, scheduledFor, jobId }) {
       const frequency = rule.hourlyConfig?.frequency || "DAILY";
       if (frequency === "WEEKDAY" && isWeekend) continue;
       if (frequency === "WEEKEND" && !isWeekend) continue;
-      if (rule.days && rule.days.length > 0 && !rule.days.includes(currentDay)) continue;
+      const isCustomHourly = rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE;
+      if (!isCustomHourly && rule.days?.length && !rule.days.includes(currentDay)) continue;
 
-      const activeSlot = getActiveSlot(rule.hourlyConfig?.slots || [], now.hour());
+      const activeSlot = isCustomHourly
+        ? findCustomHourlySlot(rule, now, await isHourlyIntervalDue(rule, now, ruleRunHistorySchema, "BudgetRule"))
+        : getActiveSlot(rule.hourlyConfig?.slots || [], now.hour());
       if (activeSlot && activeSlot.enabled) {
         let desiredValue = 0;
         if (rule.actionType?.actionValueType === "Number") {
@@ -137,9 +142,12 @@ async function dryRunTargetingRules({ profile, scheduledFor, jobId }) {
       const isWeekend = ["Saturday", "Sunday"].includes(currentDay);
       if (frequency === "WEEKDAY" && isWeekend) continue;
       if (frequency === "WEEKEND" && !isWeekend) continue;
-      if (rule.days && rule.days.length > 0 && !rule.days.includes(currentDay)) continue;
+      const isCustomHourly = rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE;
+      if (!isCustomHourly && rule.days?.length && !rule.days.includes(currentDay)) continue;
 
-      const activeSlot = getActiveSlot(rule.hourlyConfig?.slots || [], now.hour());
+      const activeSlot = isCustomHourly
+        ? findCustomHourlySlot(rule, now, await isHourlyIntervalDue(rule, now, ruleRunHistorySchema, "TargetingRule"))
+        : getActiveSlot(rule.hourlyConfig?.slots || [], now.hour());
       if (activeSlot && activeSlot.enabled) {
         matchingRules.push({
           rule,
@@ -148,7 +156,7 @@ async function dryRunTargetingRules({ profile, scheduledFor, jobId }) {
         });
       }
     } else {
-      if (rule.days && rule.days.length > 0 && !rule.days.includes(currentDay)) continue;
+      if (rule.days?.length && !rule.days.includes(currentDay)) continue;
       for (const time of (rule.times || [])) {
         matchingRules.push({
           rule,
@@ -217,9 +225,12 @@ async function dryRunPlacementRules({ profile, scheduledFor, jobId }) {
       const isWeekend = ["Saturday", "Sunday"].includes(currentDay);
       if (frequency === "WEEKDAY" && isWeekend) continue;
       if (frequency === "WEEKEND" && !isWeekend) continue;
-      if (rule.days && rule.days.length > 0 && !rule.days.includes(currentDay)) continue;
+      const isCustomHourly = rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE;
+      if (!isCustomHourly && rule.days?.length && !rule.days.includes(currentDay)) continue;
 
-      const activeSlot = getActiveSlot(rule.hourlyConfig?.slots || [], now.hour());
+      const activeSlot = isCustomHourly
+        ? findCustomHourlySlot(rule, now, await isHourlyIntervalDue(rule, now, ruleRunHistorySchema, "PlacementRule"))
+        : getActiveSlot(rule.hourlyConfig?.slots || [], now.hour());
       if (activeSlot && activeSlot.enabled) {
         matchingRules.push({
           rule,
@@ -228,7 +239,7 @@ async function dryRunPlacementRules({ profile, scheduledFor, jobId }) {
         });
       }
     } else {
-      if (rule.days && rule.days.length > 0 && !rule.days.includes(currentDay)) continue;
+      if (rule.days?.length && !rule.days.includes(currentDay)) continue;
       for (const time of (rule.times || [])) {
         matchingRules.push({
           rule,

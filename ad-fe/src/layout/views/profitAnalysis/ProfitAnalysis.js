@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useContext } from "react";
+import React, { useState, useEffect, useContext, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { ProfileContext } from "../../../helper/usecontext/useContext";
+import { getCurrentProfileType } from "../../../helper/permission/PermissionCheck";
 import useSpConnection from "../../../helper/hooks/useSpConnection";
 import SpAccountNotConnected from "../../../common/components/SpAccountNotConnected";
 import Filter from "../../../helper/filter/Filter";
@@ -12,6 +13,7 @@ import { predefinedRanges } from "../../../common/helper/calendarValues/calendar
 import { Input } from "../../../components/ui/input";
 import { ApiGetProfitAnalysisSummary, ApiGetProfitAnalysisMonthly, ApiGetProfitAnalysisProducts } from "../../../api-wrapper/profitAnalysis/ApiProfitAnalysis";
 import { ApiGetProductTypes } from "../../../api-wrapper/productList/ApiProductList";
+import { useChartPreferenceSettings } from "../../../helper/hooks/useChartSettings";
 import { ProfitLossMonthlyGrid } from "./components/ProfitLossMonthlyGrid";
 import { ProductAnalysisGrid } from "./components/ProductAnalysisGrid";
 import { MultiSelect } from "../../../components/ui/multi-select";
@@ -36,11 +38,28 @@ const ProfitAnalysis = () => {
   const { t } = useTranslation();
   // Context for profile and global date range
   const { profileId, selectedDate, setSelectedDate, currencyCode } = useContext(ProfileContext);
+  const isVendor = getCurrentProfileType() === "vendor";
 
   const { isConnected: isSpConnected, isLoaded: isSpLoaded } = useSpConnection();
 
   const [isDark, setIsDark] = useState(document.documentElement.getAttribute("data-theme") === "dark");
-  const [chartFocus, setChartFocus] = useState("sales"); // "sales", "profit", "spend"
+  const { settings: chartSettings, setSettings: setChartSettings } = useChartPreferenceSettings({
+    savePageName: "ProfitAnalysis",
+    defaultSettings: { chartFocus: "sales" },
+    sanitizeSettings: (saved) => ({
+      chartFocus: ["sales", "profit", "spend"].includes(saved?.chartFocus) ? saved.chartFocus : "sales",
+    }),
+  });
+  const chartFocus = chartSettings.chartFocus;
+  const setChartFocus = useCallback(
+    (value) => {
+      setChartSettings((previous) => ({
+        ...previous,
+        chartFocus: typeof value === "function" ? value(previous.chartFocus) : value,
+      }));
+    },
+    [setChartSettings]
+  );
   useEffect(() => {
     const handleTheme = () => setIsDark(document.documentElement.getAttribute("data-theme") === "dark");
     const observer = new MutationObserver(handleTheme);
@@ -115,7 +134,9 @@ const ProfitAnalysis = () => {
         if (res?.isSuccess && res.data && Array.isArray(res.data)) {
           const skuDetailsMap = {};
           res.data.forEach(item => {
-            const sku = item.productDetails?.sku;
+            const sku = isVendor
+              ? (item.productDetails?.asin || item.productDetails?.sku)
+              : item.productDetails?.sku;
             const name = item.productDetails?.name;
             const image = item.productDetails?.image;
             if (sku && !skuDetailsMap[sku]) {
@@ -789,7 +810,7 @@ const ProfitAnalysis = () => {
               options={skuOptions}
               value={selectedSkus}
               onChange={(val) => { setSelectedSkus(val || []); setProductPage(1); }}
-              placeholder={loadingSkus ? t("Loading SKUs...") : t("All SKUs")}
+              placeholder={loadingSkus ? (isVendor ? t("Loading ASINs...") : t("Loading SKUs...")) : (isVendor ? t("All ASINs") : t("All SKUs"))}
               className="bg-transparent h-10 w-full"
               maxCount={1}
             />
@@ -912,7 +933,7 @@ const ProfitAnalysis = () => {
                     style={{ cursor: 'pointer' }}
                     onClick={() => { setSelectedSkus(selectedSkus.filter((val) => val !== sku)); setProductPage(1); }}
                   >
-                    <span className="opacity-70 font-normal">{t("SKU")}:</span>
+                    <span className="opacity-70 font-normal">{isVendor ? t("ASIN") : t("SKU")}:</span>
                     <span className="font-mono">{sku}</span>
                     <span className="ml-1 text-xs opacity-60 group-hover:opacity-100">✕</span>
                   </span>
@@ -1258,10 +1279,11 @@ const ProfitAnalysis = () => {
 
               <div className="p-5 pt-0" id="profit-main-grid">
                 {activeTab === 'monthly' && (
-                  <ProfitLossMonthlyGrid ref={monthlyGridRef} rowData={monthlyGridData} loading={loadingMonthly} isDark={isDark} />
+                  <ProfitLossMonthlyGrid ref={monthlyGridRef} rowData={monthlyGridData} loading={loadingMonthly} isDark={isDark} isVendor={isVendor} />
                 )}
                 {activeTab === 'products' && (
                   <ProductAnalysisGrid ref={productGridRef} rowData={productGridData}
+                    isVendor={isVendor}
                     loading={loadingProducts}
                     totalRecords={totalProductRecords}
                     currentPage={productPage}

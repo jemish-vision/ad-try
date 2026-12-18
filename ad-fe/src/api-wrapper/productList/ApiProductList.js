@@ -1,4 +1,5 @@
 import axios from "axios";
+import { aiRequestHeaders, handleAiCreditResponse } from "../../helper/aiCredits/aiCredits";
 
 const api = `${process.env.REACT_APP_API_BASE}/api/seller/order/`
 const apiProducts = `${process.env.REACT_APP_API_BASE}/api/products/`
@@ -8,18 +9,26 @@ const headers = {
     'Content-Type': 'application/json'
 };
 
+// createProduct and generateProduct write the listing with AI (uses AI credits)
 const ApiCreateProduct = (data) => {
-    return axios.post(`${api}createProduct`, data, { headers: { ...headers, "Content-Type": undefined, } })
-        .then(res => res.data).catch(res => res.data)
+    return axios.post(`${api}createProduct`, data, { headers: { ...headers, "Content-Type": undefined, ...aiRequestHeaders() } })
+        .then(res => res.data).catch(res => res?.response?.data || res.data)
+        .then(handleAiCreditResponse)
 }
 
 const ApiGenerateProductData = (data) => {
-    return axios.post(`${api}generateProduct`, data, { headers, timeout: 300000 })
-        .then(res => res.data).catch(res => res.data)
+    return axios.post(`${api}generateProduct`, data, { headers: { ...headers, ...aiRequestHeaders() }, timeout: 300000 })
+        .then(res => res.data).catch(res => res?.response?.data || res.data)
+        .then(handleAiCreditResponse)
 }
 
 const ApiAddProduct = (data) => {
     return axios.post(`${api}AddProduct`, data, { headers })
+        .then(res => res.data).catch(res => res.data)
+}
+
+const ApiDeleteProduct = (data) => {
+    return axios.post(`${api}deleteProduct`, data, { headers })
         .then(res => res.data).catch(res => res.data)
 }
 
@@ -104,5 +113,33 @@ const ApiGetCompetitorsLists = (data) => {
         .then(res => res.data).catch(res => res.data)
 }
 
-export { ApiCreateProduct, ApiGenerateProductData, ApiAddProduct, ApiGetSPProduct, ApiChangeProductSetting, ApiFileUpload, ApiGetProductTypes, ApiGetProductDefinition, ApiCheckASIN, ApiCheckASINFromDB, ApiProductSearchOnAmazon, ApiParseFields, ApiUpdateProductPrice, ApiBulkUpdateProductPrice, ApiToggleProductFavorite, ApiGetListofCompetitorsProduct, ApiGetCompetitorsBrands, ApiGetCompetitorsLists }
+// Read-only same-ASIN comparison (our offer vs other sellers / Buy Box)
+const ApiGetProductComparison = ({ asin, profileId, refresh = false }) => {
+    return axios.get(`${apiProducts}${encodeURIComponent(asin)}/compare`, { headers, params: { profileId, ...(refresh ? { refresh: true } : {}) } })
+        .then(res => res.data).catch(err => err?.response?.data || { isSuccess: false, message: err?.message })
+}
+
+// Read-only fee estimates (Product Fees API): items = [{ asin, price, shipping, isFba }]
+const ApiGetFeesEstimate = (data) => {
+    return axios.post(`${apiProducts}fees-estimate`, data, { headers })
+        .then(res => res.data).catch(err => err?.response?.data || { isSuccess: false, message: err?.message })
+}
+
+// Competitor Price History (Enterprise)
+const ApiGetPriceHistory = ({ asin, profileId, days, rivalAsin }) => {
+    return axios.get(`${apiProducts}${encodeURIComponent(asin)}/history`, { headers, params: { profileId, ...(days ? { days } : {}), ...(rivalAsin ? { rivalAsin } : {}) } })
+        .then(res => res.data).catch(err => err?.response?.data || { isSuccess: false, message: err?.message })
+}
+
+const ApiGetHistorySettings = () => {
+    return axios.get(`${apiProducts}history-settings`, { headers })
+        .then(res => res.data).catch(err => err?.response?.data || { isSuccess: false, message: err?.message })
+}
+
+const ApiUpdateHistorySettings = (data) => {
+    return axios.put(`${apiProducts}history-settings`, data, { headers })
+        .then(res => res.data).catch(err => err?.response?.data || { isSuccess: false, message: err?.message })
+}
+
+export { ApiGetPriceHistory, ApiGetHistorySettings, ApiUpdateHistorySettings, ApiGetFeesEstimate, ApiGetProductComparison, ApiCreateProduct, ApiGenerateProductData, ApiAddProduct, ApiDeleteProduct, ApiGetSPProduct, ApiChangeProductSetting, ApiFileUpload, ApiGetProductTypes, ApiGetProductDefinition, ApiCheckASIN, ApiCheckASINFromDB, ApiProductSearchOnAmazon, ApiParseFields, ApiUpdateProductPrice, ApiBulkUpdateProductPrice, ApiToggleProductFavorite, ApiGetListofCompetitorsProduct, ApiGetCompetitorsBrands, ApiGetCompetitorsLists }
 

@@ -50,5 +50,11 @@ competitorSchema.index({
   profileId: 1,
   asin: 1,
 });
+competitorSchema.index({
+  configId: 1,
+  profileId: 1,
+  myAsin: 1,
+  updatedAt: -1,
+});
 
 module.exports = new mongoose.model("competitor", competitorSchema);

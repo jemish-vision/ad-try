@@ -15,6 +15,10 @@ const inventorySchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+    vendorId: {
+      type: String,
+      trim: true,
+    },
     asin: {
       type: String,
       trim: true,
@@ -30,7 +34,13 @@ const inventorySchema = new mongoose.Schema(
     },
 
     fulfillmentType: {
-      type: String, // "FBA | FBM"
+      type: String, // "FBA | FBM | VENDOR | DIRECT_FULFILLMENT"
+      trim: true,
+    },
+    accountType: {
+      type: String,
+      enum: ["SELLER", "VENDOR"],
+      default: "SELLER",
       trim: true,
     },
 
@@ -84,12 +94,16 @@ const inventorySchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    vendorMetrics: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
   },
   { timestamps: true }
 );
 
 inventorySchema.index(
-  { profileId: 1, sellerId: 1, sku: 1 },
+  { profileId: 1, sellerId: 1, sku: 1, fulfillmentType: 1 },
   { unique: true }
 );
 
@@ -97,6 +111,20 @@ inventorySchema.index({
   configId: 1,
   profileId: 1,
   asin: 1
-})
+});
+
+inventorySchema.index({
+  configId: 1,
+  profileId: 1,
+  fulfillmentType: 1
+});
+
+inventorySchema.index({
+  configId: 1,
+  profileId: 1,
+  accountType: 1,
+  vendorId: 1,
+  fulfillmentType: 1
+});
 
 module.exports = new mongoose.model("inventory", inventorySchema);

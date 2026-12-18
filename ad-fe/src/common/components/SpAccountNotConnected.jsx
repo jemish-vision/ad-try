@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { FiLink, FiArrowRight, FiShield, FiTrendingUp, FiRefreshCw, FiAlertTriangle } from "react-icons/fi";
 import { Button } from "../../components/ui/button";
+import useSpConnection from "../../helper/hooks/useSpConnection";
 
 /**
  * Branded prompt component rendered when a user navigates to an SP-API-dependent
@@ -44,12 +45,17 @@ const SpAccountNotConnected = ({
         return () => observer.disconnect();
     }, [customIsDark]);
 
+    const { profile } = useSpConnection();
+    const isVendor = String(profile?.type || "").toLowerCase() === "vendor";
+
     const handleConnectClick = () => {
-        navigate("/settings?tab=seller-config");
+        navigate(isVendor ? "/settings?tab=vendor-config" : "/settings?tab=seller-config");
     };
 
-    const defaultDescription = t(
-        "To view and sync real-time {{feature}} data from Amazon, please connect your Amazon Selling Partner (SP-API) account for this profile.",
+    const defaultDescription = description || t(
+        isVendor
+            ? "To view and sync real-time {{feature}} data from Amazon, please connect your Amazon Vendor Central account for this profile."
+            : "To view and sync real-time {{feature}} data from Amazon, please connect your Amazon Selling Partner (SP-API) account for this profile.",
         { feature: t(feature) }
     );
 

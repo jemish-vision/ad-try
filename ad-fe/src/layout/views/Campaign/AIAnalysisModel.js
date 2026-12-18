@@ -1,4 +1,6 @@
 import moment from "moment";
+import AiCreditCostNote from "../../../helper/aiCredits/AiCreditCostNote";
+import { aiKeyErrorHtml, creditsExhaustedHtml, isAiKeyError, isCreditsExhausted } from "../../../helper/aiCredits/aiCredits";
 import { useContext, useEffect, useState, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogClose } from "../../../components/ui/dialog";
@@ -14,6 +16,7 @@ import { ApiFileUpload } from "../../../api-wrapper/productList/ApiProductList";
 
 const getLast7Days = () => {
     const end = new Date();
+    end.setDate(end.getDate() - 1);
     const start = new Date();
     start.setDate(start.getDate() - 7);
     return [start, end];
@@ -137,6 +140,12 @@ export default function AIAnalysisModal({
             if (res?.isSuccess) {
                 pushMessage(validModel, res?.result?.campaignAnalysis?.parsedContent?.html);
                 setAnalysisDone(true);
+            } else if (isCreditsExhausted(res)) {
+                pushMessage(validModel, creditsExhaustedHtml());
+            } else if (isAiKeyError(res)) {
+                pushMessage(validModel, aiKeyErrorHtml(res));
+            } else {
+                pushMessage(validModel, "❌ " + (res?.message || t("Analysis failed. Please try again.")));
             }
         } catch (err) {
             pushMessage(validModel, "❌ Analysis Failed: " + err.message);
@@ -387,6 +396,8 @@ export default function AIAnalysisModal({
                                 </div>
                             )}
                         </div>
+
+                        <AiCreditCostNote id="campaign-ai-credit-note" feature="CAMPAIGN_ANALYSIS" />
 
                         {/* Image Preview Area */}
                         {imageFile && (

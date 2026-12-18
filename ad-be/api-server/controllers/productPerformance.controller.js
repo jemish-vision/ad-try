@@ -5,7 +5,19 @@ const businessProductSalesSchema = require("../models/businessProductSales.model
 const productAdsSchema = require("../models/productAds.model");
 const productListingSchema = require("../models/productListing.model");
 const fcInventoryLedgerSchema = require("../models/fcInventoryLedger.model");
-const profilesSchema = require("../models/profiles.model");
+const profileBasedPermissionSchema = require("../models/profileBasedPermission.model");
+const { ROLES } = require("../constants/roles");
+const vendorSalesSchema = require("../models/vendorSales.model");
+const inventorySchema = require("../models/inventory.model");
+const vendorInventorySchema = require("../models/vendorInventory.model");
+const reportsSchema = require("../models/report.model");
+const { resolveVendorInventoryContext } = require("./inventory.controller");
+const { getVendorAccessToken } = require("../helper/common");
+const {
+  syncVendorSalesForRange,
+  triggerVendorSalesBackgroundSync,
+  isVendorSalesSyncInFlight,
+} = require("../services/vendorSales.service");
 
 const MAX_RANGE_DAYS = 365;
 
@@ -47,28 +59,23 @@ const emptyMetrics = () => ({
   organicUnits: 0,
 });
 
-async function resolveIds(profileId, configId) {
-  let cleanProfileId = null;
-  if (profileId && typeof profileId === "object") {
-    cleanProfileId = Number(profileId.value ?? profileId.profileId ?? (Array.isArray(profileId) ? profileId[0] : null));
-  } else if (profileId) {
-    cleanProfileId = Number(profileId);
-  }
+async function resolveProductPerformanceScope(req) {
+  const configId = req.config?.configId;
+  const selected = req.body?.profileId;
+  const profileId = Number(req.isMockTestingUser ? req.config?.profileId : (
+    Array.isArray(selected) ? selected[0] : selected?.value ?? selected?.profileId ?? selected
+  ));
+  if (!req.user?._id || !mongoose.Types.ObjectId.isValid(configId) || !Number.isSafeInteger(profileId) || profileId <= 0) return null;
 
-  let cleanConfigId = null;
-  if (configId && typeof configId === "object") {
-    cleanConfigId = configId.configId || configId._id || null;
-  } else if (configId && typeof configId === "string") {
-    cleanConfigId = configId.trim();
+  const scope = { configId: new mongoose.Types.ObjectId(configId), profileId };
+  if (!req.isMockTestingUser && req.role?.roleName !== ROLES.SUPER_ADMIN) {
+    const grant = await profileBasedPermissionSchema.exists({
+      ...scope, userId: req.user._id, hasAccess: true,
+      ...(req.organizationId && { organizationId: req.organizationId }),
+    });
+    if (!grant) return null;
   }
-
-  if ((!cleanConfigId || !mongoose.Types.ObjectId.isValid(cleanConfigId)) && cleanProfileId && !isNaN(cleanProfileId)) {
-    try {
-      const prof = await profilesSchema.findOne({ profileId: cleanProfileId }).select("configId").lean();
-      if (prof?.configId) cleanConfigId = String(prof.configId);
-    } catch (e) { }
-  }
-  return { cleanProfileId, cleanConfigId };
+  return scope;
 }
 
 /**
@@ -162,8 +169,6 @@ function buildBuckets(startDate, endDate, granularity) {
 exports.getProductPerformanceTrend = async (req, res) => {
   try {
     const {
-      profileId,
-      configId,
       startDate,
       endDate,
       granularity = "weekly",
@@ -186,43 +191,9 @@ exports.getProductPerformanceTrend = async (req, res) => {
     const rangeEnd = end.format("YYYY-MM-DD");
     const buckets = buildBuckets(rangeStart, rangeEnd, gran);
 
-    const { cleanProfileId, cleanConfigId } = await resolveIds(profileId, configId);
-    let targetProfileId = cleanProfileId;
-    let targetConfigId = cleanConfigId;
-
-    if (!targetProfileId) {
-      const foundSale = await businessProductSalesSchema
-        .findOne({
-          profileId: { $exists: true, $ne: null },
-          reportDate: { $gte: rangeStart, $lte: rangeEnd },
-        })
-        .sort({ reportDate: -1 })
-        .select("profileId configId")
-        .lean();
-      if (foundSale?.profileId) {
-        targetProfileId = Number(foundSale.profileId);
-        if (!targetConfigId && foundSale.configId) targetConfigId = String(foundSale.configId);
-      } else {
-        const foundSaleAny = await businessProductSalesSchema
-          .findOne({ profileId: { $exists: true, $ne: null } })
-          .sort({ reportDate: -1 })
-          .select("profileId configId")
-          .lean();
-        if (foundSaleAny?.profileId) {
-          targetProfileId = Number(foundSaleAny.profileId);
-          if (!targetConfigId && foundSaleAny.configId) targetConfigId = String(foundSaleAny.configId);
-        } else {
-          const foundProf = await profilesSchema
-            .findOne({ profileId: { $exists: true, $ne: null } })
-            .select("profileId configId")
-            .lean();
-          if (foundProf?.profileId) {
-            targetProfileId = Number(foundProf.profileId);
-            if (!targetConfigId && foundProf.configId) targetConfigId = String(foundProf.configId);
-          }
-        }
-      }
-    }
+    const scope = await resolveProductPerformanceScope(req);
+    if (!scope) return res.status(403).json({ isSuccess: false, message: "Profile access denied." });
+    const { configId: targetConfigId, profileId: targetProfileId } = scope;
 
     // date -> bucket index
     const dateToBucket = new Map();
@@ -232,6 +203,39 @@ exports.getProductPerformanceTrend = async (req, res) => {
       }
     });
 
+    const vendorCtx = targetProfileId
+      ? await resolveVendorInventoryContext(targetConfigId, targetProfileId)
+      : { isVendor: false };
+    const isVendor = Boolean(vendorCtx?.isVendor && vendorCtx?.activeVendorCfg);
+    const allowedAsins = isVendor && Array.isArray(vendorCtx.allowedAsins)
+      ? vendorCtx.allowedAsins
+      : null;
+
+    const nextStart = end.clone().add(1, "days");
+    const nextEnd = nextStart.clone().endOf("month");
+
+    if (isVendor && Array.isArray(allowedAsins) && allowedAsins.length === 0) {
+      const emptyTotals = emptyMetrics();
+      return res.status(200).json({
+        isSuccess: true,
+        message: "Product performance trend fetched successfully.",
+        data: {
+          accountType: "VENDOR",
+          vendorSalesSyncInProgress: false,
+          granularity: gran,
+          startDate: rangeStart,
+          endDate: rangeEnd,
+          rangeLabel: `${start.format("MMM DD").toUpperCase()} - ${end.format("MMM DD").toUpperCase()}`,
+          nextPeriodLabel: `${nextStart.format("MMM 01").toUpperCase()} - ${nextEnd.format("MMM DD").toUpperCase()}`,
+          buckets,
+          totalRecords: 0,
+          currentPage: Number(page),
+          grandTotal: { total: derive(emptyTotals), buckets: buckets.map(() => derive(emptyMetrics())) },
+          items: [],
+        },
+      });
+    }
+
     const baseMatch = { reportDate: { $gte: rangeStart, $lte: rangeEnd } };
     if (targetProfileId) {
       baseMatch.profileId = targetProfileId;
@@ -240,21 +244,127 @@ exports.getProductPerformanceTrend = async (req, res) => {
       baseMatch.configId = new mongoose.Types.ObjectId(targetConfigId);
     }
 
+    let vendorSalesSyncInProgress = false;
+    if (isVendor) {
+      const tz = vendorCtx.profile?.timezone || "America/Los_Angeles";
+      const maxAvail = moment().tz(tz).subtract(3, "days").format("YYYY-MM-DD");
+      const effEnd = rangeEnd < maxAvail ? rangeEnd : maxAvail;
+      const effStart = rangeStart <= effEnd ? rangeStart : moment(effEnd).subtract(29, "days").format("YYYY-MM-DD");
+
+      const existingSalesCount = await vendorSalesSchema.countDocuments({
+        configId: targetConfigId,
+        profileId: Number(targetProfileId),
+        vendorId: vendorCtx.vendorId || "",
+        reportDate: { $gte: effStart, $lte: effEnd },
+        ...(allowedAsins ? { asin: { $in: allowedAsins } } : {}),
+      });
+
+      if (existingSalesCount === 0) {
+        const cooldownCutoff = new Date(Date.now() - 30 * 60 * 1000);
+        const recentFatal = await reportsSchema.findOne({
+          configId: targetConfigId,
+          profileId: Number(targetProfileId),
+          adProduct: vendorCtx.vendorId || "VENDOR_SALES",
+          reportTypeId: "VENDOR_SALES_DAY",
+          startDate: effStart,
+          endDate: effEnd,
+          status: "FATAL",
+          updatedAt: { $gte: cooldownCutoff },
+        }).lean();
+
+        if (!recentFatal) {
+          vendorSalesSyncInProgress = true;
+          triggerVendorSalesBackgroundSync(vendorCtx.profile, effStart, effEnd, {
+            vendorId: vendorCtx.vendorId || "",
+            allowedAsins,
+          });
+        }
+      } else {
+        vendorSalesSyncInProgress = isVendorSalesSyncInFlight(
+          vendorCtx.profile.configId,
+          vendorCtx.profile.profileId,
+          vendorCtx.vendorId || "",
+          effStart,
+          effEnd
+        );
+      }
+    }
+
     const [salesRows, adRows] = await Promise.all([
-      businessProductSalesSchema.aggregate([
-        { $match: { ...baseMatch, asin: { $ne: null } } },
+      isVendor
+        ? vendorSalesSchema.aggregate([
+            {
+              $match: {
+                configId: targetConfigId,
+                profileId: Number(targetProfileId),
+                vendorId: vendorCtx.vendorId || "",
+                reportDate: { $gte: rangeStart, $lte: rangeEnd },
+                ...(allowedAsins ? { asin: { $in: allowedAsins } } : { asin: { $ne: null } }),
+              },
+            },
+            {
+              $group: {
+                _id: { asin: "$asin", date: "$reportDate" },
+                sku: { $first: "$asin" },
+                sales: {
+                  $sum: {
+                    $cond: [
+                      { $gt: [{ $ifNull: ["$orderedRevenue", 0] }, 0] },
+                      { $ifNull: ["$orderedRevenue", 0] },
+                      {
+                        $cond: [
+                          { $gt: [{ $ifNull: ["$shippedRevenue", 0] }, 0] },
+                          { $ifNull: ["$shippedRevenue", 0] },
+                          { $ifNull: ["$shippedCogs", 0] },
+                        ],
+                      },
+                    ],
+                  },
+                },
+                orders: {
+                  $sum: {
+                    $cond: [
+                      { $gt: [{ $ifNull: ["$orderedUnits", 0] }, 0] },
+                      { $ifNull: ["$orderedUnits", 0] },
+                      { $ifNull: ["$shippedUnits", 0] },
+                    ],
+                  },
+                },
+                units: {
+                  $sum: {
+                    $cond: [
+                      { $gt: [{ $ifNull: ["$orderedUnits", 0] }, 0] },
+                      { $ifNull: ["$orderedUnits", 0] },
+                      { $ifNull: ["$shippedUnits", 0] },
+                    ],
+                  },
+                },
+              },
+            },
+          ])
+        : businessProductSalesSchema.aggregate([
+            { $match: { ...baseMatch, asin: { $ne: null } } },
+            {
+              $group: {
+                _id: { asin: "$asin", date: "$reportDate" },
+                sku: { $first: "$sku" },
+                sales: { $sum: { $add: [{ $ifNull: ["$sales", 0] }, { $ifNull: ["$salesB2B", 0] }] } },
+                orders: { $sum: { $add: [{ $ifNull: ["$orders", 0] }, { $ifNull: ["$ordersB2B", 0] }] } },
+                units: { $sum: { $add: [{ $ifNull: ["$units", { $ifNull: ["$orders", 0] }] }, { $ifNull: ["$unitsB2B", { $ifNull: ["$ordersB2B", 0] }] }] } },
+              },
+            },
+          ]),
+      productAdsSchema.aggregate([
         {
-          $group: {
-            _id: { asin: "$asin", date: "$reportDate" },
-            sku: { $first: "$sku" },
-            sales: { $sum: { $add: [{ $ifNull: ["$sales", 0] }, { $ifNull: ["$salesB2B", 0] }] } },
-            orders: { $sum: { $add: [{ $ifNull: ["$orders", 0] }, { $ifNull: ["$ordersB2B", 0] }] } },
-            units: { $sum: { $add: [{ $ifNull: ["$units", { $ifNull: ["$orders", 0] }] }, { $ifNull: ["$unitsB2B", { $ifNull: ["$ordersB2B", 0] }] }] } },
+          $match: {
+            reportDate: { $gte: rangeStart, $lte: rangeEnd },
+            ...(targetProfileId ? { profileId: targetProfileId } : {}),
+            ...(!isVendor && targetConfigId && mongoose.Types.ObjectId.isValid(targetConfigId)
+              ? { configId: new mongoose.Types.ObjectId(targetConfigId) }
+              : {}),
+            ...(allowedAsins ? { asins: { $in: allowedAsins } } : { asins: { $ne: null } }),
           },
         },
-      ]),
-      productAdsSchema.aggregate([
-        { $match: { ...baseMatch, asins: { $ne: null } } },
         {
           $group: {
             _id: { asin: "$asins", date: "$reportDate" },
@@ -306,8 +416,6 @@ exports.getProductPerformanceTrend = async (req, res) => {
     }
 
     const rangeDays = Math.max(1, end.diff(start, "days") + 1);
-    const nextStart = end.clone().add(1, "days");
-    const nextEnd = nextStart.clone().endOf("month");
     const nextDays = Math.max(1, nextEnd.diff(nextStart, "days") + 1);
 
     let rows = Array.from(products.values()).map((p) => {
@@ -401,11 +509,81 @@ exports.getProductPerformanceTrend = async (req, res) => {
     const skip = (Number(page) - 1) * Number(pageLimit);
     const items = rows.slice(skip, skip + Number(pageLimit));
 
-    // Detailed Stock breakdown (Available, In-Transfer, On-Hand, FC-wise) for the visible page
+    // Detailed Stock breakdown: Seller uses fcInventoryLedger; Vendor uses inventories/vendorinventories
     const inventoryDetailsMap = new Map();
-    if (items.length) {
+    if (items.length && isVendor) {
+      const pageAsins = items.map((i) => i.asin);
+      const vendorInvRows = await inventorySchema
+        .find({
+          profileId: Number(targetProfileId),
+          accountType: "VENDOR",
+          vendorId: vendorCtx.vendorId || "",
+          asin: { $in: pageAsins },
+        })
+        .select("asin currentStock inboundStock reservedStock totalStock vendorMetrics.reportDate")
+        .lean();
+
+      for (const vRow of vendorInvRows) {
+        const avail = Math.max(0, Number(vRow.currentStock || 0));
+        const inbound = Math.max(0, Number(vRow.inboundStock || 0));
+        const reserved = Math.max(0, Number(vRow.reservedStock || 0));
+        const onHand = avail;
+        inventoryDetailsMap.set(vRow.asin, {
+          accountType: "VENDOR",
+          reportDate: vRow.vendorMetrics?.reportDate || null,
+          available: avail,
+          inTransfer: inbound,
+          onHand,
+          reserved,
+          sellerFlex: 0,
+          warehouses: [],
+        });
+      }
+
+      const missingAsins = pageAsins.filter((a) => !inventoryDetailsMap.has(a));
+      if (missingAsins.length > 0) {
+        const latestDay = await vendorInventorySchema
+          .findOne({
+            profileId: Number(targetProfileId),
+            vendorId: vendorCtx.vendorId || "",
+            reportPeriod: "DAY",
+          })
+          .sort({ reportDate: -1 })
+          .select("reportDate")
+          .lean();
+        if (latestDay?.reportDate) {
+          const snapRows = await vendorInventorySchema
+            .find({
+              profileId: Number(targetProfileId),
+              vendorId: vendorCtx.vendorId || "",
+              reportPeriod: "DAY",
+              reportDate: latestDay.reportDate,
+              asin: { $in: missingAsins },
+            })
+            .select("asin currentStock inboundStock reservedStock totalStock reportDate")
+            .lean();
+          for (const sRow of snapRows) {
+            const avail = Math.max(0, Number(sRow.currentStock || 0));
+            const inbound = Math.max(0, Number(sRow.inboundStock || 0));
+            const reserved = Math.max(0, Number(sRow.reservedStock || 0));
+            const onHand = avail;
+            inventoryDetailsMap.set(sRow.asin, {
+              accountType: "VENDOR",
+              reportDate: sRow.reportDate || null,
+              available: avail,
+              inTransfer: inbound,
+              onHand,
+              reserved,
+              sellerFlex: 0,
+              warehouses: [],
+            });
+          }
+        }
+      }
+    } else if (items.length) {
       const stockFind = { reportDate: { $exists: true, $ne: null } };
       if (targetProfileId) stockFind.profileId = targetProfileId;
+      if (cleanConfigId && mongoose.Types.ObjectId.isValid(cleanConfigId)) stockFind.configId = new mongoose.Types.ObjectId(cleanConfigId);
       const latest = await fcInventoryLedgerSchema
         .findOne(stockFind)
         .sort({ reportDate: -1 })
@@ -418,6 +596,7 @@ exports.getProductPerformanceTrend = async (req, res) => {
           asin: { $in: items.map((i) => i.asin) },
         };
         if (targetProfileId) stockMatch.profileId = targetProfileId;
+        if (cleanConfigId && mongoose.Types.ObjectId.isValid(cleanConfigId)) stockMatch.configId = new mongoose.Types.ObjectId(cleanConfigId);
         const fcRows = await fcInventoryLedgerSchema.aggregate([
           { $match: stockMatch },
           {
@@ -470,10 +649,12 @@ exports.getProductPerformanceTrend = async (req, res) => {
         ...it,
         stock: inv ? inv.onHand : (it.total?.stock ?? 0),
         inventoryDetails: inv || {
+          accountType: isVendor ? "VENDOR" : "SELLER",
           reportDate: null,
           available: 0,
           inTransfer: 0,
           onHand: 0,
+          reserved: 0,
           sellerFlex: 0,
           warehouses: [],
         },
@@ -484,6 +665,8 @@ exports.getProductPerformanceTrend = async (req, res) => {
       isSuccess: true,
       message: "Product performance trend fetched successfully.",
       data: {
+        accountType: isVendor ? "VENDOR" : "SELLER",
+        vendorSalesSyncInProgress,
         granularity: gran,
         startDate: rangeStart,
         endDate: rangeEnd,
@@ -500,6 +683,65 @@ exports.getProductPerformanceTrend = async (req, res) => {
     return res.status(500).json({
       isSuccess: false,
       message: error.message || "Internal server error fetching product performance trend.",
+    });
+  }
+};
+
+exports.syncVendorSales = async (req, res) => {
+  try {
+    const scope = await resolveProductPerformanceScope(req);
+    if (!scope || req.isMockTestingUser) return res.status(403).json({ isSuccess: false, message: "Profile access denied." });
+    const { configId, profileId } = scope;
+    const vendorCtx = await resolveVendorInventoryContext(configId, profileId);
+    if (!vendorCtx?.profile) {
+      return res.status(200).json({ isSuccess: false, message: "Profile not found or inactive!" });
+    }
+    if (!vendorCtx.isVendor || !vendorCtx.activeVendorCfg) {
+      return res.status(200).json({ isSuccess: false, message: "Selected profile is not an active Vendor profile." });
+    }
+    const tokenCfg = await getVendorAccessToken(vendorCtx.profile.configId, vendorCtx.profile.profileId);
+    if (!tokenCfg?.vendorAccessToken) {
+      return res.status(200).json({ isSuccess: false, message: "Vendor account not connected or token inactive." });
+    }
+
+    const end = req?.body?.endDate && moment(req.body.endDate).isValid()
+      ? moment(req.body.endDate).format("YYYY-MM-DD")
+      : moment().format("YYYY-MM-DD");
+    const start = req?.body?.startDate && moment(req.body.startDate).isValid()
+      ? moment(req.body.startDate).format("YYYY-MM-DD")
+      : moment(end).subtract(29, "days").format("YYYY-MM-DD");
+
+    const allowedAsins = Array.isArray(vendorCtx.allowedAsins)
+      ? vendorCtx.allowedAsins
+      : null;
+
+    if (Array.isArray(allowedAsins) && allowedAsins.length === 0) {
+      return res.status(200).json({
+        isSuccess: true,
+        count: 0,
+        status: "SKIPPED",
+        message: "No ASINs matched configured brand restriction.",
+      });
+    }
+
+    const result = await syncVendorSalesForRange(vendorCtx.profile, tokenCfg, start, end, {
+      vendorId: vendorCtx.vendorId || "",
+      allowedAsins,
+      forceSync: Boolean(req?.body?.forceSync),
+    });
+
+    return res.status(200).json({
+      isSuccess: Boolean(result?.isSuccess),
+      count: result?.count || 0,
+      status: result?.status || null,
+      message: result?.isSuccess
+        ? `Synced ${result?.count || 0} vendor sales record(s).`
+        : (result?.message || "Vendor sales sync failed."),
+    });
+  } catch (error) {
+    return res.status(500).json({
+      isSuccess: false,
+      message: error.message || "Internal server error syncing vendor sales.",
     });
   }
 };

@@ -1,8 +1,10 @@
+const { runHistoricalAdsReportPhase } = require("../services/historicalAdsReportPhase.service");
+const { reserveAiCredits } = require("../services/aiCredits/withAiCredits");
+const { sendAiAccessError } = require("../services/aiKeys/aiKeyRouting");
 const moment = require("moment-timezone");
 const fs = require("fs");
 const mongoose = require("mongoose");
 const { ObjectId } = mongoose.Types;
-const path = require("path");
 const axios = require("axios");
 const { Buffer } = require("buffer");
 const pLimit = require("p-limit").default;
@@ -16,20 +18,25 @@ const sift = require("sift").default;
 
 const campaignsSchema = require("../models/campaign.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
+const { reportRequestFailureReason, syncNotCompletedReason } = require("../helpers/cronHistoryError.helper");
 const averageAOVSchema = require("../models/averageAOV.model");
 const defaultTargetAcosSchema = require("../models/defaultTargetAcos.model");
 const profileSchema = require("../models/profiles.model");
 const reportsSchema = require("../models/report.model");
+const { getOrCreateReportRequest } = require("../services/reportRequest.service");
 const placementSchema = require("../models/placement.model");
 const adGroupsSchema = require("../models/adGroups.model");
 const keywordSchema = require("../models/keyword.model");
 const targetingSchema = require("../models/targeting.model");
 const camapignSetting = require("../models/camapignSetting.model");
 const campaignChangeHistorySchema = require("../models/campaignChangeHistory.model");
+const { randomUUID, createHash } = require("crypto");
+const { insertOperationHistory } = require("../helper/operationHistory");
 const limitedCPCSchema = require("../models/limitedCPC.model");
 const productAdsSchema = require("../models/productAds.model");
 const searchTermReportSchema = require("../models/searchTerm.model");
 const keywordsHourlyPerformanceSchema = require("../models/keywordsHourlyPerformanceSchema.model");
+const orderSchema = require("../models/order.model");
 const SQSMessageSchema = require("../models/sqsMessages.model");
 const processedSQSMessageSchema = require("../models/processedSQSMessage.model");
 const cronJobSchema = require("../models/cronJob.model");
@@ -55,13 +62,13 @@ const sdCampaignsSchema = require("../models/sdCampaign.model");
 const sdTargetingSchema = require("../models/sdTargeting.model");
 const sdAdGroupSchema = require("../models/sdAdGroups.model");
 const targetingHistorySchema = require("../models/targetingHistory.model");
+const { loadLatestCampaignHistory } = require("../services/latestCampaignHistory.service");
 
 const {
   getProfile,
   getAccessToken,
   parallelBulkWrite,
   downloadFile,
-  unzipReport,
   calcMetrics,
   parseStrictMetric,
   safeJSON,
@@ -72,13 +79,25 @@ const {
   getAllowedSyncProfiles,
   getAxiosErrorMessage,
 } = require("../helper/common");
-const { stageReportFileInRedis } = require("../services/reportFileStager.service");
+const { stageDownloadedAdsReport } = require("../services/adsReportImport.service");
 const { processStagedReportBatches } = require("../services/reportBatchWriter.service");
-const { linkReportHistory } = require("../services/reportHistoryCompletion.service");
+const { linkReportHistory, finalizeReportHistory } = require("../services/reportHistoryCompletion.service");
+const mockTestingDataService = require("../services/mockTestingData.service");
+const { getCacheWithLog, setCacheWithLog, deletePatternWithLog } = require("../services/redis.service");
 
 const { write_logs: ams_write_logs } = require("../../winston/ams/logger");
 const { cron_logs } = require("../../winston/cronAutomation/logger");
 const { ARN_MAP } = require("../helper/amsArn");
+const {
+  acquireMessageLease,
+  releaseMessageLease,
+  markMessageCompleted,
+  isDuplicateKeyError,
+  trafficInstructions,
+  applyHourlyTraffic,
+  applyHourlyConversion,
+  recomputeCampaignTotals,
+} = require("../../ams-worker/realtimeBatch.cjs");
 
 const {
   buildSqsQueueAlertEmail,
@@ -95,6 +114,7 @@ const {
 } = require("../helper/chatgpt");
 const amazonAxios = require("../helper/amazonAxios");
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
+const { applyBidHistoryAcos, bidKind, describeBid, placementKey } = require("../helper/historyBidAcos");
 const { retryWithBackoff } = require("../helper/retryHelper");
 const {
   addHealthScoreSettingQuery,
@@ -113,8 +133,11 @@ const {
   fetchSDCreativePreview,
   fetchSDCreatives,
 } = require("../helper/amazonBrandApi");
-const { logAudit } = require("../helpers/auditHelper");
+const { logAudit, logAuditBatch } = require("../helpers/auditHelper");
+const { auditValues, readAuditValues } = require("../helpers/auditChanges");
 const { sanitizeQueryObject } = require("../helper/sanitizeQuery");
+const { syncAmazonCampaignStatusHistory, syncProfileCampaignStatusHistory } = require("../services/amazonHistory.service");
+const { observeCampaignStatus, eventDate, normalizeCampaignAdType } = require("../services/campaignStatusHistory.service");
 
 RegExp.escape = function (string) {
   return string.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -123,8 +146,10 @@ RegExp.escape = function (string) {
 // Unified Campaign Status Update in Amazon Advertising
 exports.updateCampaignStatus = async (req, res) => {
   const configId = req?.config?.configId;
+  const userId = req?.user?._id;
   try {
     const { profileId, campaignId, status } = req.body;
+    const adType = req.body.adType || req.adType || req.headers?.adtype || "SP";
 
     if (!profileId || !campaignId || !status) {
       return res.status(203).send({
@@ -151,78 +176,335 @@ exports.updateCampaignStatus = async (req, res) => {
     }
 
     const getAccount = await getProfile(configId, profileId);
-    const updateBodyData = {
+    if (!getAccount) {
+      return res.status(203).send({
+        isSuccess: false,
+        message: "Profile not found.",
+      });
+    }
+
+    const numericCampaignId = parseInt(campaignId);
+    const numericProfileId = Number(profileId) || profileId;
+    const normalizedAdType = normalizeCampaignAdType(adType);
+
+    let endpointUrl = `${getAccount.amazonUrl}/sp/campaigns`;
+    let acceptHeader = "application/vnd.spCampaign.v3+json";
+    let updateBodyData = {
       campaigns: [
         {
-          campaignId: parseInt(campaignId),
+          campaignId: numericCampaignId,
           state: status.toUpperCase(),
         },
       ],
     };
 
-    // const updateOptions = {
-    //   method: "PUT",
-    //   url: `${getAccount.amazonUrl}/sp/campaigns`,
-    //   headers: {
-    //     "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-    //     "Amazon-Advertising-API-Scope": profileId,
-    //     Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
-    //     "Content-Type": "application/vnd.spCampaign.v3+json",
-    //   },
-    //   data: updateBodyData,
-    // };
+    if (normalizedAdType === "SB") {
+      endpointUrl = `${getAccount.amazonUrl}/sb/v4/campaigns`;
+      acceptHeader = "application/vnd.sbcampaign.v4+json";
+    } else if (normalizedAdType === "SD") {
+      endpointUrl = `${getAccount.amazonUrl}/sd/campaigns`;
+      acceptHeader = "application/json";
+      updateBodyData = [
+        {
+          campaignId: numericCampaignId,
+          state: status.toLowerCase(),
+        },
+      ];
+    }
 
-    // const response = await axios(updateOptions);
+    const updateOptions = {
+      method: "PUT",
+      url: endpointUrl,
+      headers: {
+        "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+        "Amazon-Advertising-API-Scope": String(profileId),
+        Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
+        "Content-Type": acceptHeader,
+        Accept: acceptHeader,
+      },
+      data: updateBodyData,
+      meta: { configId, tokenKey: "adsAccessToken" },
+    };
 
-    // if (response.status === 200) {
-    //   // Update local campaign status
-    //   const currentDate = moment().tz(getAccount.timezone).format("YYYY-MM-DD");
-    //   await campaignsSchema.updateOne(
-    //     {
-    //       configId,
-    //       profileId,
-    //       campaignId: parseInt(campaignId),
-    //       reportDate: currentDate,
-    //     },
-    //     {
-    //       $set: {
-    //         status: status.toUpperCase(),
-    //         updatedAt: new Date(),
-    //       },
-    //     }
-    //   );
+    const adTypeSchema = normalizedAdType === "SB" ? sbCampaignsSchema : normalizedAdType === "SD" ? sdCampaignsSchema : campaignsSchema;
+    const existingCamp = await adTypeSchema.findOne({
+      configId,
+      profileId: numericProfileId,
+      campaignId: numericCampaignId,
+    }).sort({ reportDate: -1, createdAt: -1 }).lean();
 
-    //   write_logs({
-    //     message: `Campaign status updated to ${status.toUpperCase()} - Config ID: ${configId}, Profile: ${profileId}, Campaign: ${campaignId}`,
-    //     log_type: "info",
-    //   });
+    const previousStatus = existingCamp?.status || "—";
+    const hasStatusChange = String(previousStatus).trim().toUpperCase() !== status.toUpperCase();
+    const snapshotTimestamp = existingCamp?.updatedAt || existingCamp?.createdAt;
+    // A completed reversal advances this anchor even within one millisecond.
+    const priorArrivals = hasStatusChange && existingCamp?._id && snapshotTimestamp
+      ? await campaignChangeHistorySchema.countDocuments({
+        configId,
+        profileId: numericProfileId,
+        changeLevel: numericCampaignId,
+        type: normalizedAdType,
+        source: "MANUAL",
+        changeType: "Update Campaign Status",
+        newValue: String(previousStatus).trim().toUpperCase(),
+      })
+      : null;
+    const snapshotOperation = priorArrivals === null
+      ? randomUUID()
+      : JSON.stringify(["manual-campaign-status", String(existingCamp._id), String(snapshotTimestamp), priorArrivals]);
 
-    //   return res.status(200).send({
-    //     isSuccess: true,
-    //     message: `Campaign ${status.toLowerCase()} successfully in Amazon Advertising.`,
-    //   });
-    // } else {
-    //   return res.status(203).send({
-    //     isSuccess: false,
-    //     message: `Failed to ${status.toLowerCase()} campaign in Amazon Advertising.`,
-    //     error: response.data,
-    //   });
-    // }
+    const response = await retryWithBackoff(() => amazonAxios(updateOptions));
+
+    const resultBody = response?.data;
+    const results = Array.isArray(resultBody) ? resultBody : resultBody?.campaigns?.success;
+    const errors = Array.isArray(resultBody) ? resultBody.filter(row => !["SUCCESS", "200"].includes(String(row.code).toUpperCase())) : resultBody?.campaigns?.error;
+    const successful = Array.isArray(results) && results.some(row => String(row.campaignId ?? row.campaign?.campaignId) === String(numericCampaignId)
+      && (!Array.isArray(resultBody) || ["SUCCESS", "200"].includes(String(row.code).toUpperCase())));
+    if ([200, 207].includes(response?.status) && successful && !errors?.length) {
+      const currentDate = moment().tz(getAccount.timezone || "UTC").format("YYYY-MM-DD");
+      // Record status change in campaignChangeHistory
+      if (hasStatusChange) {
+        await insertOperationHistory(campaignChangeHistorySchema, [{
+          configId,
+          userId: userId || undefined,
+          profileId: numericProfileId,
+          changeLevel: numericCampaignId,
+          changeType: "Update Campaign Status",
+          oldValue: previousStatus,
+          newValue: status.toUpperCase(),
+          updatedFrom: "AdvertiseIQ UI",
+          source: "MANUAL",
+          type: normalizedAdType,
+          statusHistoryEvent: true,
+        }], snapshotOperation);
+      }
+
+      await adTypeSchema.updateMany(
+        {
+          configId,
+          profileId: numericProfileId,
+          campaignId: numericCampaignId,
+          reportDate: currentDate,
+        },
+        {
+          $set: {
+            status: status.toUpperCase(),
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      write_logs({
+        message: `Campaign status updated to ${status.toUpperCase()} - Config ID: ${configId}, Profile: ${profileId}, Campaign: ${campaignId}`,
+        log_type: "info",
+      });
+      req.auditChange = { configId, profileId: numericProfileId,
+        previousValue: { status: existingCamp?.status ?? null }, newValue: { status: status.toUpperCase() } };
+
+      return res.status(200).send({
+        isSuccess: true,
+        message: `Campaign ${status.toLowerCase()} successfully in Amazon Advertising.`,
+      });
+    } else {
+      return res.status(203).send({
+        isSuccess: false,
+        message: `Failed to ${status.toLowerCase()} campaign in Amazon Advertising.`,
+        error: response?.data,
+      });
+    }
   } catch (error) {
     write_logs({
-      message: `Update campaign status error - Config ID: ${configId}, Error: ${error}`,
+      message: `Update campaign status error - Config ID: ${configId}, Error: ${error?.response?.data || error?.message || error}`,
       log_type: "error",
     });
 
     return res.status(203).send({
-      message: `Something went wrong while updating campaign status, please try again!`,
+      message: "Something went wrong while updating campaign status, please try again!",
       isSuccess: false,
-      error: "An internal server error occurred",
+      error: error?.message || "An internal server error occurred",
     });
   }
 };
 
+// Sync Historical Status Changes from Amazon Ads API (POST /history)
+exports.syncCampaignStatusHistory = async (req, res) => {
+  const configId = req?.config?.configId;
+  try {
+    const { profileId, campaignId, fromDate, toDate, adType = "SP" } = req.body;
+
+    if (!profileId) {
+      return res.status(400).send({
+        isSuccess: false,
+        message: "Profile ID is required.",
+      });
+    }
+
+    const checkConfigAds = await getAccessToken(configId);
+    if (!checkConfigAds?.adsAccessToken) {
+      return res.status(203).send({
+        isSuccess: false,
+        message: "Account disconnected. Please reconnect your Amazon account.",
+      });
+    }
+
+    const getAccount = await getProfile(configId, profileId);
+    if (!getAccount) {
+      return res.status(203).send({
+        isSuccess: false,
+        message: "Profile not found.",
+      });
+    }
+
+    const campaignIds = campaignId ? [campaignId] : [];
+    const result = await syncAmazonCampaignStatusHistory({
+      profile: {
+        ...getAccount,
+        configId,
+      },
+      checkConfigAds,
+      campaignIds,
+      fromDate: fromDate ? new Date(fromDate).getTime() : undefined,
+      toDate: toDate ? new Date(toDate).getTime() : undefined,
+      adType,
+    });
+
+    return res.status(200).send({
+      isSuccess: true,
+      message: "Campaign status history synced from Amazon successfully.",
+      data: result,
+    });
+  } catch (error) {
+    write_logs({
+      message: `[syncCampaignStatusHistory Error] Config ID: ${configId}, Error: ${error?.message || error}`,
+      log_type: "error",
+    });
+
+    return res.status(500).send({
+      isSuccess: false,
+      message: error?.message || "Failed to sync campaign status history from Amazon.",
+    });
+  }
+};
+
+async function resolveMatchingCampaignIdsByStatus({
+  adTypeCampaignSchema,
+  configId,
+  profileId,
+  timezone,
+  effectiveStatusFilter,
+}) {
+  if (!effectiveStatusFilter) return null;
+
+  const todayDate = moment().tz(timezone || "UTC").format("YYYY-MM-DD");
+  const effectiveStatusMaxDate = todayDate;
+  const statusReportDateMin = moment(todayDate).subtract(14, "days").format("YYYY-MM-DD");
+  const queryConfigId = mongoose.Types.ObjectId.isValid(configId) ? new mongoose.Types.ObjectId(configId) : configId;
+  const queryProfileId = !isNaN(Number(profileId)) ? Number(profileId) : profileId;
+
+  const latestStatusMap = new Map();
+  try {
+    let aggQuery = adTypeCampaignSchema.aggregate([
+      {
+        $match: {
+          configId: queryConfigId,
+          profileId: queryProfileId,
+          reportDate: { $gte: statusReportDateMin, $lte: effectiveStatusMaxDate },
+        },
+      },
+      {
+        $sort: { reportDate: -1, updatedAt: -1 },
+      },
+      {
+        $group: {
+          _id: "$campaignId",
+          status: { $first: "$status" },
+          campaignStatus: { $first: "$campaignStatus" },
+          isOutOfBudget: { $first: "$isOutOfBudget" },
+          budget: { $first: "$budget" },
+          dailySpend: { $first: { $ifNull: ["$dailySpend", "$spend"] } },
+          timeInBudget: { $first: "$timeInBudget" },
+          budgetTracking: { $first: "$budgetTracking" },
+          latestReportDate: { $first: "$reportDate" },
+        },
+      },
+    ]);
+
+    if (aggQuery && typeof aggQuery.allowDiskUse === "function") {
+      aggQuery = aggQuery.allowDiskUse(true);
+    }
+    const latestStatusDocs = await aggQuery;
+
+    const matchingCampaignIds = [];
+    for (const doc of latestStatusDocs || []) {
+      latestStatusMap.set(doc._id, doc);
+      latestStatusMap.set(String(doc._id), doc);
+      latestStatusMap.set(Number(doc._id), doc);
+
+      const currentStatus = (doc.status || "").toUpperCase();
+      const campaignStatusVal = (doc.campaignStatus || "").toUpperCase();
+      const dailySpend = doc.dailySpend !== undefined && doc.dailySpend !== null ? Number(doc.dailySpend) : null;
+      const budget = Number(doc.budget) || 0;
+      const timeInBudget = doc.timeInBudget !== undefined && doc.timeInBudget !== null ? Number(doc.timeInBudget) : undefined;
+      const estSpend = Number(doc.budgetTracking?.estimatedSpend) || 0;
+      const usagePct = Number(doc.budgetTracking?.lastUsagePercentage) || 0;
+
+      const isDocOob = Boolean(
+        currentStatus === "OUT_OF_BUDGET" ||
+        campaignStatusVal === "OUT_OF_BUDGET" ||
+        doc.isOutOfBudget === true ||
+        (currentStatus === "ENABLED" && budget > 0 && (
+          usagePct >= 100 ||
+          estSpend >= budget ||
+          (dailySpend !== null && dailySpend >= budget) ||
+          (timeInBudget !== undefined && timeInBudget > 0 && timeInBudget < 100 && (
+            (dailySpend !== null && dailySpend >= budget * 0.8) ||
+            (estSpend >= budget * 0.8)
+          ))
+        ))
+      );
+
+      if (effectiveStatusFilter === "OUT_OF_BUDGET" || effectiveStatusFilter === "out_of_budget") {
+        if (isDocOob) {
+          matchingCampaignIds.push(doc._id);
+        }
+      } else if (effectiveStatusFilter === "NOT_ARCHIVED") {
+        if (currentStatus !== "ARCHIVED") {
+          matchingCampaignIds.push(doc._id);
+        }
+      } else if (effectiveStatusFilter === "ENABLED") {
+        if (currentStatus === "ENABLED") {
+          matchingCampaignIds.push(doc._id);
+        }
+      } else if (effectiveStatusFilter === "PAUSED") {
+        if (currentStatus === "PAUSED") {
+          matchingCampaignIds.push(doc._id);
+        }
+      } else if (effectiveStatusFilter === "ARCHIVED") {
+        if (currentStatus === "ARCHIVED") {
+          matchingCampaignIds.push(doc._id);
+        }
+      } else if (currentStatus === String(effectiveStatusFilter).toUpperCase()) {
+        matchingCampaignIds.push(doc._id);
+      }
+    }
+
+    const numericAndStringMatchingIds = matchingCampaignIds.flatMap(id => [id, !isNaN(Number(id)) ? Number(id) : null, String(id)].filter(Boolean));
+    return {
+      matchingCampaignIds: numericAndStringMatchingIds,
+      latestStatusMap,
+    };
+  } catch (err) {
+    write_logs({ message: `[resolveMatchingCampaignIdsByStatus error] ${err?.message || err}`, log_type: "error" });
+    return {
+      matchingCampaignIds: [],
+      latestStatusMap,
+    };
+  }
+}
+
 exports.getCampaigns = async (req, res) => {
+  if (req.user?.isMockUser) {
+    return mockTestingDataService.getCampaigns(req, res);
+  }
   const configId = req?.config?.configId;
   const { adTypeCampaignSchema, adTypePlacementSchema } = req.models;
 
@@ -294,14 +576,26 @@ exports.getCampaigns = async (req, res) => {
       then: hs.scoreName,
     }));
 
+    const queryConfigId = mongoose.Types.ObjectId.isValid(configId) ? new mongoose.Types.ObjectId(configId) : configId;
+    const queryProfileId = !isNaN(Number(profileId)) ? Number(profileId) : profileId;
+    const cleanFilteredCampaignIds = Array.isArray(filteredCampaignIds) && filteredCampaignIds.length > 0
+      ? filteredCampaignIds.flatMap((id) => [id, !isNaN(Number(id)) ? Number(id) : null, String(id)].filter(Boolean))
+      : [];
+
+    const todayDate = moment().tz(timezone || "UTC").format("YYYY-MM-DD");
+    const yesterdayDate = moment().tz(timezone || "UTC").subtract(1, "days").format("YYYY-MM-DD");
+    // Campaign delivery status must reflect today's current status, not historical status from toDate
+    const effectiveStatusMaxDate = todayDate;
+    const statusReportDateMin = moment(todayDate).subtract(14, "days").format("YYYY-MM-DD");
+
     // Base match stage
     const matchStage = {
       $match: {
-        configId,
-        profileId,
+        configId: queryConfigId,
+        profileId: queryProfileId,
         reportDate,
-        ...(filteredCampaignIds.length > 0 && {
-          campaignId: { $in: filteredCampaignIds },
+        ...(cleanFilteredCampaignIds.length > 0 && {
+          campaignId: { $in: cleanFilteredCampaignIds },
         }),
         ...(type && { type }),
         ...(searchName && {
@@ -312,15 +606,48 @@ exports.getCampaigns = async (req, res) => {
       },
     };
 
+    let effectiveStatusFilter = status;
+    if (!effectiveStatusFilter && customFilter?.$or && Array.isArray(customFilter.$or)) {
+      if (customFilter.$or.some(c => c.status === "OUT_OF_BUDGET" || c.status === "out_of_budget")) {
+        effectiveStatusFilter = "OUT_OF_BUDGET";
+      }
+    }
+    if (customFilter && customFilter.$or && Array.isArray(customFilter.$or)) {
+      if (customFilter.$or.some(c => c.status === "OUT_OF_BUDGET" || c.status === "out_of_budget")) {
+        delete customFilter.$or;
+      }
+    }
+    if (customFilter?.status) {
+      if (!effectiveStatusFilter) effectiveStatusFilter = customFilter.status?.$eq || customFilter.status;
+      delete customFilter.status;
+    }
+
+    let latestStatusMap = new Map();
+
+    if (effectiveStatusFilter) {
+      const statusRes = await resolveMatchingCampaignIdsByStatus({
+        adTypeCampaignSchema,
+        configId: queryConfigId,
+        profileId: queryProfileId,
+        timezone,
+        effectiveStatusFilter,
+      });
+
+      if (statusRes) {
+        latestStatusMap = statusRes.latestStatusMap;
+        const numericAndStringMatchingIds = statusRes.matchingCampaignIds;
+
+        if (matchStage.$match.campaignId?.$in) {
+          matchStage.$match.campaignId.$in = matchStage.$match.campaignId.$in.filter(id => numericAndStringMatchingIds.includes(id));
+        } else {
+          matchStage.$match.campaignId = { $in: numericAndStringMatchingIds };
+        }
+      }
+    }
+
     const commonPipeline = [
       matchStage,
-      {
-        $setWindowFields: {
-          partitionBy: "$campaignId",
-          sortBy: { reportDate: -1 },
-          output: { status: { $first: "$status" } },
-        },
-      },
+      { $sort: { reportDate: -1 } },
       {
         $group: {
           _id: { campaignId: "$campaignId" },
@@ -429,7 +756,7 @@ exports.getCampaigns = async (req, res) => {
           },
         },
       },
-      ...(status
+      ...((status && !effectiveStatusFilter)
         ? [
           {
             $match: status === "OUT_OF_BUDGET"
@@ -437,7 +764,6 @@ exports.getCampaigns = async (req, res) => {
                 $or: [
                   { status: "OUT_OF_BUDGET" },
                   { status: "out_of_budget" },
-                  { $and: [{ budget: { $gt: 0 } }, { $expr: { $gte: ["$spend", "$budget"] } }] }
                 ]
               }
               : hasActiveCampaigns
@@ -890,12 +1216,140 @@ exports.getCampaigns = async (req, res) => {
       );
     });
 
-    campaignResult = campaignResult.map((campaign) => ({
-      ...campaign,
-      placements:
-        placementSubResult.find((p) => p.campaignId === campaign.campaignId)
-          ?.placementsData ?? [],
-    }));
+    // Fetch latest record status for each campaign (today's date or yesterday / latest updated record)
+    const missingCampaignIds = campaignIds.filter((cid) => !latestStatusMap.has(cid) && !latestStatusMap.has(String(cid)) && !latestStatusMap.has(Number(cid)));
+    if (missingCampaignIds.length > 0) {
+      try {
+        const missingList = missingCampaignIds.flatMap(id => [id, !isNaN(Number(id)) ? Number(id) : null, String(id)].filter(Boolean));
+        // First try today or yesterday to get today's current status
+        const targetMaxDate = todayDate;
+        const targetYesterdayDate = yesterdayDate;
+        const latestCampaignDocs = await adTypeCampaignSchema.aggregate([
+          {
+            $match: {
+              configId: queryConfigId,
+              profileId: queryProfileId,
+              campaignId: { $in: missingList },
+              reportDate: { $gte: targetYesterdayDate, $lte: targetMaxDate },
+            },
+          },
+          {
+            $sort: { reportDate: -1, updatedAt: -1 },
+          },
+          {
+            $group: {
+              _id: "$campaignId",
+              status: { $first: "$status" },
+              campaignStatus: { $first: "$campaignStatus" },
+              isOutOfBudget: { $first: "$isOutOfBudget" },
+              budget: { $first: "$budget" },
+              dailySpend: { $first: { $ifNull: ["$dailySpend", "$spend"] } },
+              timeInBudget: { $first: "$timeInBudget" },
+              budgetTracking: { $first: "$budgetTracking" },
+              latestReportDate: { $first: "$reportDate" },
+            },
+          },
+        ]);
+
+        for (const doc of latestCampaignDocs) {
+          latestStatusMap.set(doc._id, doc);
+          latestStatusMap.set(String(doc._id), doc);
+          latestStatusMap.set(Number(doc._id), doc);
+        }
+
+        // For any campaign not found in today/yesterday, fetch latest available record
+        const stillMissing = missingCampaignIds.filter((cid) => !latestStatusMap.has(cid) && !latestStatusMap.has(String(cid)) && !latestStatusMap.has(Number(cid)));
+        if (stillMissing.length > 0) {
+          const fallbackDocs = await adTypeCampaignSchema.aggregate([
+            {
+              $match: {
+                configId: queryConfigId,
+                profileId: queryProfileId,
+                campaignId: { $in: stillMissing.flatMap(id => [id, !isNaN(Number(id)) ? Number(id) : null, String(id)].filter(Boolean)) },
+              },
+            },
+            {
+              $sort: { reportDate: -1, updatedAt: -1 },
+            },
+            {
+              $group: {
+                _id: "$campaignId",
+                status: { $first: "$status" },
+                campaignStatus: { $first: "$campaignStatus" },
+                isOutOfBudget: { $first: "$isOutOfBudget" },
+                budget: { $first: "$budget" },
+                dailySpend: { $first: { $ifNull: ["$dailySpend", "$spend"] } },
+                timeInBudget: { $first: "$timeInBudget" },
+                budgetTracking: { $first: "$budgetTracking" },
+                latestReportDate: { $first: "$reportDate" },
+              },
+            },
+          ]);
+
+          for (const doc of fallbackDocs) {
+            latestStatusMap.set(doc._id, doc);
+            latestStatusMap.set(String(doc._id), doc);
+            latestStatusMap.set(Number(doc._id), doc);
+          }
+        }
+      } catch (err) {
+        write_logs({ message: `[getCampaigns latest status fetch error] ${err?.message || err}`, log_type: "error" });
+      }
+    }
+
+    campaignResult = campaignResult.map((campaign) => {
+      const latest =
+        latestStatusMap.get(campaign.campaignId) ||
+        latestStatusMap.get(Number(campaign.campaignId)) ||
+        latestStatusMap.get(String(campaign.campaignId));
+
+      const currentStatus = latest?.status || campaign.status;
+      const currentCampaignStatus = latest?.campaignStatus || campaign.campaignStatus;
+      const currentIsOutOfBudget = latest?.isOutOfBudget !== undefined ? latest.isOutOfBudget : campaign.isOutOfBudget;
+      const currentBudget = Number(latest?.budget !== undefined ? latest.budget : campaign.budget) || 0;
+      const currentDailySpend = latest?.dailySpend !== undefined && latest?.dailySpend !== null ? Number(latest.dailySpend) : null;
+      const currentTimeInBudget = latest?.timeInBudget !== undefined && latest?.timeInBudget !== null ? Number(latest.timeInBudget) : (campaign.timeInBudget !== undefined && campaign.timeInBudget !== null ? Number(campaign.timeInBudget) : undefined);
+      const latestReportDate = latest?.latestReportDate || null;
+
+      const rawStatus = (currentStatus || "").toUpperCase();
+      const dailySpendVal = currentDailySpend !== undefined && currentDailySpend !== null ? Number(currentDailySpend) : null;
+      const budgetVal = currentBudget || 0;
+      const timeInBudgetVal = currentTimeInBudget !== undefined && currentTimeInBudget !== null ? Number(currentTimeInBudget) : undefined;
+      const estSpendVal = Number(latest?.budgetTracking?.estimatedSpend) || 0;
+      const usagePctVal = Number(latest?.budgetTracking?.lastUsagePercentage) || 0;
+
+      const isComputedOob = Boolean(
+        rawStatus === "OUT_OF_BUDGET" ||
+        (currentCampaignStatus || "").toUpperCase() === "OUT_OF_BUDGET" ||
+        currentIsOutOfBudget === true ||
+        (rawStatus === "ENABLED" && budgetVal > 0 && (
+          usagePctVal >= 100 ||
+          estSpendVal >= budgetVal ||
+          (dailySpendVal !== null && dailySpendVal >= budgetVal) ||
+          (timeInBudgetVal !== undefined && timeInBudgetVal > 0 && timeInBudgetVal < 100 && (
+            (dailySpendVal !== null && dailySpendVal >= budgetVal * 0.8) ||
+            (estSpendVal >= budgetVal * 0.8)
+          ))
+        ))
+      );
+
+      return {
+        ...campaign,
+        budgetType: campaign.budgetType ? String(campaign.budgetType).toUpperCase() : campaign.budgetType,
+        status: currentStatus,
+        latestStatus: currentStatus,
+        campaignStatus: currentCampaignStatus,
+        isOutOfBudget: isComputedOob,
+        dailySpend: currentDailySpend,
+        latestBudget: currentBudget,
+        latestReportDate,
+        timeInBudget: currentTimeInBudget,
+        budgetTracking: latest?.budgetTracking,
+        placements:
+          placementSubResult.find((p) => p.campaignId === campaign.campaignId)
+            ?.placementsData ?? [],
+      };
+    });
 
     const notifySetting = await adNotificationSettingSchema
       .findOne({
@@ -1271,6 +1725,9 @@ function buildFieldFilter(fieldName, operator, value) {
 }
 
 exports.getCampaignDataTable = async (req, res) => {
+  if (req.user?.isMockUser) {
+    return mockTestingDataService.getCampaignDataTable(req, res);
+  }
   try {
     const configId = req?.config?.configId;
     const campaignId = Number(req.params.id);
@@ -1369,6 +1826,9 @@ exports.getCampaignDataTable = async (req, res) => {
 };
 
 exports.getCampaignDetailsData = async (req, res) => {
+  if (req.user?.isMockUser) {
+    return mockTestingDataService.getCampaignDetailsData(req, res);
+  }
   try {
     const id = Number(req.params.id);
     const configId = req?.config?.configId;
@@ -2029,6 +2489,18 @@ exports.cronGenerateCampaignReport = async (
   generateBiWeeklyReport = false,
   pastSyncObj = null,
 ) => {
+  const historicalScope = pastSyncObj || (typeof generateBiWeeklyReport === "object" ? generateBiWeeklyReport : null);
+  if (historicalScope?.reportPhase) {
+    return runHistoricalAdsReportPhase(historicalScope, {
+      group: "CAMPAIGNS", reportName: "CAMPAIGNS", getAllowedSyncProfiles, getAccessToken,
+      types: [
+        { reportTypeId: "spCampaigns", entity: "campaign", run: (profile, credentials, phase) => spGenerateReport(profile.profileId, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, profile.timezone, false, false, phase) },
+        { reportTypeId: "sbCampaigns", entity: "sbCampaign", run: (profile, credentials, phase) => sbGenerateReport(profile.profileId, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, profile.timezone, false, phase) },
+        { reportTypeId: "sdCampaigns", entity: "sdCampaign", run: (profile, credentials, phase) => sdGenerateReport(profile.profileId, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, profile.timezone, false, phase) }
+      ],
+    });
+  }
+
   try {
     if (typeof generateBiWeeklyReport === "object" && generateBiWeeklyReport !== null) {
       pastSyncObj = generateBiWeeklyReport;
@@ -2039,7 +2511,7 @@ exports.cronGenerateCampaignReport = async (
     const cronName =
       generateBiWeeklyReport
         ? "BiWeekly Report"
-        : generateWeeklyReport || pastSyncObj != null
+        : generateWeeklyReport || pastSyncObj?.isWeekly
           ? "Weekly Report"
           : "Campaign Report";
 
@@ -2055,7 +2527,7 @@ exports.cronGenerateCampaignReport = async (
       if (cronjobid) {
         await cronJobHistorySchema.findByIdAndUpdate(
           cronjobid,
-          { status: "FAILED" },
+          { status: "FAILED", error: syncNotCompletedReason("CAMPAIGNS", "ads") },
           { new: true }
         );
       }
@@ -2109,24 +2581,28 @@ exports.cronGenerateCampaignReport = async (
                 if (pastSyncObj.endDate) endDate = pastSyncObj.endDate;
               }
 
-              let getCronData;
+              let getCronData = null;
               if (recurring) {
-                getCronData = await cronJobHistorySchema
-                  .findOneAndUpdate(
-                    {
-                      configId: profile.configId,
-                      profileId: profile.profileId,
-                      cronName: cronName,
-                      historyDate: currentDate,
+                try {
+                  getCronData = new cronJobHistorySchema({
+                    configId: profile.configId,
+                    profileId: profile.profileId,
+                    cronName: cronName,
+                    historyDate: currentDate,
+                    status: "PENDING",
+                    details: {
+                      startedAt: new Date().toISOString(),
+                      startDate,
+                      endDate,
                     },
-                    {
-                      $set: {
-                        status: "PENDING",
-                      },
-                    },
-                    { new: true, upsert: true },
-                  )
-                  .lean();
+                  });
+                  await getCronData.save();
+                } catch (saveErr) {
+                  cron_logs({
+                    message: `[${cronName}] Failed to create cron history for profile ${profile.profileId}: ${saveErr.message}`,
+                    log_type: "warn",
+                  });
+                }
               }
 
               let reportSpResponse = await spGenerateReport(
@@ -2174,21 +2650,29 @@ exports.cronGenerateCampaignReport = async (
                 log_type: "info"
               });
 
+              const historyId = getCronData?._id || cronjobid;
               await linkReportHistory({
-                historyId: getCronData?._id || cronjobid,
+                historyId,
                 configId: profile.configId, profileId: profile.profileId,
                 reportName: "CAMPAIGNS", startDate, endDate,
               });
 
-              if (recurring && getCronData?._id) {
-                const reportStatuses = [reportSpResponse, reportSbResponse, reportSdResponse];
-                const combinedStatus = reportStatuses.includes("ERROR") ? "FAILED"
-                  : reportStatuses.every((status) => status === "COMPLETED") ? "COMPLETED"
-                    : reportStatuses.includes("STAGED") ? "STAGED" : reportSpResponse;
-                await cronJobHistorySchema.updateOne(
-                  { _id: getCronData._id, status: { $ne: "COMPLETED" } },
-                  { $set: { status: combinedStatus } },
-                );
+              if (historyId) {
+                const reportStatuses = { SP: reportSpResponse, SB: reportSbResponse, SD: reportSdResponse };
+                const statuses = Object.values(reportStatuses);
+                if (statuses.includes("ERROR")) {
+                  await cronJobHistorySchema.updateOne(
+                    { _id: historyId },
+                    { $set: { status: "FAILED", error: reportRequestFailureReason(reportStatuses) } },
+                  );
+                } else if (!recurring && statuses.every((status) => status === "COMPLETED")) {
+                  await cronJobHistorySchema.updateOne(
+                    { _id: historyId },
+                    { $set: { status: "COMPLETED", error: null } },
+                  );
+                } else if (recurring && getCronData?._id) {
+                  await finalizeReportHistory(getCronData._id);
+                }
               }
               return reportSpResponse;
             } else {
@@ -2238,7 +2722,7 @@ exports.cronListCampaignsFromAmazon = async (pastSyncObj) => {
       if (cronjobid) {
         await cronJobHistorySchema.findByIdAndUpdate(
           cronjobid,
-          { status: "FAILED" },
+          { status: "FAILED", error: syncNotCompletedReason("CAMPAIGNS", "ads") },
           { new: true }
         );
       }
@@ -2285,6 +2769,15 @@ exports.cronListCampaignsFromAmazon = async (pastSyncObj) => {
             dates,
           });
 
+          try {
+            await syncProfileCampaignStatusHistory({ profile, checkConfigAds });
+          } catch (historyErr) {
+            cron_logs({
+              message: `[Campaign Listing] Campaign status history sync warning for ${profile.name}: ${historyErr?.message || historyErr}`,
+              log_type: "warn",
+            });
+          }
+
           if (cronjobid) {
             await cronJobHistorySchema.findByIdAndUpdate(
               cronjobid,
@@ -2315,6 +2808,13 @@ exports.cronListCampaignsFromAmazon = async (pastSyncObj) => {
 
     return cron_logs({ message: "Campaign listing successfully." });
   } catch (err) {
+    if (pastSyncObj?.cronjobid) {
+      await cronJobHistorySchema.findByIdAndUpdate(
+        pastSyncObj.cronjobid,
+        { status: "FAILED", error: err?.message || "Campaign listing failed" },
+        { new: true },
+      ).catch(() => {});
+    }
     return cron_logs({
       message: `Campaign listing err: ${err.message}`,
       log_type: "error",
@@ -2430,7 +2930,7 @@ async function processSPCampaigs({ profile, checkConfigAds, dates }) {
 
         const placements = [
           { key: "PLACEMENT_TOP", value: "Top of Search" },
-          { key: "PLACEMENT_PRODUCT_PAGE", value: "Product pages" },
+          { key: "PLACEMENT_PRODUCT_PAGE", value: "Product Pages" },
           { key: "PLACEMENT_REST_OF_SEARCH", value: "Rest of Search" },
           { key: "AUDIENCE_SEGMENT", value: "Audience Segment" },
           { key: "SITE_AMAZON_BUSINESS", value: "Business Placement" },
@@ -2622,7 +3122,7 @@ async function processSBCampaigs({ profile, checkConfigAds, dates }) {
 
         const placements = [
           { key: "PLACEMENT_TOP", value: "Top of Search" },
-          { key: "PLACEMENT_PRODUCT_PAGE", value: "Product pages" },
+          { key: "PLACEMENT_PRODUCT_PAGE", value: "Product Pages" },
           { key: "PLACEMENT_REST_OF_SEARCH", value: "Rest of Search" },
           { key: "AUDIENCE_SEGMENT", value: "Audience Segment" },
           { key: "SITE_AMAZON_BUSINESS", value: "Business Placement" },
@@ -2729,7 +3229,7 @@ async function fetchSBCampaignPage({ configId, profileId, checkConfigAds }) {
       endDate: item.endDate || "",
       costType: item.costType,
       budget: item.budget || "",
-      budgetType: item.budgetType || "",
+      budgetType: item.budgetType ? String(item.budgetType).toUpperCase() : "",
       isMultiAdGroupsEnabled: item.isMultiAdGroupsEnabled,
       productLocation: item.productLocation,
       bidOptimization: item.bidding?.bidOptimization,
@@ -2844,7 +3344,7 @@ async function fetchSDCampaignPage({ configId, profileId, checkConfigAds }) {
       endDate: item.endDate || "",
       costType: item.costType,
       budget: item.budget || "",
-      budgetType: item.budgetType || "",
+      budgetType: item.budgetType ? String(item.budgetType).toUpperCase() : "",
       tactic: item.tactic,
       deliveryProfile: item.deliveryProfile,
     }));
@@ -2862,10 +3362,18 @@ async function spGenerateReport(
   timezone,
   recurring = false,
   forceRefresh = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
   const getAccount = await getProfile(configId, profileId);
   let existing;
-  if (!recurring && !forceRefresh) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring && !forceRefresh) {
     existing = await reportsSchema
       .findOne({
         startDate,
@@ -2875,10 +3383,21 @@ async function spGenerateReport(
         reportTypeId: "spCampaigns",
         reportName: "CAMPAIGNS",
       })
+      .sort({ createdAt: -1 })
       .lean();
 
     if (existing && existing.status == "COMPLETED") return "COMPLETED";
-    if (existing && !["PENDING", "IN_PROGRESS", "PROCESSING"].includes(existing?.status)) {
+    if (existing && existing.status == "STAGED") {
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+      if (lastActivity < twoHoursAgo) {
+        await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+        existing = null;
+      } else {
+        processStagedReportBatches(["campaign"]).catch(() => { });
+        return "STAGED";
+      }
+    } else if (existing && !["PENDING", "IN_PROGRESS", "PROCESSING"].includes(existing?.status)) {
       existing = null;
     }
   }
@@ -2897,6 +3416,10 @@ async function spGenerateReport(
       .lean();
   }
 
+  if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+
   if (!existing) {
     let createResp;
     try {
@@ -2904,7 +3427,7 @@ async function spGenerateReport(
       const purchasesCol = isVendor ? "purchases14d" : "purchases7d";
       const salesCol = isVendor ? "sales14d" : "sales7d";
 
-      createResp = await retryWithBackoff(() =>
+      createResp = await phaseRetry(() =>
         amazonAxios({
           method: "POST",
           url: `${getAccount.amazonUrl}/reporting/reports`,
@@ -2949,6 +3472,8 @@ async function spGenerateReport(
       return "ERROR";
     }
 
+    if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
+
     await reportsSchema.create({
       profileId,
       configId,
@@ -2964,7 +3489,7 @@ async function spGenerateReport(
   }
 
   // 2️⃣ Poll status
-  const statusResp = await retryWithBackoff(() =>
+  const statusResp = await phaseRetry(() =>
     amazonAxios({
       method: "GET",
       url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
@@ -2976,8 +3501,10 @@ async function spGenerateReport(
     }),
   );
 
+  if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
   if (statusResp.data.status !== "COMPLETED") {
-    if (["FATAL", "FAILED", "EXPIRED"].includes(statusResp.data.status)) {
+    if (["FATAL", "FAILED", "EXPIRED", "CANCELLED", "CANCELED"].includes(statusResp.data.status)) {
       await reportsSchema.updateOne(
         { _id: existing._id },
         { $set: { status: statusResp.data.status } }
@@ -2986,24 +3513,14 @@ async function spGenerateReport(
     return statusResp.data.status;
   }
 
-  // 3️⃣ Download file
-  const zipPath = path.resolve(
-    __dirname,
-    "../../uploads/campaigns/sp-report",
-    `${existing.reportId}.gz.json`,
-  );
-  const extractionPath = zipPath.replace(".gz.json", ".json");
-
-  await downloadFile(statusResp.data.url, zipPath);
-  await unzipReport(zipPath, extractionPath);
-
-  // 4️⃣ Stage report into Redis Streams for durable scheduled bulk writing
-  const importRunId = `run_campaign_${existing.reportId}_${Date.now()}`;
   try {
-    await stageReportFileInRedis({
-      importRunId,
+    const status = await stageDownloadedAdsReport({
+      report: existing,
+      url: statusResp.data.url,
       entity: "campaign",
-      filePath: extractionPath,
+      runPrefix: "run_campaign",
+      downloadFile,
+      retryOnFailure: Boolean(historicalPhase),
       meta: {
         profileId,
         configId,
@@ -3015,29 +3532,20 @@ async function spGenerateReport(
         reportCreatedAt: existing.createdAt || statusResp.data?.createdAt || new Date().toISOString(),
       },
     });
+    if (status !== "STAGED") return status;
 
-    await reportsSchema.updateOne(
-      { _id: existing._id },
-      { $set: { status: "STAGED", importRunId } },
-    );
-
-    // Trigger an immediate processing pass of staged batches
     processStagedReportBatches(["campaign"]).catch((err) => {
       cron_logs({
         message: `[Campaign Report SP] Background batch writer invocation error: ${err.message}`,
         log_type: "error",
       });
     });
-  } catch (parseErr) {
+  } catch (error) {
     cron_logs({
-      message: `[Campaign Report SP] Staging failed for report ${existing.reportId}: ${parseErr.message}`,
+      message: `[Campaign Report SP] Staging failed for report ${existing.reportId}: ${error.message}`,
       log_type: "error",
     });
-    await reportsSchema.updateOne(
-      { _id: existing._id },
-      { $set: { status: "FAILED" } },
-    );
-    throw parseErr;
+    throw error;
   }
 
   // ♻️ RECURRING POLL — SAFE RECURSION
@@ -3059,7 +3567,7 @@ async function spGenerateReport(
     }
   }
 
-  return "COMPLETED";
+  return "STAGED";
 }
 
 async function sbGenerateReport(
@@ -3070,47 +3578,20 @@ async function sbGenerateReport(
   configId,
   timezone,
   recurring = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
   const getAccount = await getProfile(configId, profileId);
 
-  let existing;
-  if (!recurring) {
-    existing = await reportsSchema
-      .findOne({
-        startDate,
-        endDate,
-        profileId,
-        configId,
-        reportTypeId: "sbCampaigns",
-        reportName: "CAMPAIGNS",
-      })
-      .lean();
-
-    if (existing && existing.status == "COMPLETED") return "COMPLETED";
-    if (existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
-    if (existing && !["PENDING", "IN_PROGRESS", "PROCESSING"].includes(existing?.status)) {
-      existing = null;
-    }
-  } else {
-    // Include staged reports so recurring polls do not request the same report again.
-    existing = await reportsSchema
-      .findOne({
-        startDate,
-        endDate,
-        profileId,
-        configId,
-        reportTypeId: "sbCampaigns",
-        reportName: "CAMPAIGNS",
-      })
-      .lean();
-    if (existing && existing.status == "COMPLETED") return "COMPLETED";
-    if (existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
-  }
-
-  if (!existing) {
-    let createResp;
-    try {
-      createResp = await retryWithBackoff(() =>
+  let request;
+  try {
+    request = historicalPhase?.report ? { report: historicalPhase.report, created: false } : await (historicalPhase?.creationLocked ? async (_identity, create) => ({ report: await create(), created: true }) : getOrCreateReportRequest)({
+      configId, profileId, startDate, endDate,
+      reportName: "CAMPAIGNS", reportTypeId: "sbCampaigns",
+    }, async () => {
+      const submitPost = (reqStartDate) => phaseRetry(() =>
         amazonAxios({
           method: "POST",
           url: `${getAccount.amazonUrl}/reporting/reports`,
@@ -3121,7 +3602,7 @@ async function sbGenerateReport(
             "Content-Type": "application/vnd.createasyncreportrequest.v3+json",
           },
           data: {
-            startDate,
+            startDate: reqStartDate,
             endDate,
             configuration: {
               adProduct: "SPONSORED_BRANDS",
@@ -3146,30 +3627,43 @@ async function sbGenerateReport(
           meta: { configId, tokenKey: "adsAccessToken" },
         }),
       );
-    } catch (createErr) {
-      cron_logs({
-        message: `[Campaign Report SB] Report creation failed for profile ${profileId}: ${getAxiosErrorMessage(createErr)}`,
-        log_type: "warn",
+      const createResp = historicalPhase?.postWithRetention
+        ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+        : await submitPost(startDate);
+      if (createResp?.skippedRetention) return { skippedRetention: true };
+
+      return reportsSchema.create({
+        profileId,
+        configId,
+        reportId: createResp.data.reportId,
+        startDate,
+        endDate,
+        status: createResp.data.status,
+        reportTypeId: "sbCampaigns",
+        reportName: "CAMPAIGNS",
       });
-      return "ERROR";
-    }
-
-    await reportsSchema.create({
-      profileId,
-      configId,
-      reportId: createResp.data.reportId,
-      startDate,
-      endDate,
-      status: createResp.data.status,
-      reportTypeId: "sbCampaigns",
-      reportName: "CAMPAIGNS",
     });
+  } catch (err) {
+    cron_logs({
+      message: `[Campaign Report SB] Report request failed for profile ${profileId}: ${getAxiosErrorMessage(err)}`,
+      log_type: "warn",
+    });
+    return "ERROR";
+  }
 
-    return createResp.data.status;
+  if (request.busy) return "PENDING";
+  if (request.report?.skippedRetention) return "SKIPPED_RETENTION";
+  const existing = request.report;
+  if (request.created || historicalPhase?.phase === "submit") return existing.status;
+  if (existing.status === "COMPLETED") return "COMPLETED";
+  if (["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) {
+    // Age alone does not prove a staged import failed. Let the writer finish.
+    processStagedReportBatches(["sbCampaign"]).catch(() => { });
+    return existing.status;
   }
 
   // 2️⃣ Poll status
-  const statusResp = await retryWithBackoff(() =>
+  const statusResp = await phaseRetry(() =>
     amazonAxios({
       method: "GET",
       url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
@@ -3181,6 +3675,8 @@ async function sbGenerateReport(
     }),
   );
 
+  if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
   if (statusResp.data.status !== "COMPLETED") {
     if (["FATAL", "FAILED", "EXPIRED"].includes(statusResp.data.status)) {
       await reportsSchema.updateOne(
@@ -3191,24 +3687,14 @@ async function sbGenerateReport(
     return statusResp.data.status;
   }
 
-  // 3️⃣ Download file
-  const zipPath = path.resolve(
-    __dirname,
-    "../../uploads/campaigns/sb-report",
-    `${existing.reportId}.gz.json`,
-  );
-  const extractionPath = zipPath.replace(".gz.json", ".json");
-
-  await downloadFile(statusResp.data.url, zipPath);
-  await unzipReport(zipPath, extractionPath);
-
-  // Stage the full report; only the verified writer marks it COMPLETED.
-  const importRunId = `run_sbCampaign_${existing.reportId}_${Date.now()}`;
   try {
-    await stageReportFileInRedis({
-      importRunId,
+    const status = await stageDownloadedAdsReport({
+      report: existing,
+      url: statusResp.data.url,
       entity: "sbCampaign",
-      filePath: extractionPath,
+      runPrefix: "run_sbCampaign",
+      downloadFile,
+      retryOnFailure: Boolean(historicalPhase),
       meta: {
         profileId,
         configId,
@@ -3220,16 +3706,12 @@ async function sbGenerateReport(
         reportCreatedAt: existing.createdAt || statusResp.data?.createdAt || new Date().toISOString(),
       },
     });
-    await reportsSchema.updateOne(
-      { _id: existing._id },
-      { $set: { status: "STAGED", importRunId } },
-    );
+    if (status !== "STAGED") return status;
     processStagedReportBatches(["sbCampaign"]).catch((err) => {
       cron_logs({ message: `[Campaign Report SB] Batch writer failed for report ${existing.reportId}: ${err.message}`, log_type: "error" });
     });
   } catch (stageErr) {
     cron_logs({ message: `[Campaign Report SB] Staging failed for report ${existing.reportId}: ${stageErr.message}`, log_type: "error" });
-    await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "FAILED" } });
     throw stageErr;
   }
 
@@ -3263,11 +3745,19 @@ async function sdGenerateReport(
   configId,
   timezone,
   recurring = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
   const getAccount = await getProfile(configId, profileId);
 
   let existing;
-  if (!recurring) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring) {
     existing = await reportsSchema
       .findOne({
         startDate,
@@ -3280,7 +3770,17 @@ async function sdGenerateReport(
       .lean();
 
     if (existing && existing.status == "COMPLETED") return "COMPLETED";
-    if (existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+    if (existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) {
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+      if (lastActivity < twoHoursAgo) {
+        await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+        existing = null;
+      } else {
+        processStagedReportBatches(["sdCampaign"]).catch(() => { });
+        return existing.status;
+      }
+    }
     if (existing && !["PENDING", "IN_PROGRESS", "PROCESSING"].includes(existing?.status)) {
       existing = null;
     }
@@ -3297,13 +3797,27 @@ async function sdGenerateReport(
       })
       .lean();
     if (existing && existing.status == "COMPLETED") return "COMPLETED";
-    if (existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+    if (existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) {
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+      if (lastActivity < twoHoursAgo) {
+        await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+        existing = null;
+      } else {
+        processStagedReportBatches(["sdCampaign"]).catch(() => { });
+        return existing.status;
+      }
+    }
   }
+
+  if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
 
   if (!existing) {
     let createResp;
     try {
-      createResp = await retryWithBackoff(() =>
+      const submitPost = (reqStartDate) => phaseRetry(() =>
         amazonAxios({
           method: "POST",
           url: `${getAccount.amazonUrl}/reporting/reports`,
@@ -3314,7 +3828,7 @@ async function sdGenerateReport(
             "Content-Type": "application/vnd.createasyncreportrequest.v3+json",
           },
           data: {
-            startDate,
+            startDate: reqStartDate,
             endDate,
             configuration: {
               adProduct: "SPONSORED_DISPLAY",
@@ -3339,6 +3853,10 @@ async function sdGenerateReport(
           meta: { configId, tokenKey: "adsAccessToken" },
         }),
       );
+      createResp = historicalPhase?.postWithRetention
+        ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+        : await submitPost(startDate);
+      if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
     } catch (createErr) {
       cron_logs({
         message: `[Campaign Report SD] Report creation failed for profile ${profileId}: ${getAxiosErrorMessage(createErr)}`,
@@ -3346,6 +3864,8 @@ async function sdGenerateReport(
       });
       return "ERROR";
     }
+
+    if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
 
     await reportsSchema.create({
       profileId,
@@ -3362,7 +3882,7 @@ async function sdGenerateReport(
   }
 
   // 2️⃣ Poll status
-  const statusResp = await retryWithBackoff(() =>
+  const statusResp = await phaseRetry(() =>
     amazonAxios({
       method: "GET",
       url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
@@ -3374,6 +3894,8 @@ async function sdGenerateReport(
     }),
   );
 
+  if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
   if (statusResp.data.status !== "COMPLETED") {
     if (["FATAL", "FAILED", "EXPIRED"].includes(statusResp.data.status)) {
       await reportsSchema.updateOne(
@@ -3384,24 +3906,14 @@ async function sdGenerateReport(
     return statusResp.data.status;
   }
 
-  // 3️⃣ Download file
-  const zipPath = path.resolve(
-    __dirname,
-    "../../uploads/campaigns/sd-report",
-    `${existing.reportId}.gz.json`,
-  );
-  const extractionPath = zipPath.replace(".gz.json", ".json");
-
-  await downloadFile(statusResp.data.url, zipPath);
-  await unzipReport(zipPath, extractionPath);
-
-  // Stage the full report; only the verified writer marks it COMPLETED.
-  const importRunId = `run_sdCampaign_${existing.reportId}_${Date.now()}`;
   try {
-    await stageReportFileInRedis({
-      importRunId,
+    const status = await stageDownloadedAdsReport({
+      report: existing,
+      url: statusResp.data.url,
       entity: "sdCampaign",
-      filePath: extractionPath,
+      runPrefix: "run_sdCampaign",
+      downloadFile,
+      retryOnFailure: Boolean(historicalPhase),
       meta: {
         profileId,
         configId,
@@ -3413,16 +3925,12 @@ async function sdGenerateReport(
         reportCreatedAt: existing.createdAt || statusResp.data?.createdAt || new Date().toISOString(),
       },
     });
-    await reportsSchema.updateOne(
-      { _id: existing._id },
-      { $set: { status: "STAGED", importRunId } },
-    );
+    if (status !== "STAGED") return status;
     processStagedReportBatches(["sdCampaign"]).catch((err) => {
       cron_logs({ message: `[Campaign Report SD] Batch writer failed for report ${existing.reportId}: ${err.message}`, log_type: "error" });
     });
   } catch (stageErr) {
     cron_logs({ message: `[Campaign Report SD] Staging failed for report ${existing.reportId}: ${stageErr.message}`, log_type: "error" });
-    await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "FAILED" } });
     throw stageErr;
   }
 
@@ -3572,6 +4080,9 @@ const processReportFileStream = async (
 };
 
 exports.listCampaignName = async (req, res) => {
+  if (req.user?.isMockUser) {
+    return mockTestingDataService.listCampaignName(req, res);
+  }
   try {
     const configId = req?.config?.configId;
     const { profileId, type } = req.body;
@@ -4350,6 +4861,9 @@ const AddNegativeTargeting = async (
 };
 
 exports.createSPCampaigns = async (req, res) => {
+  if (req.user?.isMockUser) {
+    return mockTestingDataService.createMockCampaign(req, res, "SP");
+  }
   try {
     const configId = req?.config?.configId;
     const { campaignName, profileId } = req.body;
@@ -4436,6 +4950,9 @@ exports.createSPCampaigns = async (req, res) => {
 };
 
 exports.addCampaigns = async (req, res) => {
+  if (req.user?.isMockUser) {
+    return mockTestingDataService.createMockCampaign(req, res);
+  }
   try {
     const configId = req?.config?.configId;
     const { profileId, step, campaignId, adGroupId } = req.body;
@@ -4916,6 +5433,9 @@ const AddSBNegativeTargeting = async (
 };
 
 exports.createSBCampaigns = async (req, res) => {
+  if (req.user?.isMockUser) {
+    return mockTestingDataService.createMockCampaign(req, res, "SB");
+  }
   try {
     const configId = req?.config?.configId;
     const { profileId } = req.body;
@@ -5004,6 +5524,9 @@ const handleError = (res, error, label) => {
 };
 
 exports.getBrands = async (req, res) => {
+  if (req.user?.isMockUser) {
+    return mockTestingDataService.getCampaignHelperEntities(req, res, "BRANDS");
+  }
   try {
     const configId = req?.config?.configId;
     const { profileId } = req.body;
@@ -5031,6 +5554,9 @@ exports.getBrands = async (req, res) => {
 };
 
 exports.getPortfolios = async (req, res) => {
+  if (req.user?.isMockUser) {
+    return mockTestingDataService.getCampaignHelperEntities(req, res, "PORTFOLIOS");
+  }
   try {
     const configId = req?.config?.configId;
     const { profileId, ...body } = req.body;
@@ -5058,6 +5584,9 @@ exports.getPortfolios = async (req, res) => {
 };
 
 exports.getStores = async (req, res) => {
+  if (req.user?.isMockUser) {
+    return mockTestingDataService.getCampaignHelperEntities(req, res, "STORES");
+  }
   try {
     const configId = req?.config?.configId;
     const { profileId, ...body } = req.body;
@@ -5085,6 +5614,9 @@ exports.getStores = async (req, res) => {
 };
 
 exports.getStorePages = async (req, res) => {
+  if (req.user?.isMockUser) {
+    return mockTestingDataService.getCampaignHelperEntities(req, res, "STORE_PAGES");
+  }
   try {
     const configId = req?.config?.configId;
     const {
@@ -5128,6 +5660,7 @@ exports.getStorePages = async (req, res) => {
 };
 
 exports.getBrandDetails = async (req, res) => {
+  if (req.user?.isMockUser || req.isMockTestingUser) return mockTestingDataService.getBrandDetails(req, res);
   try {
     const configId = req?.config?.configId;
     const { profileId, ...body } = req.body;
@@ -5184,6 +5717,7 @@ exports.fileUpload = async (req, res) => {
 };
 
 exports.previewSDCreative = async (req, res) => {
+  if (req.user?.isMockUser || req.isMockTestingUser) return mockTestingDataService.previewSDCreative(req, res);
   try {
     const configId = req?.config?.configId;
     const { profileId, campaignId } = req.body;
@@ -5513,25 +6047,18 @@ exports.manualGenerateReport = async (req, res) => {
     const endDate = moment().tz(getProfile.timezone).format("YYYY-MM-DD");
     const checkConfigAds = await getAccessToken(configId);
     if (checkConfigAds && checkConfigAds.adsAccessToken) {
-      const getCronData = await cronJobHistorySchema
-        .findOne({
-          configId: configId,
-          profileId: profileId,
-          cronName: "Campaign Report",
-          status: "PENDING",
-          historyDate: startDate,
-        })
-        .lean();
-      if (!getCronData) {
-        const createCronHistory = new cronJobHistorySchema({
-          configId: configId,
-          profileId: profileId,
-          cronName: "Campaign Report",
-          status: "PENDING",
-          historyDate: startDate,
-        });
-        await createCronHistory.save();
-      }
+      const createCronHistory = new cronJobHistorySchema({
+        configId: configId,
+        profileId: profileId,
+        cronName: "Campaign Report",
+        status: "PENDING",
+        historyDate: startDate,
+        details: {
+          startedAt: new Date().toISOString(),
+          manual: true,
+        },
+      });
+      await createCronHistory.save();
       let responseSPStatus = "PENDING";
       let responseSBStatus = "IN_PROGRESS";
       let responseSDStatus = "IN_PROGRESS";
@@ -5606,20 +6133,12 @@ exports.manualGenerateReport = async (req, res) => {
           }
         }
       }
-      const getUpdateCronData = await cronJobHistorySchema
-        .findOne({
-          configId: configId,
-          profileId: profileId,
-          cronName: "Campaign Report",
-          status: "PENDING",
-          historyDate: startDate,
-        })
-        .lean();
-      if (getUpdateCronData) {
+      if (createCronHistory?._id) {
         await cronJobHistorySchema.findByIdAndUpdate(
-          { _id: getUpdateCronData._id },
+          createCronHistory._id,
           {
             status: "COMPLETED",
+            "details.completedAt": new Date().toISOString(),
           },
           { new: true },
         );
@@ -5645,11 +6164,15 @@ exports.manualGenerateReport = async (req, res) => {
 };
 
 exports.getHistory = async (req, res) => {
+  const isMock = Boolean(req.user?.isMockUser || req.isMockTestingUser || String(req.body?.profileId) === "99999901");
+  if (isMock) return mockTestingDataService.getHistory(req, res);
   try {
     const configId = new mongoose.Types.ObjectId(req?.config?.configId);
     const adType = req.adType;
 
-    let { pageNo = 1, perPage = 10, fromDate, toDate, profileId, type, searchName, targeting, matchType, placement, source, campaignId, fieldName, sortType, changeType, historyScope } = req.body;
+    let { pageNo = 1, perPage = 10, fromDate, toDate, profileId, type, searchName, targeting, matchType, placement, source, campaignId, fieldName, sortType, changeType, historyScope, dateOption, acosLookbackMode = "7", acosLookbackDays = 7, currentAcosFromDate, currentAcosToDate, currentAcosLookbackDays = 7 } = req.body;
+    const compareBids = req.body.oldAcosMode === "bid-to-bid";
+    const isScopedQuery = Boolean(campaignId || targeting || req.body?.targetId);
 
     if (!profileId) {
       return res.status(400).send({
@@ -5707,10 +6230,15 @@ exports.getHistory = async (req, res) => {
     }
 
 
-    if (fromDate && toDate) {
+    // Source/display filters must not hide the authoritative event before its
+    // Amazon echo is deduplicated. Keep an independent identity/ad-product query.
+    const historyIdentityFilter = { ...filter, ...(filter.$and ? { $and: [...filter.$and] } : {}) };
+    const bidHistoryScope = { ...filter, ...(filter.$and ? { $and: [...filter.$and] } : {}) };
+    const isAllDates = String(dateOption).toLowerCase() === "all" || (!fromDate && !toDate);
+    if (!isAllDates && fromDate && toDate) {
       filter.createdAt = {
-        $gte: moment(fromDate).tz(timezone).startOf("day").toDate(),
-        $lte: moment(toDate).tz(timezone).endOf("day").toDate(),
+        $gte: moment.tz(fromDate, timezone).startOf("day").toDate(),
+        $lte: moment.tz(toDate, timezone).endOf("day").toDate(),
       };
     }
 
@@ -5729,7 +6257,7 @@ exports.getHistory = async (req, res) => {
           } else if (lower === "campaign") {
             typeBranchConditions.push(
               { updatedFrom: "Campaign" },
-              { changeType: { $regex: /budget|campaign status|camapign status|^update state/i } }
+              { changeType: { $regex: /budget|campaign.*status|camapign status|^update state/i } }
             );
           } else if (lower === "targeting" || lower === "bid") {
             typeBranchConditions.push(
@@ -5742,7 +6270,7 @@ exports.getHistory = async (req, res) => {
               { updatedFrom: "Placement" }
             );
           } else if (lower === "status" || lower === "state") {
-            typeBranchConditions.push({ changeType: { $regex: /status|state/i } });
+            typeBranchConditions.push({ changeType: { $regex: /status|state|delivery/i } });
           } else {
             typeBranchConditions.push({ updatedFrom: t });
           }
@@ -5770,31 +6298,24 @@ exports.getHistory = async (req, res) => {
           .find({
             configId,
             profileId: !isNaN(numericProfileId) ? numericProfileId : profileId,
-            $and: [
-              {
-                $or: [
-                  { campaign_id: String(campaignId) },
-                  { campaign_id: Number(campaignId) },
-                  { "data.campaign_id": String(campaignId) },
-                  { "data.campaign_id": Number(campaignId) },
-                ],
-              },
-              {
-                $or: [
-                  { dataset_id: "ads-campaign-management-campaigns" },
-                  { "data.dataset_id": "ads-campaign-management-campaigns" },
-                ],
-              },
-            ],
+            campaign_id: { $in: [String(campaignId), Number(campaignId)] },
+            dataset_id: "ads-campaign-management-campaigns",
           })
-          .sort({ last_updated_date_time: 1, createdAt: 1 })
           .lean();
+
+        if (streamDocs && streamDocs.length > 1) {
+          streamDocs.sort((a, b) => {
+            const da = new Date(a.last_updated_date_time || a.creation_date_time || a.createdAt).getTime();
+            const db = new Date(b.last_updated_date_time || b.creation_date_time || b.createdAt).getTime();
+            return da - db;
+          });
+        }
 
         if (streamDocs.length > 1) {
           const placementNames = {
             TOP_OF_SEARCH: "Top of Search",
             REST_OF_SEARCH: "Rest of Search",
-            PRODUCT_PAGE: "Product pages",
+            PRODUCT_PAGE: "Product Pages",
           };
 
           const existingHistory = await campaignChangeHistorySchema.find({
@@ -5920,10 +6441,58 @@ exports.getHistory = async (req, res) => {
       filter.targeting = { $regex: new RegExp(`^${escapeRegex(`${targeting}`.trim())}$`, "i") };
     }
 
-    if (matchType && `${matchType}`.trim()) {
-      const escapeRegex = (s) => (RegExp.escape ? RegExp.escape(s) : s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-      const cleanMatch = String(matchType).toLowerCase().replace(/^(keyword|automatic|targeting)\s*[-:]\s*/i, "").trim();
-      filter.matchType = { $regex: new RegExp(escapeRegex(cleanMatch), "i") };
+    if (req.body?.targetId) {
+      const requestedTargetId = String(req.body.targetId);
+      const targetIdentity = {
+        $or: [
+          { targetId: { $in: [requestedTargetId, requestedTargetId.replace(/^[TK]-/, "")] } },
+          ...(filter.targeting ? [{
+            $and: [
+              { $or: [{ targetId: { $exists: false } }, { targetId: null }, { targetId: "" }] },
+              { targeting: filter.targeting },
+            ],
+          }] : []),
+        ]
+      };
+      (filter.$and ||= []).push(targetIdentity);
+      (historyIdentityFilter.$and ||= []).push(targetIdentity);
+    }
+
+    const isAutoTargeting =
+      ["close-match", "loose-match", "substitutes", "complements", "similar-product", "(_targeting_auto_)"].includes(String(targeting || "").toLowerCase().trim()) ||
+      String(matchType || "").toUpperCase().includes("PREDEFINED") ||
+      String(matchType || "").toUpperCase().startsWith("AUTOMATIC");
+
+    const isExpressionTargeting =
+      !isAutoTargeting && (
+        String(matchType || "").toUpperCase().includes("EXPRESSION") ||
+        String(matchType || "").toLowerCase().includes("group") ||
+        String(matchType || "").toLowerCase().includes("product target") ||
+        /^(keyword-group|asin|asin-expanded|category)=/i.test(String(targeting || "").trim())
+      );
+
+    if (!isAutoTargeting && matchType && `${matchType}`.trim()) {
+      if (isExpressionTargeting) {
+        // If specific targetId or targeting is provided, identity is already pinned; do not restrict by matchType
+        // because history records for expressions can have matchType: "Keyword - group", "Product target - Exact", null, etc.
+        if (!req.body?.targetId && !(targeting && `${targeting}`.trim())) {
+          const matchTypeCondition = {
+            $or: [
+              { matchType: { $regex: /expression|group|product target/i } },
+              { targeting: { $regex: /^(keyword-group|asin|asin-expanded|category)=/i } },
+            ],
+          };
+          (filter.$and ||= []).push(matchTypeCondition);
+        }
+      } else {
+        const escapeRegex = (s) => s.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&");
+        const cleanMatch = String(matchType).toLowerCase().replace(/^(keyword|automatic|targeting)\s*[-_:]\s*/i, "").trim();
+        const matchRegex = new RegExp(`(^|\\b|_|-)${escapeRegex(cleanMatch)}(\\b|_|-|$)`, "i");
+        const matchTypeCondition = {
+          matchType: { $regex: matchRegex },
+        };
+        (filter.$and ||= []).push(matchTypeCondition);
+      }
     }
 
     if (placement && `${placement}`.trim()) {
@@ -6039,52 +6608,69 @@ exports.getHistory = async (req, res) => {
     }
 
     // History Scope Classification Filter (Dayparting / Recommendation / Other / All)
-    if (historyScope && historyScope !== "all") {
-      const scope = String(historyScope).toLowerCase();
-      if (scope === "dayparting") {
-        const daypartingConditions = [
-          { source: "DAYPARTING" },
-          { changeType: { $regex: /dayparting/i } },
-        ];
-        if (filter.$and) {
-          filter.$and.push({ $or: daypartingConditions });
-        } else {
-          filter.$and = [{ $or: daypartingConditions }];
+    if (historyScope && !isScopedQuery) {
+      const rawScopes = Array.isArray(historyScope) ? historyScope : [historyScope];
+      const scopes = rawScopes.map((s) => String(s).toLowerCase().trim()).filter(Boolean);
+      const isAll = scopes.includes("all") || (scopes.includes("dayparting") && scopes.includes("recommendation") && (scopes.includes("other") || scopes.includes("rule")));
+
+      if (!isAll && scopes.length > 0) {
+        const combinedScopeOr = [];
+
+        if (scopes.includes("dayparting")) {
+          combinedScopeOr.push(
+            { source: "DAYPARTING" },
+            { changeType: { $regex: /dayparting/i } }
+          );
         }
-      } else if (scope === "recommendation") {
-        const recoConditions = [
-          { source: "RECOMMENDATION" },
-          {
-            changeType: {
-              $regex: /^Update (Targeting Bid|Camapign Budget|Campaign Budget|Placement Bid|Product pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Camapign Status|Campaign Status)$|^Add (Target|Negative Target)$/i,
-            },
-          },
-        ];
-        if (filter.$and) {
-          filter.$and.push({ $or: recoConditions });
-        } else {
-          filter.$and = [{ $or: recoConditions }];
+
+        if (scopes.includes("recommendation")) {
+          combinedScopeOr.push(
+            { source: "RECOMMENDATION" },
+            {
+              $and: [
+                { source: { $nin: ["AMAZON_SQS", "AMAZON_API", "DAYPARTING"] } },
+                { updatedFrom: { $ne: "Amazon Stream" } },
+                {
+                  changeType: {
+                    $regex: /^Update (Targeting Bid|Target Bid|Camapign Budget|Campaign Budget|Placement Bid|Product Pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Target Status|Camapign Status|Campaign Status)$|^Add (Target|Negative Target)$|^Revert/i,
+                  },
+                },
+              ],
+            }
+          );
         }
-      } else if (scope === "other" || scope === "rule") {
-        // Other History / Rule History: normal rule changes + manual changes, strictly EXCLUDING Dayparting & Recommendation
-        const otherConditions = [
-          { source: { $nin: ["DAYPARTING", "RECOMMENDATION"] } },
-          { changeType: { $not: /dayparting/i } },
-          {
-            changeType: {
-              $not: /^Update (Targeting Bid|Camapign Budget|Campaign Budget|Placement Bid|Product pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Camapign Status|Campaign Status)$|^Add (Target|Negative Target)$/i,
-            },
-          },
-        ];
-        if (filter.$and) {
-          filter.$and.push(...otherConditions);
-        } else {
-          filter.$and = [...otherConditions];
+
+        if (scopes.includes("other") || scopes.includes("rule")) {
+          combinedScopeOr.push({
+            $and: [
+              { source: { $nin: ["DAYPARTING", "RECOMMENDATION"] } },
+              { changeType: { $not: /dayparting/i } },
+              {
+                $or: [
+                  { source: { $in: ["AMAZON_SQS", "AMAZON_API"] } },
+                  { updatedFrom: "Amazon Stream" },
+                  {
+                    changeType: {
+                      $not: /^Update (Targeting Bid|Target Bid|Camapign Budget|Campaign Budget|Placement Bid|Product Pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Target Status|Camapign Status|Campaign Status)$|^Add (Target|Negative Target)$/i,
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        }
+
+        if (combinedScopeOr.length > 0) {
+          if (filter.$and) {
+            filter.$and.push({ $or: combinedScopeOr });
+          } else {
+            filter.$and = [{ $or: combinedScopeOr }];
+          }
         }
       }
     }
 
-    if (source && (Array.isArray(source) ? source.length > 0 : Boolean(source)) && source !== "All") {
+    if (!isScopedQuery && source && (Array.isArray(source) ? source.length > 0 : Boolean(source)) && source !== "All") {
       const sources = Array.isArray(source) ? source : [source];
       const sourceConditions = [];
 
@@ -6105,8 +6691,10 @@ exports.getHistory = async (req, res) => {
         sourceConditions.push(
           { source: "RECOMMENDATION" },
           {
+            source: { $nin: ["AMAZON_SQS", "AMAZON_API", "DAYPARTING"] },
+            updatedFrom: { $ne: "Amazon Stream" },
             changeType: {
-              $regex: /^Update (Targeting Bid|Camapign Budget|Campaign Budget|Placement Bid|Product pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Camapign Status|Campaign Status)$|^Add (Target|Negative Target)$/i,
+              $regex: /^Update (Targeting Bid|Target Bid|Camapign Budget|Campaign Budget|Placement Bid|Product Pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Target Status|Camapign Status|Campaign Status)$|^Add (Target|Negative Target)$/i,
             },
           }
         );
@@ -6128,7 +6716,7 @@ exports.getHistory = async (req, res) => {
             source: { $nin: ["DAYPARTING", "RECOMMENDATION", "AMAZON_SQS", "AMAZON_API"] },
             updatedFrom: { $ne: "Amazon Stream" },
             changeType: {
-              $not: /dayparting|rule|cron|^Update (Targeting Bid|Camapign Budget|Campaign Budget|Placement Bid|Product pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Camapign Status|Campaign Status)$|^Add (Target|Negative Target)$/i,
+              $not: /dayparting|rule|cron|^Update (Targeting Bid|Target Bid|Camapign Budget|Campaign Budget|Placement Bid|Product Pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Target Status|Camapign Status|Campaign Status)$|^Add (Target|Negative Target)$/i,
             },
           }
         );
@@ -6172,7 +6760,7 @@ exports.getHistory = async (req, res) => {
                 {
                   $regexMatch: {
                     input: { $ifNull: ["$changeType", ""] },
-                    regex: "^Update (Targeting Bid|Camapign Budget|Campaign Budget|Placement Bid|Product pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Camapign Status|Campaign Status)$",
+                    regex: "^Update (Targeting Bid|Target Bid|Camapign Budget|Campaign Budget|Placement Bid|Product Pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Target Status|Camapign Status|Campaign Status)$",
                     options: "i",
                   },
                 },
@@ -6208,7 +6796,7 @@ exports.getHistory = async (req, res) => {
     const hourlyRuleSetLower = new Set(hourlyRuleNames.map((n) => n.toLowerCase()));
 
     const computeTriggerSource = (row) => {
-      const source = row.source;
+      const source = String(row.source || "").toUpperCase();
       const changeType = row.changeType || "";
       const updatedFrom = row.updatedFrom;
 
@@ -6220,9 +6808,11 @@ exports.getHistory = async (req, res) => {
         }
       }
       if (source === "AMAZON_SQS" || source === "AMAZON_API" || updatedFrom === "Amazon Stream") return "Amazon API";
+      if (source === "RULE") return "Rule";
+      if (source === "MANUAL") return "Manual";
       if (
         source === "RECOMMENDATION" ||
-        /^Update (Targeting Bid|Camapign Budget|Campaign Budget|Placement Bid|Product pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Camapign Status|Campaign Status)$|^Add (Target|Negative Target)$/i.test(
+        /^Update (Targeting Bid|Target Bid|Camapign Budget|Campaign Budget|Placement Bid|Product Pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Target Status|Camapign Status|Campaign Status)$|^Add (Target|Negative Target)$|^Revert/i.test(
           changeType
         )
       ) {
@@ -6232,24 +6822,249 @@ exports.getHistory = async (req, res) => {
       return "Manual";
     };
 
-    if (!isSortOnJoinedField) {
-      const [count, rawDocs] = await Promise.all([
-        campaignChangeHistorySchema.countDocuments(filter),
-        campaignChangeHistorySchema
-          .find(filter)
-          .sort({ [sortField]: sortOrder })
-          .skip(skipCount)
-          .limit(limitCount)
-          .lean(),
-      ]);
+    const normalizeVal = (v) => {
+      if (v === null || v === undefined) return "";
+      const s = String(v).trim().replace(/[$%,]/g, "");
+      const num = Number(s);
+      return !isNaN(num) && s !== "" ? num.toFixed(2) : String(v).trim().toLowerCase();
+    };
 
-      totalRecords = count || 0;
+    const normalizeChangeType = (ct) => {
+      if (!ct) return "";
+      const s = String(ct).toLowerCase().trim();
+      if ((s.includes("targeting") || s.includes("target")) && (s.includes("bid") || s.includes("adjust"))) return "targeting_bid";
+      if ((s.includes("targeting") || s.includes("target")) && s.includes("status")) return "targeting_status";
+      if (s.includes("campaign") && s.includes("budget") && s.includes("status")) return "campaign_budget_status";
+      if (s.includes("campaign") && s.includes("delivery") && s.includes("status")) return "campaign_delivery_status";
+      if (s.includes("budget")) return "budget";
+      if (s.includes("placement")) return "placement";
+      if (s.includes("status") || s.includes("state")) return "status";
+      return s;
+    };
+
+    const getSourcePriority = (doc) => {
+      const classifiedSource = computeTriggerSource(doc);
+      if (classifiedSource === "Recommendation") return 5;
+      if (classifiedSource === "Dayparting") return 4;
+      if (classifiedSource === "Rule") return 3;
+      const src = String(doc.source || doc.triggerSource || doc.updatedFrom || "").toUpperCase();
+      if (src.includes("RECOMMENDATION")) return 5;
+      if (src.includes("DAYPARTING")) return 4;
+      if (src.includes("RULE")) return 3;
+      if (src.includes("MANUAL") || doc.userId || doc.updatedBy) return 2;
+      return 1;
+    };
+
+    const deduplicateHistoryDocs = (docs) => {
+      if (!Array.isArray(docs) || docs.length <= 1) return docs || [];
+      // History API and SQS describe the same transition with slightly different
+      // source timestamps. Pair only these two sources, once per observation.
+      // Keep the API's timestamp, same-source repeats, and any intervening reversal.
+      const suppressed = new Set();
+      const statusBuckets = new Map();
+      for (const row of docs) {
+        if (!row.statusHistoryEvent) continue;
+        const src = String(row.source || "").toUpperCase();
+        if (!["AMAZON_API", "AMAZON_SQS"].includes(src)) continue;
+        const key = JSON.stringify([String(row.configId), String(row.profileId), String(row.changeLevel), row.type || "SP", normalizeChangeType(row.changeType)]);
+        const bucket = statusBuckets.get(key) || [];
+        bucket.push(row); statusBuckets.set(key, bucket);
+      }
+      for (const bucket of statusBuckets.values()) {
+        const streams = bucket.filter(row => row.source === "AMAZON_SQS");
+        const sameTransition = (a, b) => normalizeVal(a.oldValue) === normalizeVal(b.oldValue) && normalizeVal(a.newValue) === normalizeVal(b.newValue);
+        const time = row => +new Date(row.createdAt);
+        for (const api of bucket.filter(row => row.source === "AMAZON_API").sort((a, b) => time(a) - time(b))) {
+          const stream = streams.filter(row => !suppressed.has(row) && sameTransition(api, row)
+            && Number.isFinite(time(api)) && Number.isFinite(time(row)) && Math.abs(time(api) - time(row)) <= 5000
+            && !bucket.some(other => other !== api && other !== row && !sameTransition(api, other)
+              && time(other) >= Math.min(time(api), time(row)) && time(other) <= Math.max(time(api), time(row))))
+            .sort((a, b) => Math.abs(time(api) - time(a)) - Math.abs(time(api) - time(b)))[0];
+          if (stream) suppressed.add(stream);
+        }
+      }
+      const deduped = [];
+      const candidateIndices = new Map();
+      const candidateSources = new Map();
+      const transitionBuckets = new Map();
+      for (const row of docs) {
+        const key = JSON.stringify([String(row.changeLevel || row.campaignId || ""), normalizeChangeType(row.changeType)]);
+        const bucket = transitionBuckets.get(key) || [];
+        bucket.push(row);
+        transitionBuckets.set(key, bucket);
+      }
+      for (const bucket of transitionBuckets.values()) bucket.sort((a, b) => +new Date(a.createdAt) - +new Date(b.createdAt));
+      for (const doc of docs) {
+        if (suppressed.has(doc)) continue;
+        const cId = String(doc.changeLevel || doc.campaignId || "");
+        const tId = doc.targetId ? String(doc.targetId).replace(/^[TK]-/, "").trim() : "";
+        const target = doc.targeting ? String(doc.targeting).toLowerCase().trim() : "";
+        const cType = normalizeChangeType(doc.changeType);
+        const oldV = normalizeVal(doc.oldValue);
+        const newV = normalizeVal(doc.newValue);
+
+        const changeKey = JSON.stringify([cId, cType, oldV, newV]);
+        const candidates = candidateIndices.get(changeKey) || [];
+        const existingIdx = candidates.find((index) => {
+          const ex = deduped[index];
+          const exCId = String(ex.changeLevel || ex.campaignId || "");
+          const exTId = ex.targetId ? String(ex.targetId).replace(/^[TK]-/, "").trim() : "";
+          const exTarget = ex.targeting ? String(ex.targeting).toLowerCase().trim() : "";
+          const exCType = normalizeChangeType(ex.changeType);
+          const exOldV = normalizeVal(ex.oldValue);
+          const exNewV = normalizeVal(ex.newValue);
+
+          const sameCamp = exCId === cId;
+          const sameTarget =
+            tId && exTId ? tId === exTId :
+              (target && exTarget && target === exTarget) ||
+              (!target && !exTarget && !tId && !exTId);
+          const sameAdGroup = !doc.adGroupId || !ex.adGroupId || String(doc.adGroupId) === String(ex.adGroupId);
+          const sameAdType = !doc.type || !ex.type || String(doc.type).toUpperCase() === String(ex.type).toUpperCase();
+          const sameType = exCType === cType && (cType !== "placement" ||
+            placementKey(doc.placement || doc.changeType) === placementKey(ex.placement || ex.changeType));
+          if ((doc.statusHistoryEvent || ex.statusHistoryEvent) && +new Date(doc.createdAt) !== +new Date(ex.createdAt)) return false;
+          const sameChange = exOldV === oldV && exNewV === newV;
+
+          if (!sameCamp || !sameTarget || !sameAdGroup || !sameAdType || !sameType || !sameChange) return false;
+
+          const t1 = new Date(ex.createdAt || 0).getTime();
+          const t2 = new Date(doc.createdAt || 0).getTime();
+          if (!isNaN(t1) && !isNaN(t2)) {
+            // Stream echoes can arrive seconds after their authoritative audit.
+            // Separate observations are never inferred to be duplicates by value alone.
+            if (Math.abs(t1 - t2) > 60 * 1000) return false;
+            if (candidateSources.get(index).has(computeTriggerSource(doc))
+              && (!ex._id || !doc._id || String(ex._id) !== String(doc._id))) return false;
+            const bucket = transitionBuckets.get(JSON.stringify([cId, cType]));
+            const from = Math.min(t1, t2);
+            const to = Math.max(t1, t2);
+            let left = 0;
+            let right = bucket.length;
+            while (left < right) {
+              const mid = Math.floor((left + right) / 2);
+              if (+new Date(bucket[mid].createdAt) <= from) left = mid + 1;
+              else right = mid;
+            }
+            for (let i = left; i < bucket.length && +new Date(bucket[i].createdAt) < to; i++) {
+              const other = bucket[i];
+              const otherTId = other.targetId ? String(other.targetId).replace(/^[TK]-/, "").trim() : "";
+              const otherTarget = other.targeting ? String(other.targeting).toLowerCase().trim() : "";
+              const sameEntity = tId && otherTId ? tId === otherTId :
+                (target && otherTarget && target === otherTarget) || (!target && !otherTarget && !tId && !otherTId);
+              if (sameEntity && (!doc.adGroupId || !other.adGroupId || String(doc.adGroupId) === String(other.adGroupId))
+                && (!doc.type || !other.type || String(doc.type).toUpperCase() === String(other.type).toUpperCase())
+                && (cType !== "placement" || placementKey(doc.placement || doc.changeType) === placementKey(other.placement || other.changeType))
+                && (normalizeVal(other.oldValue) !== oldV || normalizeVal(other.newValue) !== newV)) return false;
+            }
+            return true;
+          }
+          return false;
+        }) ?? -1;
+
+        if (existingIdx >= 0) {
+          candidateSources.get(existingIdx).add(computeTriggerSource(doc));
+          if (getSourcePriority(doc) > getSourcePriority(deduped[existingIdx])) {
+            deduped[existingIdx] = doc;
+          }
+        } else {
+          candidates.push(deduped.length);
+          candidateIndices.set(changeKey, candidates);
+          candidateSources.set(deduped.length, new Set([computeTriggerSource(doc)]));
+          deduped.push(doc);
+        }
+      }
+      return deduped;
+    };
+
+    // Scope and source use the same classifier as the response labels, making
+    // the three scope sets disjoint even for legacy rows without a source tag.
+    const requestedScopes = (Array.isArray(historyScope) ? historyScope : [historyScope])
+      .filter(Boolean).map(value => String(value).trim().toLowerCase()).map(value => value === "rule" ? "other" : value);
+    const selectedScopes = requestedScopes.filter(value => ["recommendation", "dayparting", "other"].includes(value));
+    const requestedSources = (Array.isArray(source) ? source : [source]).filter(Boolean)
+      .map(value => String(value).trim().toLowerCase()).map(value => value === "amazon sqs" ? "amazon api" : value);
+    const selectedSources = requestedSources.filter(value => ["recommendation", "dayparting", "amazon api", "rule", "manual"].includes(value));
+    const matchesHistoryDisplayFilters = row => {
+      const label = computeTriggerSource(row).toLowerCase();
+      const scope = label === "recommendation" || label === "dayparting" ? label : "other";
+      return (requestedScopes.includes("all") || !selectedScopes.length || selectedScopes.includes(scope))
+        && (requestedSources.includes("all") || !selectedSources.length || selectedSources.includes(label));
+    };
+    if (filter.changeLevel) historyIdentityFilter.changeLevel = filter.changeLevel;
+    if (filter.targeting) historyIdentityFilter.targeting = filter.targeting;
+
+    const sortHistoryRows = (rows) => rows.sort((a, b) => {
+      const value = (row) => sortField.split(".").reduce((obj, key) => obj?.[key], row);
+      const av = value(a), bv = value(b);
+      const result = av == null ? (bv == null ? 0 : -1) : bv == null ? 1 : av < bv ? -1 : av > bv ? 1 : 0;
+      return sortOrder * (result || String(a._id).localeCompare(String(b._id)));
+    });
+
+    {
+      // Canonicalize the complete result before count/sort/pagination on both
+      // the profile History page and campaign-specific history.
+      const identityQuery = { ...historyIdentityFilter };
+      if (!isScopedQuery && filter.createdAt) identityQuery.createdAt = {
+        $gte: new Date(+filter.createdAt.$gte - 86400000),
+        $lte: new Date(+filter.createdAt.$lte + 86400000),
+      };
+      const rawDocs = await campaignChangeHistorySchema.find(identityQuery).sort({ createdAt: -1 }).lean();
+
+      let streamTargetingDocs = [];
+      if (targeting || req.body?.targetId) {
+        try {
+          const reqTargetId = req.body?.targetId;
+          const escapeRegex = (s) => s.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&");
+          const streamFilter = {
+            configId,
+            ...(numericProfileId ? { profileId: numericProfileId } : {}),
+            ...(campaignId ? { campaignId: { $in: [String(campaignId), Number(campaignId)].filter((x) => !isNaN(x) || x) } } : {}),
+            ...(reqTargetId ? { targetId: { $in: [String(reqTargetId), String(reqTargetId).replace(/^[TK]-/, "")] } } : {}),
+            ...(targeting ? { targeting: { $regex: new RegExp(`^${escapeRegex(`${targeting}`.trim())}$`, "i") } } : {}),
+          };
+          const rawStream = await targetingHistorySchema
+            .find(streamFilter)
+            .sort({ last_updated_date_time: -1, createdAt: -1 })
+            .lean();
+          // Merge identity-matched events first; filter only their canonical rows.
+          streamTargetingDocs = (rawStream || []).map((sd) => ({
+            _id: sd._id,
+            configId: sd.configId,
+            profileId: sd.profileId,
+            // Match the numeric campaign-change schema before applying its filters.
+            changeLevel: Number(sd.campaignId),
+            adGroupId: sd.adGroupId,
+            targetId: sd.targetId,
+            targeting: sd.targeting,
+            matchType: sd.match_type || sd.matchType || (isAutoTargeting ? "Auto" : ""),
+            changeType: "Update Targeting Bid",
+            oldValue: sd.oldBid !== null && sd.oldBid !== undefined ? String(sd.oldBid) : "—",
+            newValue: String(sd.bid ?? 0),
+            updatedFrom: "Amazon Stream",
+            source: sd.source || "AMAZON_SQS",
+            createdAt: new Date(sd.last_updated_date_time || sd.creation_date_time || sd.createdAt),
+            type: adType || "SP",
+          })).filter(sift(historyIdentityFilter));
+        } catch (stErr) {
+          // ignore
+        }
+      }
+
+      let allRawDocs = [...(rawDocs || []), ...streamTargetingDocs].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+      // Align legacy hourly-rule sources before choosing the authoritative row.
+      allRawDocs = allRawDocs.map(row => computeTriggerSource(row) === "Dayparting" ? { ...row, source: "DAYPARTING" } : row);
+      const canonicalDocs = deduplicateHistoryDocs(allRawDocs);
+      const dedupedDocs = sortHistoryRows(canonicalDocs.filter(sift(filter)).filter(matchesHistoryDisplayFilters));
+
+      totalRecords = dedupedDocs.length;
+      const effectiveDocs = isSortOnJoinedField ? dedupedDocs : dedupedDocs.slice(skipCount, skipCount + limitCount);
 
       const uniqueCampaignKeys = [];
       const uniqueAdGroupKeys = [];
       const uniqueUserIds = [];
 
-      for (const d of rawDocs) {
+      for (const d of effectiveDocs) {
         if (d.changeLevel != null && d.changeLevel !== "") {
           const num = Number(d.changeLevel);
           if (!isNaN(num)) {
@@ -6276,7 +7091,7 @@ exports.getHistory = async (req, res) => {
       // Collect targetings and targetIds where matchType is missing
       const uniqueTargetTexts = [];
       const uniqueTargetIds = [];
-      for (const d of rawDocs) {
+      for (const d of effectiveDocs) {
         if (d.targeting && !d.matchType) {
           uniqueTargetTexts.push(d.targeting);
           if (d.targetId) uniqueTargetIds.push(d.targetId);
@@ -6298,48 +7113,54 @@ exports.getHistory = async (req, res) => {
       if (cleanTargetIds.length) targetOrClauses.push({ targetId: { $in: cleanTargetIds } });
       if (cleanTargetTexts.length) targetOrClauses.push({ targeting: { $in: cleanTargetTexts } });
 
+      const targetFilter = {
+        configId,
+        profileId: queryProfileId,
+        ...(cleanCampaignKeys.length ? { campaignId: { $in: cleanCampaignKeys } } : {}),
+        $or: targetOrClauses,
+      };
+
       const [campaignDocs, adGroupDocs, userDocs, targetDocs] = await Promise.all([
         cleanCampaignKeys.length
           ? mongoose.connection
-              .collection(campaignCollection)
-              .find({
-                configId,
-                profileId: queryProfileId,
-                campaignId: { $in: cleanCampaignKeys },
-              })
-              .project({ campaignId: 1, name: 1, status: 1, type: 1, reportDate: 1, createdAt: 1 })
-              .sort({ reportDate: -1, createdAt: -1 })
-              .toArray()
+            .collection(campaignCollection)
+            .find({
+              configId,
+              profileId: queryProfileId,
+              campaignId: { $in: cleanCampaignKeys },
+            })
+            .project({ campaignId: 1, name: 1, status: 1, type: 1, reportDate: 1, createdAt: 1 })
+            .sort({ reportDate: -1, createdAt: -1 })
+            .limit(cleanCampaignKeys.length * 5)
+            .toArray()
           : [],
         cleanAdGroupKeys.length
           ? mongoose.connection
-              .collection(adGroupCollection)
-              .find({
-                configId,
-                profileId: queryProfileId,
-                adGroupId: { $in: cleanAdGroupKeys },
-              })
-              .project({ adGroupId: 1, name: 1, reportDate: 1, createdAt: 1 })
-              .sort({ reportDate: -1, createdAt: -1 })
-              .toArray()
+            .collection(adGroupCollection)
+            .find({
+              configId,
+              profileId: queryProfileId,
+              adGroupId: { $in: cleanAdGroupKeys },
+            })
+            .project({ adGroupId: 1, name: 1, reportDate: 1, createdAt: 1 })
+            .sort({ reportDate: -1, createdAt: -1 })
+            .limit(cleanAdGroupKeys.length * 5)
+            .toArray()
           : [],
         cleanUserIds.length
           ? mongoose.connection
-              .collection("users")
-              .find({ _id: { $in: cleanUserIds } })
-              .project({ email: 1 })
-              .toArray()
+            .collection("users")
+            .find({ _id: { $in: cleanUserIds } })
+            .project({ email: 1 })
+            .toArray()
           : [],
         targetOrClauses.length
           ? mongoose.connection
-              .collection(targetingCollection)
-              .find({
-                configId,
-                profileId: queryProfileId,
-                $or: targetOrClauses,
-              })
-              .project({ targetId: 1, targeting: 1, matchType: 1, keywordType: 1 })
-              .toArray()
+            .collection(targetingCollection)
+            .find(targetFilter)
+            .project({ targetId: 1, targeting: 1, matchType: 1, keywordType: 1, adGroupId: 1, campaignId: 1 })
+            .limit((cleanTargetIds.length + cleanTargetTexts.length) * 5)
+            .toArray()
           : [],
       ]);
 
@@ -6352,11 +7173,23 @@ exports.getHistory = async (req, res) => {
       }
 
       const agMap = new Map();
+      const campAdGroupsMap = new Map();
       for (const a of adGroupDocs) {
         if (!agMap.has(a.adGroupId)) agMap.set(a.adGroupId, a);
         if (!agMap.has(String(a.adGroupId))) agMap.set(String(a.adGroupId), a);
         const n = Number(a.adGroupId);
         if (!isNaN(n) && !agMap.has(n)) agMap.set(n, a);
+
+        if (a.campaignId != null) {
+          const cidStr = String(a.campaignId);
+          if (!campAdGroupsMap.has(cidStr)) {
+            campAdGroupsMap.set(cidStr, []);
+          }
+          const list = campAdGroupsMap.get(cidStr);
+          if (!list.some((existing) => String(existing.adGroupId) === String(a.adGroupId))) {
+            list.push(a);
+          }
+        }
       }
 
       const userMap = new Map();
@@ -6365,16 +7198,25 @@ exports.getHistory = async (req, res) => {
       }
 
       const targetMap = new Map();
+      const targetAdGroupMap = new Map();
       for (const t of targetDocs) {
         const m = t.matchType || t.keywordType;
         if (m) {
           if (t.targetId && !targetMap.has(t.targetId)) targetMap.set(t.targetId, m);
           if (t.targeting && !targetMap.has(t.targeting)) targetMap.set(t.targeting, m);
         }
+        if (t.adGroupId) {
+          if (t.targetId && !targetAdGroupMap.has(String(t.targetId))) targetAdGroupMap.set(String(t.targetId), t.adGroupId);
+          if (t.targeting) {
+            const key = `${t.campaignId}_${t.targeting}`;
+            if (!targetAdGroupMap.has(key)) targetAdGroupMap.set(key, t.adGroupId);
+            if (!targetAdGroupMap.has(t.targeting)) targetAdGroupMap.set(t.targeting, t.adGroupId);
+          }
+        }
       }
 
       // Check fallback targeting collections if some targets were not found
-      const stillMissingTexts = cleanTargetTexts.filter((txt) => !targetMap.has(txt));
+      const stillMissingTexts = cleanTargetTexts.filter((txt) => !targetMap.has(txt) || !targetAdGroupMap.has(txt));
       if (stillMissingTexts.length > 0) {
         try {
           const fallbackCols = ["sbtargetings", "sdtargetings", "targetings"].filter(
@@ -6386,14 +7228,24 @@ exports.getHistory = async (req, res) => {
               .find({
                 configId,
                 profileId: queryProfileId,
+                ...(cleanCampaignKeys.length ? { campaignId: { $in: cleanCampaignKeys } } : {}),
                 targeting: { $in: stillMissingTexts },
               })
-              .project({ targetId: 1, targeting: 1, matchType: 1, keywordType: 1 })
+              .project({ targetId: 1, targeting: 1, matchType: 1, keywordType: 1, adGroupId: 1, campaignId: 1 })
+              .limit(stillMissingTexts.length * 5)
               .toArray();
             for (const fb of fbDocs) {
               const m = fb.matchType || fb.keywordType;
               if (m && fb.targeting && !targetMap.has(fb.targeting)) {
                 targetMap.set(fb.targeting, m);
+              }
+              if (fb.adGroupId) {
+                if (fb.targetId && !targetAdGroupMap.has(String(fb.targetId))) targetAdGroupMap.set(String(fb.targetId), fb.adGroupId);
+                if (fb.targeting) {
+                  const key = `${fb.campaignId}_${fb.targeting}`;
+                  if (!targetAdGroupMap.has(key)) targetAdGroupMap.set(key, fb.adGroupId);
+                  if (!targetAdGroupMap.has(fb.targeting)) targetAdGroupMap.set(fb.targeting, fb.adGroupId);
+                }
               }
             }
           }
@@ -6402,7 +7254,7 @@ exports.getHistory = async (req, res) => {
         }
       }
 
-      data = rawDocs.map((row) => {
+      data = effectiveDocs.map((row) => {
         const camp = campMap.get(row.changeLevel) || (!isNaN(Number(row.changeLevel)) ? campMap.get(Number(row.changeLevel)) : null) || null;
         const ag = row.adGroupId ? (agMap.get(row.adGroupId) || (!isNaN(Number(row.adGroupId)) ? agMap.get(Number(row.adGroupId)) : null) || null) : null;
         const updatedEmail = row.userId ? userMap.get(String(row.userId)) || null : null;
@@ -6417,95 +7269,275 @@ exports.getHistory = async (req, res) => {
           updatedBy: updatedEmail,
         };
       });
-    } else {
-      const queryProfileId = !isNaN(numericProfileId) ? numericProfileId : profileId;
-      const pipeline = [
-        { $match: filter },
-        {
-          $lookup: {
-            from: AD_TYPE_COLLECTIONS?.[adType]?.["campaign"] || "campaigns",
-            let: { campaignKey: "$changeLevel", cfg: "$configId", pid: "$profileId" },
-            pipeline: [
-              {
-                $match: {
-                  $expr: {
-                    $and: [
-                      { $eq: ["$configId", "$$cfg"] },
-                      { $eq: ["$profileId", "$$pid"] },
-                      { $eq: ["$campaignId", "$$campaignKey"] },
-                    ],
-                  },
-                },
-              },
-              { $sort: { reportDate: -1, createdAt: -1 } },
-              { $limit: 1 },
-            ],
-            as: "campaignDetails",
-          },
-        },
-        {
-          $lookup: {
-            from: AD_TYPE_COLLECTIONS?.[adType]?.["adGroup"] || "ad_groups",
-            let: { agKey: "$adGroupId", cfg: "$configId", pid: "$profileId" },
-            pipeline: [
-              {
-                $match: {
-                  $expr: {
-                    $and: [
-                      { $ne: ["$$agKey", null] },
-                      { $eq: ["$configId", "$$cfg"] },
-                      { $eq: ["$profileId", "$$pid"] },
-                      { $eq: ["$adGroupId", "$$agKey"] },
-                    ],
-                  },
-                },
-              },
-              { $sort: { reportDate: -1, createdAt: -1 } },
-              { $limit: 1 },
-              { $project: { _id: 0, name: 1, adGroupId: 1 } },
-            ],
-            as: "adGroupDetails",
-          },
-        },
-        {
-          $addFields: {
-            campaignDetails: { $arrayElemAt: ["$campaignDetails", 0] },
-            adGroupDetails: { $arrayElemAt: ["$adGroupDetails", 0] },
-            triggerSource: triggerSourceSwitch,
-          },
-        },
-        {
-          $lookup: {
-            from: "users",
-            let: { uid: "$userId" },
-            pipeline: [
-              { $match: { $expr: { $eq: ["$_id", "$$uid"] } } },
-              { $project: { _id: 0, email: 1 } },
-            ],
-            as: "user",
-          },
-        },
-        { $addFields: { updatedBy: { $arrayElemAt: ["$user.email", 0] } } },
-        { $sort: { [sortField]: sortOrder } },
-        { $skip: skipCount },
-        { $limit: limitCount },
-      ];
+      if (isSortOnJoinedField) data = sortHistoryRows(data).slice(skipCount, skipCount + limitCount);
+    }
 
-      const [count, aggData] = await Promise.all([
-        campaignChangeHistorySchema.countDocuments(filter),
-        campaignChangeHistorySchema.aggregate(pipeline),
-      ]);
-      totalRecords = count || 0;
-      data = aggData || [];
+    // Calculate Old ACOS and Current ACOS for data items
+    let normalizedDailyStats = [];
+    try {
+      const queryProfileId = !isNaN(numericProfileId) ? numericProfileId : profileId;
+      const lookbackNum = Number(acosLookbackDays) > 0 ? Number(acosLookbackDays) : 7;
+      const currLookbackNum = Number(currentAcosLookbackDays) > 0 ? Number(currentAcosLookbackDays) : 7;
+      const todayStr = moment().tz(timezone).format("YYYY-MM-DD");
+
+      let currStartDate = currentAcosFromDate
+        ? moment(currentAcosFromDate).format("YYYY-MM-DD")
+        : fromDate
+          ? moment(fromDate).format("YYYY-MM-DD")
+          : moment(todayStr).subtract(currLookbackNum, "days").format("YYYY-MM-DD");
+      let currEndDate = currentAcosToDate
+        ? moment(currentAcosToDate).format("YYYY-MM-DD")
+        : toDate
+          ? moment(toDate).format("YYYY-MM-DD")
+          : todayStr;
+
+      if (moment(currStartDate).isAfter(moment(currEndDate))) {
+        const tmp = currStartDate;
+        currStartDate = currEndDate;
+        currEndDate = tmp;
+      }
+
+      let targetModel = targetingSchema;
+      let campModel = campaignsSchema;
+      if (adType === "SB") {
+        targetModel = sbTargetingSchema;
+        campModel = sbCampaignsSchema;
+      } else if (adType === "SD") {
+        targetModel = sdTargetingSchema;
+        campModel = sdCampaignsSchema;
+      }
+
+      const targetQueryIds = [];
+      const targetQueryTexts = [];
+      const campaignQueryIds = [];
+
+      if (targeting) targetQueryTexts.push(String(targeting).trim());
+      if (campaignId) campaignQueryIds.push(campaignId, Number(campaignId), String(campaignId));
+
+      for (const row of (data || [])) {
+        if (row.targetId) targetQueryIds.push(String(row.targetId).replace(/^[TK]-/, ""));
+        if (row.targeting) targetQueryTexts.push(String(row.targeting).trim());
+        const rowCampId = row.changeLevel || row.campaignId || row.campaignDetails?.campaignId;
+        if (rowCampId) campaignQueryIds.push(rowCampId, Number(rowCampId), String(rowCampId));
+      }
+
+      const uniqueTargetIds = [...new Set(targetQueryIds.filter(Boolean))];
+      const uniqueTargetTexts = [...new Set(targetQueryTexts.filter(Boolean))];
+      const uniqueCampaignIds = [...new Set(campaignQueryIds.filter((x) => x !== undefined && x !== null && x !== "" && !isNaN(Number(x))))];
+
+      let targetDailyStats = [];
+      if (uniqueTargetIds.length > 0 || uniqueTargetTexts.length > 0) {
+        const orClauses = [];
+        if (uniqueTargetIds.length) {
+          orClauses.push({ targetId: { $in: uniqueTargetIds } });
+          orClauses.push({ targetId: { $in: uniqueTargetIds.map((id) => `T-${id}`) } });
+          orClauses.push({ targetId: { $in: uniqueTargetIds.map((id) => `K-${id}`) } });
+        }
+        if (uniqueTargetTexts.length) {
+          orClauses.push({ targeting: { $in: uniqueTargetTexts } });
+        }
+
+        targetDailyStats = await targetModel.find({
+          configId,
+          profileId: queryProfileId,
+          ...(uniqueCampaignIds.length ? { campaignId: { $in: uniqueCampaignIds } } : {}),
+          $or: orClauses,
+        }, { reportDate: 1, spend: 1, sales: 1, targetId: 1, targeting: 1, matchType: 1, campaignId: 1, ...(compareBids ? { adGroupId: 1 } : {}) }).lean();
+      }
+
+      let campaignDailyStats = [];
+      if (uniqueCampaignIds.length > 0) {
+        campaignDailyStats = await campModel.find({
+          configId,
+          profileId: queryProfileId,
+          campaignId: { $in: uniqueCampaignIds },
+        }, { reportDate: 1, spend: 1, sales: 1, campaignId: 1 }).lean();
+      }
+
+      const dailyStatsMap = new Map();
+      for (const stat of (targetDailyStats || [])) {
+        if (!stat?.reportDate) continue;
+        const key = `target_${stat.campaignId || ""}_${stat.targetId || stat.targeting || ""}_${stat.matchType || ""}_${stat.reportDate}`;
+        const prev = dailyStatsMap.get(key);
+        const spendVal = Number(stat.spend) || 0;
+        const salesVal = Number(stat.sales) || 0;
+        if (!prev) {
+          dailyStatsMap.set(key, {
+            reportDate: stat.reportDate,
+            spend: spendVal,
+            sales: salesVal,
+            targetId: stat.targetId,
+            targeting: stat.targeting,
+            matchType: stat.matchType,
+            campaignId: stat.campaignId,
+            statType: "target",
+          });
+        } else {
+          prev.spend = Math.max(prev.spend, spendVal);
+          prev.sales = Math.max(prev.sales, salesVal);
+        }
+      }
+
+      for (const stat of (campaignDailyStats || [])) {
+        if (!stat?.reportDate) continue;
+        const key = `camp_${stat.campaignId || ""}_${stat.reportDate}`;
+        const prev = dailyStatsMap.get(key);
+        const spendVal = Number(stat.spend) || 0;
+        const salesVal = Number(stat.sales) || 0;
+        if (!prev) {
+          dailyStatsMap.set(key, {
+            reportDate: stat.reportDate,
+            spend: spendVal,
+            sales: salesVal,
+            campaignId: stat.campaignId,
+            statType: "campaign",
+          });
+        } else {
+          prev.spend = Math.max(prev.spend, spendVal);
+          prev.sales = Math.max(prev.sales, salesVal);
+        }
+      }
+
+      normalizedDailyStats = Array.from(dailyStatsMap.values());
+
+      for (const item of (data || [])) {
+        const changeDateStr = item.createdAt
+          ? moment(item.createdAt).tz(timezone).format("YYYY-MM-DD")
+          : todayStr;
+        let oldEndDate = changeDateStr;
+        let oldStartDate = moment(changeDateStr).subtract(lookbackNum, "days").format("YYYY-MM-DD");
+
+        if (moment(oldStartDate).isAfter(moment(oldEndDate))) {
+          const temp = oldStartDate;
+          oldStartDate = oldEndDate;
+          oldEndDate = temp;
+        }
+
+        const itemTargetText = item.targeting ? String(item.targeting).trim().toLowerCase() : "";
+        const itemTargetId = item.targetId ? String(item.targetId).replace(/^[TK]-/, "") : "";
+        const itemCampaignId = String(item.changeLevel || item.campaignId || item.campaignDetails?.campaignId || "");
+        const itemMatchNorm = item.matchType
+          ? String(item.matchType).trim().toUpperCase().replace(/^TARGETING_EXPRESSION_/, "")
+          : "";
+
+        let oldSpend = 0;
+        let oldSales = 0;
+        let currSpend = 0;
+        let currSales = 0;
+
+        for (const stat of normalizedDailyStats) {
+          if (!stat.reportDate) continue;
+
+          let isMatch = false;
+          if (itemTargetText || itemTargetId) {
+            if (stat.statType === "target" || stat.targetId || stat.targeting) {
+              const campMatches = !itemCampaignId || !stat.campaignId || String(stat.campaignId) === itemCampaignId;
+              if (campMatches) {
+                const statText = stat.targeting ? String(stat.targeting).trim().toLowerCase() : "";
+                const statId = stat.targetId ? String(stat.targetId).replace(/^[TK]-/, "") : "";
+                if (itemTargetId && statId && statId === itemTargetId) {
+                  isMatch = true;
+                } else if (itemTargetText && statText === itemTargetText) {
+                  const statMatchNorm = stat.matchType
+                    ? String(stat.matchType).trim().toUpperCase().replace(/^TARGETING_EXPRESSION_/, "")
+                    : "";
+                  if (!itemMatchNorm || !statMatchNorm || itemMatchNorm === statMatchNorm) {
+                    isMatch = true;
+                  }
+                }
+              }
+            }
+          } else if (stat.statType === "campaign" || (!stat.targetId && !stat.targeting)) {
+            if (itemCampaignId && stat.campaignId && String(stat.campaignId) === itemCampaignId) {
+              isMatch = true;
+            }
+          }
+
+          if (!isMatch) continue;
+
+          if (stat.reportDate >= oldStartDate && stat.reportDate <= oldEndDate) {
+            oldSpend += Number(stat.spend) || 0;
+            oldSales += Number(stat.sales) || 0;
+          }
+          if (stat.reportDate >= currStartDate && stat.reportDate <= currEndDate) {
+            currSpend += Number(stat.spend) || 0;
+            currSales += Number(stat.sales) || 0;
+          }
+        }
+
+        const calculatedOldAcos = oldSales > 0 ? Number(((oldSpend / oldSales) * 100).toFixed(2)) : 0;
+        const calculatedCurrAcos = currSales > 0 ? Number(((currSpend / currSales) * 100).toFixed(2)) : 0;
+
+        item.oldAcos = calculatedOldAcos;
+        item.spend = Number(oldSpend.toFixed(2));
+        item.sales = Number(oldSales.toFixed(2));
+        item.dateRange = { startDate: oldStartDate, endDate: oldEndDate };
+
+        item.currentAcos = calculatedCurrAcos;
+        item.currentSpend = Number(currSpend.toFixed(2));
+        item.currentSales = Number(currSales.toFixed(2));
+        item.currentDateRange = { startDate: currStartDate, endDate: currEndDate };
+      }
+
+      if (compareBids) {
+        const bidRows = data.filter(describeBid);
+        const bidCampaignIds = [...new Set(bidRows.map(row => Number(row.changeLevel)).filter(Number.isFinite))];
+        const latestBidDate = new Date(bidRows.reduce((latest, row) => Math.max(latest, +new Date(row.createdAt)), 0));
+        const targetIds = [...new Set(bidRows.filter(row => bidKind(row) === "target" && row.targetId).flatMap(row => {
+          const id = String(row.targetId).replace(/^[TK]-/i, "");
+          return [id, `K-${id}`, `T-${id}`, String(row.targetId)];
+        }))];
+        const placementRows = bidRows.filter(row => bidKind(row) === "placement");
+        const adGroupIds = [...new Set(bidRows.filter(row => bidKind(row) === "adGroup").map(row => row.adGroupId))];
+        const reportScope = { configId, profileId: queryProfileId, reportDate: { $lt: moment(latestBidDate).tz(timezone).format("YYYY-MM-DD") } };
+        const adModels = AD_TYPE_COLLECTIONS[`${adType}Model`] || AD_TYPE_COLLECTIONS.SPModel;
+        const [storedBids, streamedBids, placementReports, adGroupReports] = await Promise.all([
+          bidCampaignIds.length ? campaignChangeHistorySchema.find({
+            ...bidHistoryScope,
+            changeLevel: { $in: bidCampaignIds },
+            changeType: /bid|adjust|placement|top of search|rest of search|product pages?/i,
+            createdAt: { $lte: latestBidDate },
+          }).sort({ createdAt: -1 }).lean() : [],
+          targetIds.length ? targetingHistorySchema.find({
+            configId, profileId: queryProfileId,
+            campaignId: { $in: bidCampaignIds.map(String) },
+            targetId: { $in: targetIds },
+          }).sort({ last_updated_date_time: -1 }).lean() : [],
+          placementRows.length ? adModels.placementSchema.find({
+            ...reportScope, campaignId: { $in: placementRows.map(row => row.changeLevel) },
+          }, { campaignId: 1, placement: 1, reportDate: 1, spend: 1, sales: 1 }).lean() : [],
+          adGroupIds.length ? adModels.adGroupSchema.find({
+            ...reportScope, adGroupId: { $in: adGroupIds },
+          }, { campaignId: 1, adGroupId: 1, reportDate: 1, spend: 1, sales: 1 }).lean() : [],
+        ]);
+        const streamEvents = streamedBids.map(row => ({
+          ...row,
+          changeLevel: row.campaignId,
+          changeType: "Update Targeting Bid",
+          oldValue: row.oldBid,
+          newValue: row.bid,
+          matchType: row.match_type || row.matchType,
+          createdAt: new Date(row.last_updated_date_time || row.creation_date_time || row.createdAt),
+          source: row.source || "AMAZON_SQS",
+        }));
+        const timeline = deduplicateHistoryDocs([...storedBids, ...streamEvents, ...bidRows]
+          .filter(describeBid)
+          .sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt)));
+        applyBidHistoryAcos(data, timeline, { target: targetDailyStats, placement: placementReports, adGroup: adGroupReports }, timezone);
+      }
+    } catch (acosErr) {
+      if (compareBids) throw acosErr;
+      console.error("Error calculating ACOS in getHistory:", acosErr?.message || acosErr);
     }
 
     return res.status(200).send({
-      message: "Campaign History Fetched Successfully.",
       isSuccess: true,
       currentPageNo: page,
       totalRecords: totalRecords || 0,
       totalPages: Math.ceil((totalRecords || 0) / limitCount),
       data: data || [],
+      dailyStats: normalizedDailyStats,
+      timezone,
     });
   } catch (error) {
     write_logs({ message: `[getHistory Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
@@ -6519,6 +7551,8 @@ exports.getHistory = async (req, res) => {
 };
 
 exports.getLatestCampaignHistory = async (req, res) => {
+  const isMock = Boolean(req.user?.isMockUser || req.isMockTestingUser || String(req.body?.profileId) === "99999901");
+  if (isMock) return mockTestingDataService.getLatestCampaignHistory(req, res);
   const configId = req?.config?.configId;
   const { profileId, campaignIds, historyScope } = req.body;
 
@@ -6528,215 +7562,25 @@ exports.getLatestCampaignHistory = async (req, res) => {
     }
 
     const numericProfileId = Number(profileId) || profileId;
-    const allCampaignIds = campaignIds.flatMap((id) => [
-      id,
-      String(id),
-      ...(isNaN(Number(id)) ? [] : [Number(id)]),
-    ]);
-
-    const baseMatch = {
-      configId,
-      profileId: numericProfileId,
-      changeLevel: { $in: allCampaignIds },
-    };
-
-    if (historyScope && historyScope !== "all") {
-      const scope = String(historyScope).toLowerCase();
-      if (scope === "dayparting") {
-        baseMatch.$or = [
-          { source: { $regex: /^dayparting$/i } },
-          { changeType: { $regex: /dayparting/i } },
-        ];
-      } else if (scope === "recommendation") {
-        baseMatch.$or = [
-          { source: { $regex: /^recommendation$/i } },
-          {
-            changeType: {
-              $regex: /^Update (Targeting Bid|Camapign Budget|Campaign Budget|Placement Bid|Product pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Camapign Status|Campaign Status)$|^Add (Target|Negative Target)$/i,
-            },
-          },
-        ];
-      } else if (scope === "other" || scope === "rule") {
-        baseMatch.source = { $not: /^(dayparting|recommendation)$/i };
-        baseMatch.changeType = {
-          $not: /dayparting|^Update (Targeting Bid|Camapign Budget|Campaign Budget|Placement Bid|Product pages Placement Bid|Rest of Search Placement Bid|Top of Search Placement Bid|Targeting Status|Camapign Status|Campaign Status)$|^Add (Target|Negative Target)$/i,
-        };
+    // Check Redis cache for instant sub-10ms response
+    const sortedCids = [...new Set(campaignIds.map(String))].sort().join("_");
+    const scopeStr = historyScope ? (Array.isArray(historyScope) ? historyScope.slice().sort().join(",") : String(historyScope)) : "all";
+    const cacheKey = `latest_camp_history:${configId || "all"}_${numericProfileId}_${sortedCids}_${scopeStr}`;
+    try {
+      const cachedData = await getCacheWithLog(cacheKey);
+      if (cachedData) {
+        return res.status(200).send({ isSuccess: true, data: JSON.parse(cachedData) });
       }
+    } catch (cacheErr) {
+      // ignore
     }
 
-    // 1. Campaign-level records ONLY (Budget, Status, State changes - strictly excluding Targeting and Placement changes)
-    const campaignMatch = {
-      $and: [
-        baseMatch,
-        {
-          $or: [
-            { updatedFrom: "Campaign" },
-            { changeType: { $regex: /budget|campaign status|camapign status|^update state/i } },
-          ],
-        },
-        { targeting: { $in: [null, ""] } },
-        { changeType: { $not: /placement|top of search|product page|rest of search/i } },
-      ],
-    };
+    const map = await loadLatestCampaignHistory({ configId, profileId, campaignIds, historyScope });
 
-    const results = await campaignChangeHistorySchema.aggregate([
-      {
-        $match: campaignMatch,
-      },
-      { $sort: { createdAt: -1 } },
-      {
-        $group: {
-          _id: { $toString: "$changeLevel" },
-          latestCreatedAt: { $first: "$createdAt" },
-          changeType: { $first: "$changeType" },
-          updatedFrom: { $first: "$updatedFrom" },
-          targeting: { $first: "$targeting" },
-          oldValue: { $first: "$oldValue" },
-          newValue: { $first: "$newValue" },
-        },
-      },
-    ]);
-
-    // 2. Placement-level records (Top of Search, Product pages, Rest of Search)
-    const placementMatch = {
-      $and: [
-        baseMatch,
-        {
-          $or: [
-            { updatedFrom: "Placement" },
-            { changeType: { $regex: /placement|top of search|product page|rest of search/i } },
-          ],
-        },
-      ],
-    };
-
-    const placementResults = await campaignChangeHistorySchema.aggregate([
-      {
-        $match: placementMatch,
-      },
-      { $sort: { createdAt: -1 } },
-      {
-        $group: {
-          _id: {
-            cid: { $toString: "$changeLevel" },
-            changeType: "$changeType",
-          },
-          latestCreatedAt: { $first: "$createdAt" },
-          changeType: { $first: "$changeType" },
-          updatedFrom: { $first: "$updatedFrom" },
-          oldValue: { $first: "$oldValue" },
-          newValue: { $first: "$newValue" },
-        },
-      },
-    ]);
-
-    // 3. Targeting & Search Term records (grouped by Campaign + Targeting + MatchType)
-    const targetingMatch = {
-      $and: [
-        baseMatch,
-        { targeting: { $exists: true, $ne: null, $ne: "" } },
-      ],
-    };
-
-    const targetingResults = await campaignChangeHistorySchema.aggregate([
-      {
-        $match: targetingMatch,
-      },
-      { $sort: { createdAt: -1 } },
-      {
-        $group: {
-          _id: {
-            cid: { $toString: "$changeLevel" },
-            targeting: { $toLower: { $trim: { input: "$targeting" } } },
-            matchType: {
-              $cond: [
-                { $and: [{ $ne: ["$matchType", null] }, { $ne: ["$matchType", ""] }] },
-                { $toLower: { $trim: { input: "$matchType" } } },
-                null,
-              ],
-            },
-          },
-          latestCreatedAt: { $first: "$createdAt" },
-          changeType: { $first: "$changeType" },
-          updatedFrom: { $first: "$updatedFrom" },
-          targeting: { $first: "$targeting" },
-          matchType: { $first: "$matchType" },
-          oldValue: { $first: "$oldValue" },
-          newValue: { $first: "$newValue" },
-        },
-      },
-    ]);
-
-    const map = {};
-    for (const r of results) {
-      map[r._id] = {
-        latestCreatedAt: r.latestCreatedAt,
-        changeType: r.changeType,
-        updatedFrom: r.updatedFrom,
-        targeting: r.targeting,
-        oldValue: r.oldValue,
-        newValue: r.newValue,
-      };
-    }
-
-    for (const r of placementResults) {
-      const cid = r._id?.cid;
-      const cType = String(r.changeType || "").toLowerCase();
-      let normPlacement = null;
-      if (cType.includes("top of search")) normPlacement = "top_of_search";
-      else if (cType.includes("product page")) normPlacement = "product_pages";
-      else if (cType.includes("rest of search")) normPlacement = "rest_of_search";
-
-      const info = {
-        latestCreatedAt: r.latestCreatedAt,
-        changeType: r.changeType,
-        updatedFrom: r.updatedFrom,
-        oldValue: r.oldValue,
-        newValue: r.newValue,
-      };
-
-      if (normPlacement) {
-        const pKey = `${cid}_placement_${normPlacement}`;
-        if (!map[pKey] || new Date(r.latestCreatedAt) > new Date(map[pKey].latestCreatedAt)) {
-          map[pKey] = info;
-        }
-      }
-      const genKey = `${cid}_placement`;
-      if (!map[genKey] || new Date(r.latestCreatedAt) > new Date(map[genKey].latestCreatedAt)) {
-        map[genKey] = info;
-      }
-    }
-
-    for (const r of targetingResults) {
-      if (r._id?.targeting) {
-        const cid = r._id.cid;
-        const normTarget = String(r._id.targeting).toLowerCase().trim();
-        const rawMatch = r._id?.matchType;
-
-        const info = {
-          latestCreatedAt: r.latestCreatedAt,
-          changeType: r.changeType,
-          updatedFrom: r.updatedFrom,
-          targeting: r.targeting,
-          matchType: r.matchType,
-          oldValue: r.oldValue,
-          newValue: r.newValue,
-        };
-
-        if (rawMatch) {
-          const normMatch = String(rawMatch)
-            .toLowerCase()
-            .replace(/^(keyword|automatic|targeting)\s*[-:]\s*/i, "")
-            .trim();
-          const matchKey = `${cid}_${normTarget}_${normMatch}`;
-          map[matchKey] = info;
-        } else {
-          const generalKey = `${cid}_${normTarget}`;
-          if (!map[generalKey]) {
-            map[generalKey] = info;
-          }
-        }
-      }
+    try {
+      await setCacheWithLog(cacheKey, JSON.stringify(map), 600);
+    } catch (setErr) {
+      // ignore
     }
 
     return res.status(200).send({
@@ -6804,6 +7648,22 @@ async function getFilteredCampaignIds(req) {
     const healthScoreBranches = healthScore.map(hs => ({ case: addCampaignSettingPipelineQuery(hs.conditions, cpSetting), then: hs.scoreName }));
     const performanceScoreBranches = performanceScore.map(hs => ({ case: addCampaignSettingPipelineQuery(hs.conditions, cpSetting), then: hs.scoreName }));
 
+    let effectiveStatusFilter = status;
+    if (!effectiveStatusFilter && customFilter?.$or && Array.isArray(customFilter.$or)) {
+      if (customFilter.$or.some(c => c.status === "OUT_OF_BUDGET" || c.status === "out_of_budget")) {
+        effectiveStatusFilter = "OUT_OF_BUDGET";
+      }
+    }
+    if (customFilter && customFilter.$or && Array.isArray(customFilter.$or)) {
+      if (customFilter.$or.some(c => c.status === "OUT_OF_BUDGET" || c.status === "out_of_budget")) {
+        delete customFilter.$or;
+      }
+    }
+    if (customFilter?.status) {
+      if (!effectiveStatusFilter) effectiveStatusFilter = customFilter.status?.$eq || customFilter.status;
+      delete customFilter.status;
+    }
+
     // Build match stage (EXACTLY same as getCampaigns)
     const matchStage = {
       $match: {
@@ -6823,6 +7683,25 @@ async function getFilteredCampaignIds(req) {
       }
     };
 
+    if (effectiveStatusFilter) {
+      const statusRes = await resolveMatchingCampaignIdsByStatus({
+        adTypeCampaignSchema,
+        configId,
+        profileId,
+        timezone,
+        effectiveStatusFilter,
+      });
+
+      if (statusRes) {
+        const numericAndStringMatchingIds = statusRes.matchingCampaignIds;
+        if (matchStage.$match.campaignId?.$in) {
+          matchStage.$match.campaignId.$in = matchStage.$match.campaignId.$in.filter(id => numericAndStringMatchingIds.includes(id));
+        } else {
+          matchStage.$match.campaignId = { $in: numericAndStringMatchingIds };
+        }
+      }
+    }
+
     // Build pipeline to get ONLY campaign IDs
     const pipeline = [
       matchStage,
@@ -6835,8 +7714,8 @@ async function getFilteredCampaignIds(req) {
       },
       {
         $match: {
-          reportDate: { $lte: toDate || moment().tz(timezone).format("YYYY-MM-DD") },
-          ...(status && { status })
+          reportDate: { $lte: moment().tz(timezone || "UTC").format("YYYY-MM-DD") },
+          ...((status && status !== "OUT_OF_BUDGET" && !effectiveStatusFilter) && { status })
         }
       },
       {
@@ -6921,6 +7800,9 @@ async function getFilteredCampaignIds(req) {
 
 
 exports.getCampaignChartData = async (req, res) => {
+  if (req.user?.isMockUser) {
+    return mockTestingDataService.getCampaignChartData(req, res);
+  }
   const configId = req?.config?.configId;
   const { adTypeCampaignSchema } = req.models;
 
@@ -7113,6 +7995,9 @@ exports.AIAnalysis = async (req, res) => {
 
     const profile = await profileSchema.findOne({ configId, profileId }).lean();
 
+    // AI credits: hold credits before the AI call (sends "out of credits" when the wallet is empty)
+    if (!(await reserveAiCredits(req, res))) return;
+
     if (findNegative) {
       const searchTermData = await getSearchTermData(
         configId,
@@ -7171,6 +8056,7 @@ exports.AIAnalysis = async (req, res) => {
       });
     }
   } catch (error) {
+    if (sendAiAccessError(res, error)) return; // own API key refused / missing, or no credits
     write_logs({ message: `[AIAnalysis Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).json({
       isSuccess: false,
@@ -7181,6 +8067,7 @@ exports.AIAnalysis = async (req, res) => {
 };
 
 exports.hourlyCampaignTracking = async (req, res) => {
+  if (req.user?.isMockUser || req.isMockTestingUser) return mockTestingDataService.getHourlyCampaignTracking(req, res);
   try {
     const configId = req?.config?.configId;
     const { campaignId, profileId, startDate, endDate } = req.body;
@@ -7201,18 +8088,28 @@ exports.hourlyCampaignTracking = async (req, res) => {
       });
     }
 
+    // Use the purchase-date index first, then apply the exact local-day filter.
+    const ordersTz = profile?.timezone || "UTC";
+    const ordersRangeStart = moment.tz(startDate, "YYYY-MM-DD", ordersTz).subtract(1, "day").startOf("day").toDate();
+    const ordersRangeEnd = moment.tz(endDate, "YYYY-MM-DD", ordersTz).add(1, "day").endOf("day").toDate();
+
+    const adsFilter = { configId: new mongoose.Types.ObjectId(configId), profileId: Number(profileId) };
+    if (campaignId?.length) adsFilter.campaignId = { $in: campaignId.map(Number) };
+
+    let adsDateRanges = [{ $gte: startDate, $lte: endDate }];
+    if (!campaignId?.length && typeof startDate === "string" && typeof endDate === "string") {
+      const firstDay = moment.utc(startDate, "YYYY-MM-DD", true);
+      const lastDay = moment.utc(endDate, "YYYY-MM-DD", true);
+      const dayCount = lastDay.diff(firstDay, "days") + 1;
+      // Every hourly bucket belongs to a single day. Two disjoint index ranges
+      // can run in parallel without combining or recalculating bucket totals.
+      if (dayCount >= 21) {
+        const splitDay = firstDay.add(Math.ceil(dayCount / 2), "days").format("YYYY-MM-DD");
+        adsDateRanges = [{ $gte: startDate, $lt: splitDay }, { $gte: splitDay, $lte: endDate }];
+      }
+    }
+
     const pipeline = [
-      {
-        $match: {
-          configId: new mongoose.Types.ObjectId(configId),
-          profileId: Number(profileId),
-          ...(campaignId &&
-            campaignId.length > 0 && {
-            campaignId: { $in: campaignId.map((cp) => Number(cp)) },
-          }),
-          reportDate: { $gte: startDate, $lte: endDate },
-        },
-      },
       {
         $group: {
           _id: {
@@ -7228,10 +8125,14 @@ exports.hourlyCampaignTracking = async (req, res) => {
           orders: { $sum: "$orders" },
         },
       },
+      // A campaign name is shared by all its hourly rows. Look it up once.
+      {
+        $group: { _id: "$_id.campaignId", hours: { $push: "$$ROOT" } },
+      },
       {
         $lookup: {
           from: "campaigns",
-          let: { cId: "$_id.campaignId" },
+          let: { cId: "$_id" },
           pipeline: [
             { $match: { $expr: { $eq: ["$campaignId", "$$cId"] } } },
             { $limit: 1 },
@@ -7243,6 +8144,8 @@ exports.hourlyCampaignTracking = async (req, res) => {
       {
         $unwind: { path: "$campaign", preserveNullAndEmptyArrays: true },
       },
+      { $unwind: "$hours" },
+      { $replaceWith: { $mergeObjects: ["$hours", { campaign: "$campaign" }] } },
       {
         $group: {
           _id: {
@@ -7329,175 +8232,15 @@ exports.hourlyCampaignTracking = async (req, res) => {
         },
       },
       {
-        $lookup: {
-          from: "orders",
-          let: {
-            reportDate: "$_id.date",
-            startTime: "$_id.startTime",
-            endTime: "$_id.endTime",
-            profileId: Number(profileId),
-          },
-          pipeline: [
-            {
-              $match: {
-                $expr: {
-                  $and: [
-                    { $eq: ["$profileId", "$$profileId"] },
-                    { $ne: ["$orderStatus", "Cancelled"] },
-                    {
-                      $eq: [
-                        {
-                          $dateToString: {
-                            format: "%Y-%m-%d",
-                            date: "$purchaseDate",
-                            timezone: profile?.timezone,
-                          },
-                        },
-                        "$$reportDate",
-                      ],
-                    },
-                    {
-                      $gte: [
-                        {
-                          $dateToString: {
-                            format: "%H:%M",
-                            date: "$purchaseDate",
-                            timezone: profile?.timezone,
-                          },
-                        },
-                        "$$startTime",
-                      ],
-                    },
-                    {
-                      $lt: [
-                        {
-                          $dateToString: {
-                            format: "%H:%M",
-                            date: "$purchaseDate",
-                            timezone: profile?.timezone,
-                          },
-                        },
-                        "$$endTime",
-                      ],
-                    },
-                  ],
-                },
-              },
-            },
-            {
-              $lookup: {
-                from: "transactions",
-                let: { orderId: "$amazonOrderId" },
-                pipeline: [
-                  {
-                    $match: {
-                      $expr: { $eq: ["$amazonOrderId", "$$orderId"] },
-                      transactionType: "Order Payment",
-                    },
-                  },
-                  {
-                    $group: {
-                      _id: "$amazonOrderId",
-                      principal: { $sum: "$principal" },
-                    },
-                  },
-                ],
-                as: "transactionData",
-              },
-            },
-            {
-              $addFields: {
-                principalAmount: {
-                  $cond: [
-                    { $gt: [{ $size: "$transactionData" }, 0] },
-                    {
-                      $ifNull: [
-                        { $arrayElemAt: ["$transactionData.principal", 0] },
-                        0,
-                      ],
-                    },
-                    { $round: [{ $divide: ["$itemPrice", 1.05] }, 2] },
-                  ],
-                },
-              },
-            },
-            {
-              $group: {
-                _id: null,
-                totalOrders: { $sum: 1 },
-                totalSales: { $sum: "$principalAmount" },
-              },
-            },
-          ],
-          as: "orderData",
-        },
-      },
-      {
+        // Ads-side derived metrics only. Orders / organic totals are merged in
+        // below from a single decorrelated orders pass (not a per-bucket lookup).
         $addFields: {
-          totalOrders: {
-            $ifNull: [{ $arrayElemAt: ["$orderData.totalOrders", 0] }, 0],
-          },
-          totalSales: {
-            $ifNull: [{ $arrayElemAt: ["$orderData.totalSales", 0] }, 0],
-          },
-        },
-      },
-      {
-        $addFields: {
-          organicOrders: { $subtract: ["$totalOrders", "$adsOrders"] },
-          organicSales: { $subtract: ["$totalSales", "$adsSales"] },
-        },
-      },
-      {
-        $addFields: {
-          campaignData: {
-            $concatArrays: [
-              "$campaignData",
-              [
-                {
-                  campaignId: null,
-                  campaignName: "Organic Sales",
-                  type: "organic",
-
-                  impressions: 0,
-                  clicks: 0,
-                  spends: 0,
-
-                  sales: "$organicSales",
-                  orders: "$organicOrders",
-
-                  adsSales: 0,
-                  adsOrders: 0,
-
-                  organicSales: "$organicSales",
-                  organicOrders: "$organicOrders",
-
-                  totalSales: "$totalSales",
-                  totalOrders: "$totalOrders",
-
-                  ctr: 0,
-                  cpc: 0,
-                  acos: 0,
-                  roas: 0,
-                },
-              ],
-            ],
-          },
-        },
-      },
-
-      {
-        $addFields: {
-          sales: "$totalSales",
-          orders: "$totalOrders",
           ctr: {
             $round: [
               {
                 $cond: [
                   { $gt: ["$impressions", 0] },
-                  {
-                    $multiply: [{ $divide: ["$clicks", "$impressions"] }, 100],
-                  },
+                  { $multiply: [{ $divide: ["$clicks", "$impressions"] }, 100] },
                   0,
                 ],
               },
@@ -7545,8 +8288,126 @@ exports.hourlyCampaignTracking = async (req, res) => {
       },
     ];
 
-    const hourlyData =
-      await keywordsHourlyPerformanceSchema.aggregate(pipeline);
+    const adsQueries = adsDateRanges.map(reportDate => keywordsHourlyPerformanceSchema
+      .aggregate([{ $match: { ...adsFilter, reportDate } }, ...pipeline])
+      .allowDiskUse(true));
+
+    // Calculate seller totals independently, then merge by local date and hour.
+    const ordersQuery = orderSchema
+      .aggregate([
+        {
+          $match: {
+            profileId: Number(profileId),
+            purchaseDate: { $gte: ordersRangeStart, $lte: ordersRangeEnd },
+            orderStatus: { $ne: "Cancelled" },
+          },
+        },
+        {
+          $addFields: {
+            _locDate: { $dateToString: { format: "%Y-%m-%d", date: "$purchaseDate", timezone: ordersTz } },
+            _locHour: { $dateToString: { format: "%H", date: "$purchaseDate", timezone: ordersTz } },
+          },
+        },
+        // Trim the ±1-day buffer back to the exact requested window (tz-local).
+        { $match: { $expr: { $and: [{ $gte: ["$_locDate", startDate] }, { $lte: ["$_locDate", endDate] }] } } },
+        {
+          $lookup: {
+            from: "transactions",
+            let: { orderId: "$amazonOrderId" },
+            pipeline: [
+              {
+                $match: {
+                  $expr: { $eq: ["$amazonOrderId", "$$orderId"] },
+                  transactionType: "Order Payment",
+                },
+              },
+              { $group: { _id: "$amazonOrderId", principal: { $sum: "$principal" } } },
+            ],
+            as: "transactionData",
+          },
+        },
+        {
+          $addFields: {
+            principalAmount: {
+              $cond: [
+                { $gt: [{ $size: "$transactionData" }, 0] },
+                { $ifNull: [{ $arrayElemAt: ["$transactionData.principal", 0] }, 0] },
+                { $round: [{ $divide: ["$itemPrice", 1.05] }, 2] },
+              ],
+            },
+          },
+        },
+        {
+          $group: {
+            _id: { date: "$_locDate", hour: "$_locHour" },
+            totalOrders: { $sum: 1 },
+            totalSales: { $sum: "$principalAmount" },
+          },
+        },
+      ])
+      .allowDiskUse(true);
+    const [adsBatches, ordersByHour] = await Promise.all([Promise.all(adsQueries), ordersQuery]);
+    const adsRows = adsBatches.flat();
+
+    // Key order totals by `${date}|${HH}` for O(1) lookup per hourly slot.
+    const ordersByKey = new Map();
+    for (const o of ordersByHour || []) {
+      ordersByKey.set(`${o?._id?.date}|${o?._id?.hour}`, {
+        totalOrders: o?.totalOrders || 0,
+        totalSales: o?.totalSales || 0,
+      });
+    }
+
+    // Left-join the per-hour order totals onto each ads bucket and derive the
+    // organic split + the trailing "Organic Sales" campaignData entry — exactly
+    // as the old in-pipeline stages did.
+    const hourlyData = (adsRows || []).map((row) => {
+      const hh = parseInt(String(row?._id?.startTime || "").split(":")[0], 10);
+      const hourKey = Number.isNaN(hh) ? "" : String(hh).padStart(2, "0");
+      const tot = ordersByKey.get(`${row?._id?.date}|${hourKey}`) || { totalOrders: 0, totalSales: 0 };
+
+      const adsSales = row.adsSales || 0;
+      const adsOrders = row.adsOrders || 0;
+      const totalOrders = tot.totalOrders;
+      const totalSales = tot.totalSales;
+      const organicOrders = totalOrders - adsOrders;
+      const organicSales = totalSales - adsSales;
+
+      const campaignData = [
+        ...(row.campaignData || []),
+        {
+          campaignId: null,
+          campaignName: "Organic Sales",
+          type: "organic",
+          impressions: 0,
+          clicks: 0,
+          spends: 0,
+          sales: organicSales,
+          orders: organicOrders,
+          adsSales: 0,
+          adsOrders: 0,
+          organicSales,
+          organicOrders,
+          totalSales,
+          totalOrders,
+          ctr: 0,
+          cpc: 0,
+          acos: 0,
+          roas: 0,
+        },
+      ];
+
+      return {
+        ...row,
+        campaignData,
+        totalOrders,
+        totalSales,
+        organicOrders,
+        organicSales,
+        sales: totalSales,
+        orders: totalOrders,
+      };
+    });
 
     return res.status(200).json({
       isSuccess: true,
@@ -7564,6 +8425,7 @@ exports.hourlyCampaignTracking = async (req, res) => {
 };
 
 exports.hourlyPlacementTracking = async (req, res) => {
+  if (req.user?.isMockUser || req.isMockTestingUser) return mockTestingDataService.getHourlyPlacementTracking(req, res);
   try {
     const configId = req?.config?.configId;
     const { campaignId = [], profileId, startDate, endDate } = req.body;
@@ -7675,7 +8537,7 @@ exports.hourlyPlacementTracking = async (req, res) => {
             sortStage,
           ],
           productPages: [
-            { $match: { placement: "Product pages" } },
+            { $match: { placement: "Product Pages" } },
             groupStage,
             addFieldsStage,
             sortStage,
@@ -7821,11 +8683,11 @@ exports.budgetMonitor = async (req, res) => {
         };
 
         const pipeline = await this.campaignPipeline(query, toDate, "SP");
-        pipeline.push({
-          $match: {
-            status: "OUT_OF_BUDGET",
-          },
+        const currentBudgetStatus = await resolveMatchingCampaignIdsByStatus({
+          adTypeCampaignSchema: campaignsSchema, configId: profile.configId,
+          profileId: profile.profileId, timezone: profile.timezone, effectiveStatusFilter: "OUT_OF_BUDGET",
         });
+        pipeline.push({ $match: { campaignId: { $in: currentBudgetStatus.matchingCampaignIds } } });
         const campaigns = await campaignsSchema
           .aggregate(pipeline)
           .allowDiskUse(true);
@@ -7912,23 +8774,75 @@ exports.processQueue = async () => {
 };
 
 async function processAMSQueue() {
-  const messages = await retryWithBackoff(
-    () =>
-      SQSMessageSchema.aggregate([
+  const MAX_RETRIES = 3;
+  const LEASE_MS = 180_000;
+  const now = new Date();
+  let messages = [];
+  let claimOwner = null;
+
+  if (typeof SQSMessageSchema.findOneAndUpdate === "function") {
+    const leaseOwner = `ams-queue-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+    claimOwner = leaseOwner;
+    const leaseUntil = new Date(now.getTime() + LEASE_MS);
+    const eligibleMatch = {
+      status: { $nin: ["QUARANTINED", "COMPLETED"] },
+      $and: [
         {
-          $match: {
-            $or: [
-              { retryCount: { $exists: false } },
-              { retryCount: { $lt: 3 } }
-            ]
-          }
+          $or: [
+            { retryCount: { $exists: false } },
+            { retryCount: { $lt: MAX_RETRIES } },
+          ],
         },
-        { $sort: { createdAt: 1 } },
-        { $limit: 500 },
-      ]),
-    3,
-    3000,
-  );
+        {
+          $or: [
+            { nextRetryAt: { $exists: false } },
+            { nextRetryAt: null },
+            { nextRetryAt: { $lte: now } },
+          ],
+        },
+        {
+          $or: [
+            { leaseUntil: { $exists: false } },
+            { leaseUntil: null },
+            { leaseUntil: { $lte: now } },
+          ],
+        },
+      ],
+    };
+
+    for (let i = 0; i < 500; i++) {
+      const claimed = await retryWithBackoff(
+        () =>
+          SQSMessageSchema.findOneAndUpdate(
+            eligibleMatch,
+            { $set: { status: "PROCESSING", leaseOwner, leaseUntil } },
+            { sort: { createdAt: 1 }, returnDocument: "after", new: true },
+          ).lean(),
+        3,
+        3000,
+      );
+      if (!claimed) break;
+      messages.push(claimed);
+    }
+  } else {
+    messages = await retryWithBackoff(
+      () =>
+        SQSMessageSchema.aggregate([
+          {
+            $match: {
+              $or: [
+                { retryCount: { $exists: false } },
+                { retryCount: { $lt: MAX_RETRIES } },
+              ],
+            },
+          },
+          { $sort: { createdAt: 1 } },
+          { $limit: 500 },
+        ]),
+      3,
+      3000,
+    );
+  }
 
   if (messages.length === 0) return 0;
 
@@ -7941,42 +8855,99 @@ async function processAMSQueue() {
   const deleteIds = [];
   const failedIds = [];
 
+  // Keep the claim alive while the batch runs, so a slow batch is not picked up by a
+  // second worker. Rows already finished are deleted or released and no longer match.
+  const claimedIds = messages.map((message) => message._id);
+  const claimHeartbeat = claimOwner && typeof SQSMessageSchema.updateMany === "function"
+    ? setInterval(() => {
+      SQSMessageSchema.updateMany(
+        { _id: { $in: claimedIds }, status: "PROCESSING", leaseOwner: claimOwner },
+        { $set: { leaseUntil: new Date(Date.now() + LEASE_MS) } },
+      ).catch((error) => ams_write_logs({
+        message: `AMS queue claim heartbeat failed: ${error?.message || error}`,
+        log_type: "error",
+      }));
+    }, Math.floor(LEASE_MS / 3))
+    : null;
+  const quarantinedIds = [];
+
   let count = 1;
 
-  await Promise.all(
-    messages.map((message) =>
-      amsLimit(async () => {
-        ams_write_logs({
-          message: `Process Message : ${count++}`,
-          log_type: "info",
-        });
+  const markQuarantined = async (messageId, reason, retryIncrement = 0) => {
+    quarantinedIds.push(messageId);
+    ams_write_logs({
+      message: `[AMS Quarantine] Message [${messageId}] moved to QUARANTINED: ${reason}`,
+      log_type: "error",
+    });
+    if (typeof SQSMessageSchema.updateOne !== "function") return;
+    await retryWithBackoff(
+      () =>
+        SQSMessageSchema.updateOne(
+          { _id: messageId },
+          {
+            ...(retryIncrement > 0 ? { $inc: { retryCount: retryIncrement } } : {}),
+            $set: {
+              status: "QUARANTINED",
+              leaseOwner: null,
+              leaseUntil: null,
+              lastError: reason,
+              quarantineReason: reason,
+              quarantinedAt: new Date(),
+            },
+          },
+        ),
+      3,
+      2000,
+    ).catch((dbErr) => {
+      ams_write_logs({
+        message: `Failed to quarantine message [${messageId}]: ${dbErr.message}`,
+        log_type: "error",
+      });
+    });
+  };
 
-        let body = message.body || {};
-        try {
-          if (body.Type === "SubscriptionConfirmation") {
-            ams_write_logs({
-              message: `SubscriptionConfirmation Message: [${message._id}]: ${JSON.stringify(body)}`,
-              log_type: "info",
-            });
+  try {
+    await Promise.all(
+      messages.map((message) =>
+        amsLimit(async () => {
+          ams_write_logs({
+            message: `Process Message : ${count++}`,
+            log_type: "info",
+          });
 
-            await sendEmailHelper(
-              process.env.RECEIVER_EMAIL,
-              "Action Required: Confirm SNS to SQS Subscription",
-              buildSqsConfirmationEmail({
-                topicArn: body.TopicArn,
-                subscribeUrl: body.SubscribeURL,
-                requestBody: body,
-              }),
+          let body = message.body || {};
+          try {
+            if (body.Type === "SubscriptionConfirmation") {
+              ams_write_logs({
+                message: `SubscriptionConfirmation Message: [${message._id}]: ${JSON.stringify(body)}`,
+                log_type: "info",
+              });
+
+              await sendEmailHelper(
+                process.env.RECEIVER_EMAIL,
+                "Action Required: Confirm SNS to SQS Subscription",
+                buildSqsConfirmationEmail({
+                  topicArn: body.TopicArn,
+                  subscribeUrl: body.SubscribeURL,
+                  requestBody: body,
+                }),
+              );
+              deleteIds.push(message._id);
+              return;
+            }
+
+            const profile = profiles.find(
+              (p) =>
+                p.marketplaceStringId === body.marketplace_id &&
+                p.advertiserId === body.advertiser_id,
             );
-          }
 
-          const profile = profiles.find(
-            (p) =>
-              p.marketplaceStringId === body.marketplace_id &&
-              p.advertiserId === body.advertiser_id,
-          );
+            if (!profile) {
+              throw new Error(
+                `No active matching profile for marketplace=${body.marketplace_id || "missing"} advertiser=${body.advertiser_id || "missing"}`,
+              );
+            }
 
-          if (profile) {
             switch (body.dataset_id) {
               case "budget-usage":
                 await updateCampaignBudgetUsage(body, profile);
@@ -7984,12 +8955,15 @@ async function processAMSQueue() {
               case "sp-traffic":
               case "sb-traffic":
               case "sd-traffic":
-                await updateKeywordsHourlyData(body, profile);
+                await updateKeywordsHourlyData(body, profile, { stagedId: message._id });
                 break;
               case "sp-conversion":
               case "sb-conversion":
               case "sd-conversion":
-                await updateConversionData(body, profile);
+                await updateConversionData(body, profile, {
+                  sentAt: message.sentAt,
+                  stagedAt: message.createdAt,
+                });
                 break;
               case "campaigns":
               case "ads-campaign-management-campaigns":
@@ -8003,37 +8977,60 @@ async function processAMSQueue() {
               case "ads-campaign-management-targets":
                 await updateTargetManagementData(body, profile);
                 break;
+              default:
+                await markQuarantined(
+                  message._id,
+                  `Unsupported dataset_id: ${body.dataset_id || "missing"}`,
+                );
+                return;
             }
-          }
 
-          deleteIds.push(message._id);
-        } catch (error) {
-          failedIds.push(message._id);
-          ams_write_logs({
-            message: `Message processing failed [${message._id}]: ${error.message}`,
-            log_type: "error",
-          });
-          await retryWithBackoff(
-            () =>
-              SQSMessageSchema.updateOne(
-                { _id: message._id },
-                {
-                  $inc: { retryCount: 1 },
-                  $set: { lastError: error.message }
-                }
-              ),
-            3,
-            2000
-          ).catch((dbErr) => {
+            deleteIds.push(message._id);
+          } catch (error) {
+            const nextRetryCount = (Number(message.retryCount) || 0) + 1;
             ams_write_logs({
-              message: `Failed to update retryCount for message [${message._id}]: ${dbErr.message}`,
+              message: `Message processing failed [${message._id}] (attempt ${nextRetryCount}/${MAX_RETRIES}): ${error.message}`,
               log_type: "error",
             });
-          });
-        }
-      }),
-    ),
-  );
+
+            if (nextRetryCount >= MAX_RETRIES) {
+              await markQuarantined(message._id, error.message, 1);
+            } else {
+              failedIds.push(message._id);
+              const nextRetryAt = new Date(Date.now() + nextRetryCount * 30_000);
+              if (typeof SQSMessageSchema.updateOne === "function") {
+                await retryWithBackoff(
+                  () =>
+                    SQSMessageSchema.updateOne(
+                      { _id: message._id },
+                      {
+                        $inc: { retryCount: 1 },
+                        $set: {
+                          status: "PENDING",
+                          leaseOwner: null,
+                          leaseUntil: null,
+                          nextRetryAt,
+                          lastError: error.message,
+                        },
+                      },
+                    ),
+                  3,
+                  2000,
+                ).catch((dbErr) => {
+                  ams_write_logs({
+                    message: `Failed to update retryCount for message [${message._id}]: ${dbErr.message}`,
+                    log_type: "error",
+                  });
+                });
+              }
+            }
+          }
+        }),
+      ),
+    );
+  } finally {
+    if (claimHeartbeat) clearInterval(claimHeartbeat);
+  }
 
   if (deleteIds.length > 0) {
     await retryWithBackoff(
@@ -8044,156 +9041,108 @@ async function processAMSQueue() {
   }
 
   ams_write_logs({
-    message: `Queue batch done — Success: ${deleteIds.length}, Failed: ${failedIds.length}`,
-    log_type: "info",
+    message: `Queue batch done — Success: ${deleteIds.length}, Failed (will retry): ${failedIds.length}, Quarantined: ${quarantinedIds.length}`,
+    log_type: quarantinedIds.length ? "error" : "info",
   });
 
   return messages.length;
 }
 
-const incrementCampaignTotals = async (
-  adTypeSchema,
-  profile,
-  reportDate,
-  campaignId,
-  deltas = {},
-  session = null
-) => {
-  const incFields = {};
-  for (const [field, val] of Object.entries(deltas)) {
-    const num = Number(val);
-    if (!isNaN(num) && num !== 0) {
-      incFields[`streaming.${field}`] = num;
-    }
-  }
+// Recalculate one campaign-day's streaming totals from its hourly rows. Safe to repeat;
+// it never goes through the campaign models' findOneAndUpdate metrics hook.
+async function refreshCampaignStreamingTotals(target) {
+  const { failed } = await recomputeCampaignTotals(
+    keywordsHourlyPerformanceSchema,
+    { SP: campaignsSchema, SB: sbCampaignsSchema, SD: sdCampaignsSchema },
+    [target],
+  );
+  const error = [...failed.values()][0];
+  if (error) throw error;
+}
 
-  if (Object.keys(incFields).length === 0) return;
+function stagedMessageKey(data, meta = {}) {
+  if (data?.idempotency_id) return String(data.idempotency_id);
+  if (meta.stagedId) return `staged-row:${meta.stagedId}`;
+  return `body:${createHash("sha256").update(JSON.stringify(data)).digest("hex")}`;
+}
 
-  await adTypeSchema
-    .findOneAndUpdate(
-      {
-        profileId: profile?.profileId,
-        configId: profile?.configId,
-        campaignId: Number(campaignId),
-        reportDate: reportDate,
-      },
-      {
-        $inc: incFields,
-        $set: {
-          "streaming.lastSyncAt": new Date(),
-        },
-      },
-      { upsert: true, ...(session && { session }) }
-    )
-    .lean();
-};
+async function markStagedStep(idempotencyKey, leaseOwner, field) {
+  await processedSQSMessageSchema.updateOne(
+    { idempotencyId: idempotencyKey, leaseOwner },
+    { $set: { [field]: true } },
+  );
+}
 
-const updateCampaignHourlyData = async (
-  adTypeSchema,
-  type,
-  profile,
-  reportDate,
-  campaignId,
-) => {
-  const campaignHourlyData = await keywordsHourlyPerformanceSchema.aggregate([
-    {
-      $match: {
-        profileId: profile?.profileId,
-        configId: profile?.configId,
-        campaignId: campaignId,
-        reportDate: reportDate,
-        type,
-      },
-    },
-    {
-      $group: {
-        _id: "$campaignId",
-        totalImpressions: { $sum: "$impressions" },
-        totalClicks: { $sum: "$clicks" },
-        totalSpends: { $sum: "$spends" },
-        totalSales: { $sum: "$sales" },
-        totalUnits: { $sum: "$units" },
-        totalOrders: { $sum: "$orders" },
-      },
-    },
-  ]);
-
-  const campaignHourly = campaignHourlyData?.[0];
-
-  if (campaignHourlyData?.length > 0) {
-    await adTypeSchema
-      .findOneAndUpdate(
-        {
-          profileId: profile?.profileId,
-          configId: profile?.configId,
-          campaignId: campaignId,
-          reportDate: reportDate,
-        },
-        {
-          $set: {
-            "streaming.impressions": campaignHourly?.totalImpressions,
-            "streaming.clicks": campaignHourly?.totalClicks,
-            "streaming.spend": campaignHourly?.totalSpends,
-            "streaming.sales": campaignHourly?.totalSales,
-            "streaming.units": campaignHourly?.totalUnits,
-            "streaming.orders": campaignHourly?.totalOrders,
-            "streaming.lastSyncAt": new Date(),
-          },
-        },
-        { upsert: true },
-      )
-      .lean();
-  }
-};
+function validDate(value) {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
 
 async function updateCampaignBudgetUsage(data, profile) {
-  const currentDate = moment(data.usage_updated_timestamp)
-    .tz(profile.timezone)
-    .format("YYYY-MM-DD");
-  const spend = Number(
-    ((data.budget_usage_percentage * data.budget) / 100).toFixed(2),
-  );
+  if (String(data.budget_scope_type || "").toUpperCase() === "PORTFOLIO") return true;
+  const timestamp = eventDate(data.usage_updated_timestamp);
+  const usage = Number(data.budget_usage_percentage), budget = Number(data.budget);
+  if (!Number.isFinite(usage) || usage < 0 || !Number.isFinite(budget) || budget <= 0) throw new Error("Invalid campaign budget-usage event");
+  const adType = normalizeCampaignAdType(data.advertising_product_type);
+  const isOutOfBudget = usage >= 100;
+  await observeCampaignStatus({
+    configId: profile.configId, profileId: profile.profileId,
+    campaignId: data.budget_scope_id, adType, dimension: "IN_BUDGET",
+    value: isOutOfBudget ? "OUT_OF_BUDGET" : "IN_BUDGET", timestamp
+  });
+  const schema = adType === "SB" ? sbCampaignsSchema : adType === "SD" ? sdCampaignsSchema : campaignsSchema;
+  // Budget availability is not Enabled/Paused or proof that ads are delivering.
+  // Update tracking only; campaign configuration stays owned by campaign sync.
+  await schema.updateMany({
+    configId: profile.configId, profileId: Number(profile.profileId),
+    campaignId: Number(data.budget_scope_id), reportDate: moment(timestamp).tz(profile.timezone || "UTC").format("YYYY-MM-DD"),
+    $or: [{ "budgetTracking.lastUpdated": { $lte: timestamp } }, { "budgetTracking.lastUpdated": { $exists: false } }],
+  }, {
+    $set: {
+      "budgetTracking.estimatedSpend": Number((usage * budget / 100).toFixed(2)),
+      "budgetTracking.lastUsagePercentage": usage, "budgetTracking.lastUpdated": timestamp,
+      "budgetTracking.isOutOfBudget": isOutOfBudget
+    }
+  });
+  return true;
+}
 
-  let adTypeSchema = campaignsSchema;
+async function updateKeywordsHourlyData(data, profile, meta = {}) {
+  // Same validation and row identity as the real-time worker.
+  const instructions = trafficInstructions(data, profile);
+  const idempotencyKey = stagedMessageKey(data, meta);
+  const leaseOwner = `staged-traffic-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
 
-  if (data.advertising_product_type == "sb") {
-    adTypeSchema = sbCampaignsSchema;
+  const lease = await acquireMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+  if (lease.status === "COMPLETED") return true;
+  if (lease.status === "BUSY") throw new Error(`Traffic message ${idempotencyKey} is currently leased`);
+  const leaseDoc = lease.doc;
+
+  try {
+    if (!leaseDoc?.hourlyApplied) {
+      const { failedErrors } = await applyHourlyTraffic(keywordsHourlyPerformanceSchema, [
+        { key: idempotencyKey, ...instructions.hourly },
+      ]);
+      if (failedErrors.size) throw [...failedErrors.values()][0];
+      await markStagedStep(idempotencyKey, leaseOwner, "hourlyApplied");
+    }
+
+    if (!leaseDoc?.campaignApplied) {
+      await refreshCampaignStreamingTotals(instructions.campaign);
+      await markStagedStep(idempotencyKey, leaseOwner, "campaignApplied");
+    }
+
+    await markMessageCompleted(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+  } catch (error) {
+    await releaseMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner).catch(() => {});
+    throw error;
   }
-  if (data.advertising_product_type == "sd") {
-    adTypeSchema = sdCampaignsSchema;
-  }
-
-  const campaign = await adTypeSchema
-    .findOne({
-      configId: profile.configId,
-      profileId: profile.profileId,
-      campaignId: Number(data.budget_scope_id),
-      reportDate: currentDate,
-    })
-    .lean();
-
-  if (!campaign) return false;
-
-  const result = await adTypeSchema
-    .findOneAndUpdate(
-      { _id: campaign._id },
-      {
-        $set: {
-          "budgetTracking.estimatedSpend": spend,
-          "budgetTracking.lastUsagePercentage": data.budget_usage_percentage,
-          "budgetTracking.lastUpdated": new Date(),
-          status:
-            spend > 0.95 * data.budget ? "OUT_OF_BUDGET" : campaign.status,
-        },
-      },
-      { upsert: true },
-    )
-    .lean();
 
   return true;
 }
 
-async function updateKeywordsHourlyData(data, profile) {
+async function updateConversionData(data, profile, meta = {}) {
   const reportDate = moment(data.time_window_start)
     .tz(profile.timezone)
     .format("YYYY-MM-DD");
@@ -8212,7 +9161,7 @@ async function updateKeywordsHourlyData(data, profile) {
   ) {
     placementName = "Rest of Search";
   } else if (data.placement == "Detail Page on-Amazon") {
-    placementName = "Product pages";
+    placementName = "Product Pages";
   } else if (
     data.placement == "Top of Search on-Amazon" ||
     data.placement == "Top of Search"
@@ -8221,173 +9170,98 @@ async function updateKeywordsHourlyData(data, profile) {
   }
 
   let type = "SP";
-  let adTypeSchema = campaignsSchema;
-  if (data.dataset_id == "sb-traffic") {
-    type = "SB";
-    adTypeSchema = sbCampaignsSchema;
-  }
-  if (data.dataset_id == "sd-traffic") {
-    type = "SD";
-    adTypeSchema = sdCampaignsSchema;
-  }
+  if (data.dataset_id == "sb-conversion") type = "SB";
+  if (data.dataset_id == "sd-conversion") type = "SD";
+
+  const currentSales = Number(data.attributed_sales_7d ?? data.attributed_sales_14d ?? 0) || 0;
+  const currentUnits = Number(
+    data.attributed_units_ordered_7d ?? data.attributed_units_ordered_14d ?? data.units_sold_14d ?? 0,
+  ) || 0;
+  const currentOrders = Number(
+    data.attributed_conversions_7d ?? data.attributed_conversions_14d ?? data.attributed_units_ordered_7d ?? 0,
+  ) || 0;
+
+  // Snapshot version: a timestamp in the message if Amazon sends one, otherwise when SQS
+  // received it, otherwise when it was staged. Older snapshots never replace newer ones.
+  const version = validDate(data.last_updated_date_time || data.event_time || data.usage_updated_timestamp || data.timestamp)
+    || validDate(meta.sentAt)
+    || validDate(meta.stagedAt);
+
+  const idempotencyKey = stagedMessageKey(data, meta);
+  const leaseOwner = `staged-conv-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  const lease = await acquireMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+  if (lease.status === "COMPLETED") return true;
+  if (lease.status === "BUSY") throw new Error(`Conversion message ${idempotencyKey} is currently leased`);
+  const leaseDoc = lease.doc;
+
+  const campaignId = Number(data.campaign_id);
+  const hourlyFilter = {
+    configId: profile.configId,
+    profileId: profile.profileId,
+    reportDate,
+    campaignId,
+    adGroupId: Number(data.ad_group_id),
+    keywordId: Number(data.keyword_id || data.target_id),
+    placement: placementName,
+    startTime,
+    type,
+  };
 
   try {
-    await processedSQSMessageSchema.create(
-      [{ idempotencyId: data.idempotency_id }],
-    );
-  } catch (error) {
-    const isDuplicate = error?.code === 11000
-      || error?.keyPattern?.idempotencyId
-      || error?.writeErrors?.some((e) => e.code === 11000)
-      || (typeof error?.message === "string" && error.message.includes("E11000"));
-    if (isDuplicate) return true;
-    write_logs({ message: `[updateKeywordsHourlyData Error] ${error?.message || error}`, log_type: "error" });
-    return true;
-  }
+    if (!leaseDoc?.conversionApplied) {
+      await applyHourlyConversion(keywordsHourlyPerformanceSchema, {
+        filter: hourlyFilter,
+        set: {
+          marketplaceId: data.marketplace_id,
+          sales: currentSales,
+          units: currentUnits,
+          orders: currentOrders,
+          endTime,
+        },
+        version,
+      });
+      await markStagedStep(idempotencyKey, leaseOwner, "conversionApplied");
+    }
 
-  await keywordsHourlyPerformanceSchema
-    .findOneAndUpdate(
-      {
+    if (!leaseDoc?.campaignApplied) {
+      await refreshCampaignStreamingTotals({
         configId: profile.configId,
         profileId: profile.profileId,
+        campaignId,
         reportDate,
-        campaignId: Number(data.campaign_id),
-        adGroupId: Number(data.ad_group_id),
-        keywordId: Number(data.keyword_id || data.target_id),
-        placement: placementName,
-        startTime,
         type,
-      },
-      {
-        $inc: {
-          impressions: data.impressions || 0,
-          clicks: data.clicks || 0,
-          spends: data.cost || 0,
-        },
-        $set: {
-          keywordText: data.keyword_text,
-          matchType: data.match_type,
-          marketplaceId: data.marketplace_id,
-          endTime: endTime,
-        },
-      },
-      { upsert: true, new: true },
-    )
-    .lean();
+      });
+      await markStagedStep(idempotencyKey, leaseOwner, "campaignApplied");
+    }
 
-  await incrementCampaignTotals(
-    adTypeSchema,
-    profile,
-    reportDate,
-    Number(data.campaign_id),
-    {
-      impressions: data.impressions || 0,
-      clicks: data.clicks || 0,
-      spend: data.cost || 0,
-    },
-  );
+    await markMessageCompleted(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+  } catch (error) {
+    await releaseMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner).catch(() => {});
+    throw error;
+  }
 
   return true;
 }
 
-async function updateConversionData(data, profile) {
-  const reportDate = moment(data.time_window_start)
-    .tz(profile.timezone)
-    .format("YYYY-MM-DD");
-  const startTime = moment(data.time_window_start)
-    .tz(profile.timezone)
-    .format("HH:mm");
-  const endTime = moment(data.time_window_start)
-    .tz(profile.timezone)
-    .add(1, "hours")
-    .format("HH:mm");
-
-  let placementName = "";
-  if (
-    data.placement == "Other on-Amazon" ||
-    data.placement == "Other Placements"
-  ) {
-    placementName = "Rest of Search";
-  } else if (data.placement == "Detail Page on-Amazon") {
-    placementName = "Product pages";
-  } else if (
-    data.placement == "Top of Search on-Amazon" ||
-    data.placement == "Top of Search"
-  ) {
-    placementName = "Top of Search";
+// Store the raw management event once. With an idempotency key the row gets a
+// deterministic _id, so a retry after a later step failed cannot add a duplicate row.
+async function saveBidDataOnce(profile, parsedData, idempotencyKey) {
+  const doc = {
+    configId: profile?.configId,
+    profileId: Number(profile?.profileId) || profile?.profileId,
+    ...(typeof parsedData === "object" && parsedData !== null ? parsedData : {}),
+  };
+  if (idempotencyKey) {
+    const digest = createHash("sha256")
+      .update(`bidData:${profile?.configId}:${profile?.profileId}:${idempotencyKey}`)
+      .digest();
+    doc._id = new mongoose.Types.ObjectId(digest.subarray(0, 12));
   }
-
-  let type = "SP";
-  let adTypeSchema = campaignsSchema;
-  if (data.dataset_id == "sb-conversion") {
-    type = "SB";
-    adTypeSchema = sbCampaignsSchema;
-  }
-  if (data.dataset_id == "sd-conversion") {
-    type = "SD";
-    adTypeSchema = sdCampaignsSchema;
-  }
-
   try {
-    await processedSQSMessageSchema.create(
-      [{ idempotencyId: data.idempotency_id }],
-    );
+    await new bidDataSchema(doc).save();
   } catch (error) {
-    const isDuplicate = error?.code === 11000
-      || error?.keyPattern?.idempotencyId
-      || error?.writeErrors?.some((e) => e.code === 11000)
-      || (typeof error?.message === "string" && error.message.includes("E11000"));
-    if (isDuplicate) return true;
-    write_logs({ message: `[updateConversionData Error] ${error?.message || error}`, log_type: "error" });
-    return true;
+    if (!(idempotencyKey && isDuplicateKeyError(error))) throw error;
   }
-
-  const prevDoc = await keywordsHourlyPerformanceSchema
-    .findOneAndUpdate(
-      {
-        configId: profile.configId,
-        profileId: profile.profileId,
-        reportDate,
-        campaignId: Number(data.campaign_id),
-        adGroupId: Number(data.ad_group_id),
-        keywordId: Number(data.keyword_id || data.target_id),
-        placement: placementName,
-        startTime,
-        type,
-      },
-      {
-        $set: {
-          marketplaceId: data.marketplace_id,
-          sales: data.attributed_sales_7d,
-          units: data.attributed_units_ordered_7d,
-          orders: data.attributed_units_ordered_7d,
-          endTime: endTime,
-        },
-      },
-      { upsert: true, new: false },
-    )
-    .lean();
-
-  const prevSales = Number(prevDoc?.sales) || 0;
-  const prevUnits = Number(prevDoc?.units) || 0;
-  const prevOrders = Number(prevDoc?.orders) || 0;
-  const currentSales = Number(data.attributed_sales_7d) || 0;
-  const currentUnits = Number(data.attributed_units_ordered_7d) || 0;
-  const currentOrders = Number(data.attributed_units_ordered_7d) || 0;
-
-  await incrementCampaignTotals(
-    adTypeSchema,
-    profile,
-    reportDate,
-    Number(data.campaign_id),
-    {
-      sales: currentSales - prevSales,
-      units: currentUnits - prevUnits,
-      orders: currentOrders - prevOrders,
-    },
-  );
-
-  return true;
 }
 
 async function updateCampaignManagementData(data, profile) {
@@ -8400,19 +9274,38 @@ async function updateCampaignManagementData(data, profile) {
     }
   }
 
-  try {
-    if (parsedData?.idempotency_id) {
-      await new processedSQSMessageSchema({
-        idempotencyId: parsedData.idempotency_id,
-      }).save();
-    }
-  } catch (e) {
-    ams_write_logs({
-      message: `[updateCampaignManagementData SQS Deduplication] ${e?.message || e}`,
-      log_type: "error",
-    });
-    return true;
+  const idempotencyKey = parsedData?.idempotency_id ? String(parsedData.idempotency_id) : null;
+  const useLease = Boolean(
+    idempotencyKey &&
+    typeof processedSQSMessageSchema?.findOneAndUpdate === "function" &&
+    typeof acquireMessageLease === "function",
+  );
+  const leaseOwner = useLease ? `staged-camp-mgmt-${process.pid}-${Math.random().toString(36).slice(2, 10)}` : null;
+
+  if (useLease) {
+    const lease = await acquireMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+    if (lease.status === "COMPLETED") return true;
+    if (lease.status === "BUSY") throw new Error(`Campaign management message ${idempotencyKey} is currently leased`);
   }
+
+  try {
+    const campaignIdentity = parsedData?.campaign_id || parsedData?.campaignId || parsedData?.data?.campaign_id;
+    const streamTimestamp = parsedData?.last_updated_date_time || parsedData?.event_timestamp;
+    const streamType = normalizeCampaignAdType(parsedData?.advertising_product_type || parsedData?.ad_product);
+    if (campaignIdentity && (parsedData?.state || parsedData?.delivery_status || parsedData?.serving_status)) {
+      const timestamp = eventDate(streamTimestamp);
+      const previous = await bidDataSchema.findOne({
+        configId: profile.configId, profileId: Number(profile.profileId),
+        campaign_id: { $in: [String(campaignIdentity), Number(campaignIdentity)] }, dataset_id: "ads-campaign-management-campaigns",
+      }).sort({ last_updated_date_time: -1, createdAt: -1 }).lean();
+      const common = { configId: profile.configId, profileId: profile.profileId, campaignId: campaignIdentity, adType: streamType };
+      if (previous?.state && previous?.last_updated_date_time && Number.isFinite(+new Date(previous.last_updated_date_time))) {
+        await observeCampaignStatus({ ...common, dimension: "STATE", value: String(previous.state).toUpperCase(), timestamp: previous.last_updated_date_time });
+      }
+      if (parsedData.state) await observeCampaignStatus({ ...common, dimension: "STATE", value: String(parsedData.state).toUpperCase(), timestamp });
+      const delivery = parsedData.delivery_status || parsedData.serving_status;
+      if (delivery) await observeCampaignStatus({ ...common, dimension: "DELIVERY", value: String(delivery).toUpperCase(), timestamp });
+    }
 
   try {
     const campaignId = parsedData?.campaign_id || parsedData?.campaignId || parsedData?.data?.campaign_id;
@@ -8515,34 +9408,7 @@ async function updateCampaignManagementData(data, profile) {
           }
         }
 
-        // Compare status / state safely
-        if (
-          prevParsed?.state &&
-          parsedData?.state &&
-          prevParsed.state !== parsedData.state
-        ) {
-          const existingStateChange = await campaignChangeHistorySchema.findOne({
-            configId: profile.configId,
-            profileId: numericProfileId,
-            changeLevel: numericCampaignId,
-            changeType: "Update State",
-            newValue: parsedData.state,
-            createdAt: { $gte: new Date(Date.now() - 5 * 60 * 1000) },
-          }).lean();
-
-          if (!existingStateChange) {
-            await campaignChangeHistorySchema.create({
-              configId: profile.configId,
-              profileId: numericProfileId,
-              changeLevel: numericCampaignId,
-              changeType: "Update State",
-              oldValue: prevParsed.state,
-              newValue: parsedData.state,
-              updatedFrom: "Amazon Stream",
-              type: "SP",
-            });
-          }
-        }
+        // Status observations were persisted before the message dedup marker above.
 
         // Compare placement adjustments safely
         const oldPlacements = prevParsed?.optimizations?.bid_settings?.bid_adjustments?.placement_bid_adjustments || [];
@@ -8550,7 +9416,7 @@ async function updateCampaignManagementData(data, profile) {
         const placementNames = {
           TOP_OF_SEARCH: "Top of Search",
           REST_OF_SEARCH: "Rest of Search",
-          PRODUCT_PAGE: "Product pages",
+          PRODUCT_PAGE: "Product Pages",
         };
         for (const newAdj of newPlacements) {
           const oldAdj = oldPlacements.find((o) => o.placement === newAdj.placement);
@@ -8594,17 +9460,27 @@ async function updateCampaignManagementData(data, profile) {
     });
   }
 
-  try {
-    await new bidDataSchema({
-      configId: profile?.configId,
-      profileId: Number(profile?.profileId) || profile?.profileId,
-      ...(typeof parsedData === "object" && parsedData !== null ? parsedData : {}),
-    }).save();
+    await saveBidDataOnce(profile, parsedData, idempotencyKey);
+
+    if (useLease) {
+      await markMessageCompleted(processedSQSMessageSchema, idempotencyKey, leaseOwner, { managementApplied: true });
+    } else if (idempotencyKey) {
+      try {
+        await new processedSQSMessageSchema({ idempotencyId: idempotencyKey }).save();
+      } catch (dupErr) {
+        const isDup = dupErr?.code === 11000 || dupErr?.code === 11001 || (typeof dupErr?.message === "string" && dupErr.message.includes("E11000"));
+        if (!isDup) throw dupErr;
+      }
+    }
   } catch (e) {
+    if (useLease) {
+      await releaseMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner).catch(() => {});
+    }
     ams_write_logs({
       message: `[updateCampaignManagementData Save] ${e?.message || e}`,
       log_type: "error",
     });
+    throw e;
   }
 
   return true;
@@ -8620,22 +9496,23 @@ async function updateAdgroupManagementData(data, profile) {
     }
   }
 
-  try {
-    if (parsedData?.idempotency_id) {
-      await new processedSQSMessageSchema({
-        idempotencyId: parsedData.idempotency_id,
-      }).save();
-    }
-  } catch (e) {
-    ams_write_logs({
-      message: `[updateAdgroupManagementData SQS Deduplication] ${e?.message || e}`,
-      log_type: "error",
-    });
-    return true;
+  const idempotencyKey = parsedData?.idempotency_id ? String(parsedData.idempotency_id) : null;
+  const useLease = Boolean(
+    idempotencyKey &&
+    typeof processedSQSMessageSchema?.findOneAndUpdate === "function" &&
+    typeof acquireMessageLease === "function",
+  );
+  const leaseOwner = useLease ? `staged-ag-mgmt-${process.pid}-${Math.random().toString(36).slice(2, 10)}` : null;
+
+  if (useLease) {
+    const lease = await acquireMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+    if (lease.status === "COMPLETED") return true;
+    if (lease.status === "BUSY") throw new Error(`Adgroup management message ${idempotencyKey} is currently leased`);
   }
 
   try {
-    const adGroupId = parsedData?.ad_group_id || parsedData?.adGroupId || parsedData?.data?.ad_group_id;
+    try {
+      const adGroupId = parsedData?.ad_group_id || parsedData?.adGroupId || parsedData?.data?.ad_group_id;
     const campaignId = parsedData?.campaign_id || parsedData?.campaignId || parsedData?.data?.campaign_id;
 
     if (adGroupId && profile?.configId) {
@@ -8795,17 +9672,26 @@ async function updateAdgroupManagementData(data, profile) {
     });
   }
 
-  try {
-    await new bidDataSchema({
-      configId: profile?.configId,
-      profileId: Number(profile?.profileId) || profile?.profileId,
-      ...(typeof parsedData === "object" && parsedData !== null ? parsedData : {}),
-    }).save();
+    await saveBidDataOnce(profile, parsedData, idempotencyKey);
+
+    if (useLease) {
+      await markMessageCompleted(processedSQSMessageSchema, idempotencyKey, leaseOwner, { managementApplied: true });
+    } else if (idempotencyKey) {
+      try {
+        await new processedSQSMessageSchema({ idempotencyId: idempotencyKey }).save();
+      } catch (dupErr) {
+        if (!isDuplicateKeyError(dupErr)) throw dupErr;
+      }
+    }
   } catch (e) {
+    if (useLease) {
+      await releaseMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner).catch(() => {});
+    }
     ams_write_logs({
       message: `[updateAdgroupManagementData Save] ${e?.message || e}`,
       log_type: "error",
     });
+    throw e;
   }
 
   return true;
@@ -8821,36 +9707,25 @@ async function updateTargetManagementData(data, profile) {
     }
   }
 
-  try {
-    if (parsedData?.idempotency_id) {
-      await new processedSQSMessageSchema({
-        idempotencyId: parsedData.idempotency_id,
-      }).save();
-    }
-  } catch (e) {
-    ams_write_logs({
-      message: `[updateTargetManagementData SQS Deduplication] ${e?.message || e}`,
-      log_type: "error",
-    });
-    return true;
+  const idempotencyKey = parsedData?.idempotency_id ? String(parsedData.idempotency_id) : null;
+  const useLease = Boolean(
+    idempotencyKey &&
+    typeof processedSQSMessageSchema?.findOneAndUpdate === "function" &&
+    typeof acquireMessageLease === "function",
+  );
+  const leaseOwner = useLease ? `staged-tgt-mgmt-${process.pid}-${Math.random().toString(36).slice(2, 10)}` : null;
+
+  if (useLease) {
+    const lease = await acquireMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner);
+    if (lease.status === "COMPLETED") return true;
+    if (lease.status === "BUSY") throw new Error(`Target management message ${idempotencyKey} is currently leased`);
   }
 
-  // 1. Maintain backward compatibility with bidData
   try {
-    await new bidDataSchema({
-      configId: profile?.configId,
-      profileId: Number(profile?.profileId) || profile?.profileId,
-      ...(typeof parsedData === "object" && parsedData !== null ? parsedData : {}),
-    }).save();
-  } catch (e) {
-    ams_write_logs({
-      message: `[updateTargetManagementData Save bidData] ${e?.message || e}`,
-      log_type: "error",
-    });
-  }
+    // 1. Maintain backward compatibility with bidData
+    await saveBidDataOnce(profile, parsedData, idempotencyKey);
 
-  // 2. Save structured record in targetingHistory table
-  try {
+    // 2. Save structured record in targetingHistory table
     const rawTargetId = String(parsedData?.target_id || parsedData?.targetId || "");
     const campaignId = String(parsedData?.campaign_id || parsedData?.campaignId || "");
     const adGroupId = String(parsedData?.ad_group_id || parsedData?.adGroupId || "");
@@ -9005,6 +9880,15 @@ async function updateTargetManagementData(data, profile) {
     // (e.g. user just updated bid from our portal, or identical AMS event received),
     // DO NOT insert a duplicate entry in targetingHistory!
     if (newBid !== null && prevRecord && Number(prevRecord.bid) === Number(newBid)) {
+      if (useLease) {
+        await markMessageCompleted(processedSQSMessageSchema, idempotencyKey, leaseOwner, { managementApplied: true });
+      } else if (idempotencyKey) {
+        try {
+          await new processedSQSMessageSchema({ idempotencyId: idempotencyKey }).save();
+        } catch (dupErr) {
+          if (!isDuplicateKeyError(dupErr)) throw dupErr;
+        }
+      }
       return true;
     }
 
@@ -9039,11 +9923,25 @@ async function updateTargetManagementData(data, profile) {
       creation_date_time: parsedData?.creation_date_time || "",
       source: "Amazon Marketing Stream",
     }).save();
+
+    if (useLease) {
+      await markMessageCompleted(processedSQSMessageSchema, idempotencyKey, leaseOwner, { managementApplied: true });
+    } else if (idempotencyKey) {
+      try {
+        await new processedSQSMessageSchema({ idempotencyId: idempotencyKey }).save();
+      } catch (dupErr) {
+        if (!isDuplicateKeyError(dupErr)) throw dupErr;
+      }
+    }
   } catch (historyErr) {
+    if (useLease) {
+      await releaseMessageLease(processedSQSMessageSchema, idempotencyKey, leaseOwner).catch(() => {});
+    }
     ams_write_logs({
       message: `[updateTargetManagementData Save targetingHistory] ${historyErr?.message || historyErr}`,
       log_type: "error",
     });
+    throw historyErr;
   }
 
   return true;
@@ -9083,13 +9981,12 @@ exports.saveCamapignBidThreshold = async (req, res) => {
     const configId = req?.config?.configId;
     const { profileId, campaignId, minBid, maxBid, targetACOS } = req.body;
 
-    await campaignBidThresholdSchema
+    const thresholdScope = { configId, profileId, campaignId };
+    const bidFields = ["minBid", "maxBid", "targetACOS"];
+    const previousValue = await readAuditValues(campaignBidThresholdSchema, thresholdScope, bidFields);
+    const updatedThreshold = await campaignBidThresholdSchema
       .findOneAndUpdate(
-        {
-          configId,
-          profileId,
-          campaignId,
-        },
+        thresholdScope,
         {
           $set: {
             maxBid,
@@ -9108,10 +10005,11 @@ exports.saveCamapignBidThreshold = async (req, res) => {
     });
     await logAudit(
       "CAMPAIGN_BID_THRESHOLD",
-      `Campaign ${campaign?.name} bid threshold saved successfully.`,
+      `Campaign ${campaign?.name || campaignId} bid threshold saved successfully.`,
       {
-        ...(!campaign?.campaignName && { campaignId }),
-        campaignName: campaign?.campaignName,
+        configId, profileId, campaignId, resourceType: "campaign", resourceId: String(campaignId),
+        previousValue, newValue: auditValues(updatedThreshold, bidFields),
+        campaignName: campaign?.name,
         minBid,
         maxBid,
         targetACOS,
@@ -9510,16 +10408,8 @@ exports.cronMaxBidSetting = async () => {
             thresholdMap.set(t.campaignId, t);
           });
 
-          const users = await profileBasedPermissionModel
-            ?.findOne({
-              profileId: profile.profileId,
-              configId: profile.configId,
-              hasAccess: true,
-            })
-            .sort({ createdAt: 1 })
-            .lean();
-
           const bulkOps = [];
+          const auditEntries = [];
 
           await Promise.all(
             campaignData.map(async (row) => {
@@ -9535,17 +10425,15 @@ exports.cronMaxBidSetting = async () => {
                 (row.productPrice * (targetACOS / 100)).toFixed(2),
               );
 
-              await logAudit(
-                "CAMPAIGN_BID_THRESHOLD",
-                `Campaign ${row?.name} bid threshold saved successfully.`,
-                {
-                  ...(!row?.name && { campaignId: row?.campaignId }),
-                  campaignName: row?.name,
-                  maxBid,
-                  targetACOS,
-                },
-                users?.userId || req?.user?.id,
-              );
+              auditEntries.push({
+                event: "CAMPAIGN_BID_THRESHOLD", actorType: "system", source: "worker",
+                configId: profile.configId, profileId: profile.profileId,
+                resourceType: "campaign", resourceId: String(row.campaignId),
+                message: "Scheduled campaign bid threshold updated",
+                previousValue: auditValues(threshold, ["maxBid", "targetACOS"]),
+                newValue: { maxBid, targetACOS },
+                metadata: { campaignName: row.name },
+              });
 
               bulkOps.push({
                 updateOne: {
@@ -9563,6 +10451,7 @@ exports.cronMaxBidSetting = async () => {
 
           if (bulkOps.length) {
             await campaignBidThresholdSchema.bulkWrite(bulkOps);
+            await logAuditBatch(auditEntries);
           }
 
           const createCronHistory = new cronJobHistorySchema({
@@ -9740,11 +10629,15 @@ exports.addTargetings = async (req, res) => {
       });
 
       const campaign = await campaignsSchema.findOne({
+        configId,
+        profileId,
         campaignId: item?.campaignId,
-      });
+      }).lean();
       const adGroup = await adGroupsSchema.findOne({
+        configId,
+        profileId,
         adGroupId: item?.adGroupId,
-      });
+      }).lean();
 
       await logAudit(
         "SEARCH_TERM_ADD_AS_KEYWORD",
@@ -9810,11 +10703,15 @@ exports.addNegativeTargetings = async (req, res) => {
       });
 
       const campaign = await campaignsSchema.findOne({
+        configId,
+        profileId,
         campaignId: item?.campaignId,
-      });
+      }).lean();
       const adGroup = await adGroupsSchema.findOne({
+        configId,
+        profileId,
         adGroupId: item?.adGroupId,
-      });
+      }).lean();
 
       await logAudit(
         "SEARCH_TERM_ADD_AS_NEGATIVE_KEYWORD",
@@ -9843,6 +10740,73 @@ exports.addNegativeTargetings = async (req, res) => {
     });
   }
 };
+
+
+const getOutOfBudgetAggregationCondition = () => ({
+  $or: [
+    { $eq: ["$campaign.campaignStatus", "OUT_OF_BUDGET"] },
+    { $eq: ["$campaign.campaignStatus", "out_of_budget"] },
+    { $eq: ["$campaign.status", "OUT_OF_BUDGET"] },
+    { $eq: ["$campaign.status", "out_of_budget"] },
+    { $eq: ["$latestStatus.status", "OUT_OF_BUDGET"] },
+    { $eq: ["$latestStatus.status", "out_of_budget"] },
+    {
+      $gte: [
+        { $ifNull: ["$latestStatus.budgetTracking.lastUsagePercentage", { $ifNull: ["$campaign.budgetTracking.lastUsagePercentage", 0] }] },
+        100,
+      ],
+    },
+    {
+      $and: [
+        { $gt: [{ $ifNull: ["$latestStatus.budget", "$campaign.budget"] }, 0] },
+        {
+          $gte: [
+            { $ifNull: ["$latestStatus.budgetTracking.estimatedSpend", { $ifNull: ["$campaign.budgetTracking.estimatedSpend", 0] }] },
+            { $ifNull: ["$latestStatus.budget", "$campaign.budget"] },
+          ],
+        },
+      ],
+    },
+    {
+      $and: [
+        { $gt: [{ $ifNull: ["$latestStatus.budget", "$campaign.budget"] }, 0] },
+        {
+          $gte: [
+            { $ifNull: ["$latestStatus.dailySpend", { $ifNull: ["$campaign.dailySpend", 0] }] },
+            { $ifNull: ["$latestStatus.budget", "$campaign.budget"] },
+          ],
+        },
+      ],
+    },
+    {
+      $and: [
+        { $gt: [{ $ifNull: ["$latestStatus.budget", "$campaign.budget"] }, 0] },
+        { $gte: ["$campaign.spend", { $ifNull: ["$latestStatus.budget", "$campaign.budget"] }] },
+      ],
+    },
+    {
+      $and: [
+        { $gt: [{ $ifNull: ["$latestStatus.budget", "$campaign.budget"] }, 0] },
+        { $gte: ["$spend", { $ifNull: ["$latestStatus.budget", "$campaign.budget"] }] },
+      ],
+    },
+    {
+      $and: [
+        { $gt: [{ $ifNull: ["$latestStatus.timeInBudget", { $ifNull: ["$campaign.timeInBudget", 0] }] }, 0] },
+        { $lt: [{ $ifNull: ["$latestStatus.timeInBudget", { $ifNull: ["$campaign.timeInBudget", 100] }] }, 100] },
+        { $gt: [{ $ifNull: ["$latestStatus.budget", "$campaign.budget"] }, 0] },
+        {
+          $or: [
+            { $gte: ["$campaign.spend", { $multiply: [{ $ifNull: ["$latestStatus.budget", "$campaign.budget"] }, 0.8] }] },
+            { $gte: ["$spend", { $multiply: [{ $ifNull: ["$latestStatus.budget", "$campaign.budget"] }, 0.8] }] },
+            { $gte: [{ $ifNull: ["$latestStatus.budgetTracking.estimatedSpend", 0] }, { $multiply: [{ $ifNull: ["$latestStatus.budget", "$campaign.budget"] }, 0.8] }] },
+            { $gte: [{ $ifNull: ["$latestStatus.dailySpend", 0] }, { $multiply: [{ $ifNull: ["$latestStatus.budget", "$campaign.budget"] }, 0.8] }] },
+          ],
+        },
+      ],
+    },
+  ],
+});
 
 exports.campaignPipeline = (query, toDate, type = "SP") => {
   const matchStage = {
@@ -9978,9 +10942,22 @@ exports.campaignPipeline = (query, toDate, type = "SP") => {
         costType: "$campaign.costType",
         clicks: 1,
         name: "$campaign.name",
-        status: "$campaign.campaignStatus",
-        budget: "$campaign.budget",
-        todayBudget: "$campaign.budget",
+        status: {
+          $cond: [
+            getOutOfBudgetAggregationCondition(),
+            "OUT_OF_BUDGET",
+            "$campaign.campaignStatus",
+          ],
+        },
+        isOutOfBudget: {
+          $cond: [
+            getOutOfBudgetAggregationCondition(),
+            true,
+            false,
+          ],
+        },
+        budget: { $ifNull: ["$latestStatus.budget", "$campaign.budget"] },
+        todayBudget: { $ifNull: ["$latestStatus.budget", "$campaign.budget"] },
         todaySpend: "$campaign.spend",
         totalBudget: 1,
         timeInBudget: 1,
@@ -10173,8 +11150,23 @@ exports.sbCampaignPipeline = (query, toDate) => {
         costType: "$campaign.costType",
         clicks: 1,
         name: "$campaign.name",
-        status: "$campaign.campaignStatus",
-        budget: "$campaign.budget",
+        status: {
+          $cond: [
+            getOutOfBudgetAggregationCondition(),
+            "OUT_OF_BUDGET",
+            "$campaign.campaignStatus",
+          ],
+        },
+        isOutOfBudget: {
+          $cond: [
+            getOutOfBudgetAggregationCondition(),
+            true,
+            false,
+          ],
+        },
+        budget: { $ifNull: ["$latestStatus.budget", "$campaign.budget"] },
+        todayBudget: { $ifNull: ["$latestStatus.budget", "$campaign.budget"] },
+        todaySpend: "$spend",
         cpc: {
           $round: [
             {
@@ -10363,8 +11355,23 @@ exports.sdCampaignPipeline = (query, toDate) => {
         costType: "$campaign.costType",
         clicks: 1,
         name: "$campaign.name",
-        status: "$campaign.campaignStatus",
-        budget: "$campaign.budget",
+        status: {
+          $cond: [
+            getOutOfBudgetAggregationCondition(),
+            "OUT_OF_BUDGET",
+            "$campaign.campaignStatus",
+          ],
+        },
+        isOutOfBudget: {
+          $cond: [
+            getOutOfBudgetAggregationCondition(),
+            true,
+            false,
+          ],
+        },
+        budget: { $ifNull: ["$latestStatus.budget", "$campaign.budget"] },
+        todayBudget: { $ifNull: ["$latestStatus.budget", "$campaign.budget"] },
+        todaySpend: "$spend",
         cpc: {
           $round: [
             {
@@ -10639,4 +11646,3 @@ exports.cronMonitorSQSMessageCount = async () => {
 
 exports.processReportFileStream = processReportFileStream;
 exports.spGenerateReport = spGenerateReport;
-exports.incrementCampaignTotals = incrementCampaignTotals;

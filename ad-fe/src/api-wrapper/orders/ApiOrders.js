@@ -22,5 +22,10 @@ const ApiGetStateWiseOrderCount = (data) => {
         .then(res => res.data).catch(res => res.data)
 }
 
-export { ApiGetAllOrders, ApiGetOrderReport, ApiGetStateWiseOrderCount }
+const ApiSyncVendorOrders = (data) => {
+    return axios.post(`${api}syncVendorOrders`, data, { headers: { ...headers, 'x-skip-loader': true } })
+        .then(res => res.data).catch(res => res.data)
+}
+
+export { ApiGetAllOrders, ApiGetOrderReport, ApiGetStateWiseOrderCount, ApiSyncVendorOrders }
 

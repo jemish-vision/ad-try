@@ -6,6 +6,7 @@ import { tableStyles } from "../../../helper/table/TableStyle";
 import { ApiRuleEffectedBudgets } from "../../../api-wrapper/budgetRule/ApiBudgetRule";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "../../../components/ui/dialog";
 import { Button } from "../../../components/ui/button";
+import { FiRefreshCw } from "react-icons/fi";
 
 const AD_TABS = [
     { key: "All", label: "All" },
@@ -40,25 +41,26 @@ function BudgetRuleConfirmationModel({
         setShowModal(false);
     };
 
-    useEffect(() => {
-        const fetchData = async () => {
-            setLoading(true);
-            try {
-                const res = await ApiRuleEffectedBudgets(ruleId);
-                if (res?.isSuccess) {
-                    setRawData({
-                        SP: res.data?.SP || [],
-                        SB: res.data?.SB || [],
-                        SD: res.data?.SD || [],
-                    });
-                }
-            } catch (err) {
-                console.error(err);
-            } finally {
-                setLoading(false);
+    const fetchData = async () => {
+        if (!ruleId) return;
+        setLoading(true);
+        try {
+            const res = await ApiRuleEffectedBudgets(ruleId);
+            if (res?.isSuccess) {
+                setRawData({
+                    SP: res.data?.SP || [],
+                    SB: res.data?.SB || [],
+                    SD: res.data?.SD || [],
+                });
             }
-        };
+        } catch (err) {
+            console.error(err);
+        } finally {
+            setLoading(false);
+        }
+    };
 
+    useEffect(() => {
         if (showModal && ruleId) fetchData();
     }, [showModal, ruleId]);
 
@@ -200,12 +202,14 @@ function BudgetRuleConfirmationModel({
             selector: (row) => row.status,
             cell: (row) => {
                 const isEnabled = row.status === "ENABLED";
+                const isOOB = row.status === "OUT_OF_BUDGET" || row.status === "out_of_budget";
                 return (
                     <span className={`inline-block px-2 py-0.5 rounded text-[11px] font-semibold whitespace-nowrap border ${
                         isEnabled ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30" :
+                        isOOB ? "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30" :
                         "bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30"
                     }`}>
-                        {row.status === "ENABLED" ? t("Enabled") : row.status === "PAUSED" ? t("Paused") : row.status === "ARCHIVED" ? t("Archived") : t(row.status)}
+                        {row.status === "ENABLED" ? t("Enabled") : row.status === "PAUSED" ? t("Paused") : row.status === "ARCHIVED" ? t("Archived") : isOOB ? t("Out of Budget") : t(row.status)}
                     </span>
                 );
             },
@@ -270,7 +274,7 @@ function BudgetRuleConfirmationModel({
             width: "130px"
         },
         {
-            name: t("Orders"),
+            name: t("Purchases"),
             selector: (row) => row.orders ?? 0,
             right: true,
             width: "100px"
@@ -352,18 +356,31 @@ function BudgetRuleConfirmationModel({
                     {/* Body */}
                     <div className="px-6 py-4 flex flex-col gap-3">
                         {/* Tabs */}
-                        <div className="campaign-type-tabs">
-                            {AD_TABS.map(({ key, label }) => (
-                                <button
-                                    key={key}
-                                    type="button"
-                                    className={`tab-btn${activeTab === key ? " active" : ""}`}
-                                    onClick={() => setActiveTab(key)}
-                                >
-                                    {t(label)}
-                                    <span className="tab-badge">{tabCount(key)}</span>
-                                </button>
-                            ))}
+                        <div className="flex items-center justify-between flex-wrap gap-2">
+                            <div className="campaign-type-tabs">
+                                {AD_TABS.map(({ key, label }) => (
+                                    <button
+                                        key={key}
+                                        type="button"
+                                        className={`tab-btn${activeTab === key ? " active" : ""}`}
+                                        onClick={() => setActiveTab(key)}
+                                    >
+                                        {t(label)}
+                                        <span className="tab-badge">{tabCount(key)}</span>
+                                    </button>
+                                ))}
+                            </div>
+                            <button
+                                type="button"
+                                id="budget-rule-confirm-refresh-btn"
+                                onClick={fetchData}
+                                disabled={loading}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-200/90 dark:border-white/10 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-sky-500/50 hover:bg-sky-50/50 dark:hover:bg-white/5 transition-all duration-150 cursor-pointer shadow-sm active:scale-95 disabled:opacity-50 disabled:cursor-wait"
+                                title={t("Refresh data")}
+                            >
+                                <FiRefreshCw className={`text-slate-500 dark:text-slate-400 ${loading ? "animate-spin text-sky-500" : ""}`} size={12} />
+                                <span>{t("Refresh")}</span>
+                            </button>
                         </div>
 
                         {/* Info row */}

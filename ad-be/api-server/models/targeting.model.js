@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { snapshotTargetingExistsIndex } = require("../constants/recommendationSnapshotIndexes");
 const { calcMetrics } = require("../helper/common");
 const targetingSchema = new mongoose.Schema(
   {
@@ -84,6 +85,10 @@ const targetingSchema = new mongoose.Schema(
       trim: true,
       default: 0,
     },
+    cpc: { type: Number, default: 0 },
+    ctr: { type: Number, default: 0 },
+    cvr: { type: Number, default: 0 },
+    conversionRate: { type: Number, default: 0 },
     keywordBid: {
       type: Number,
       trim: true,
@@ -107,6 +112,13 @@ const targetingSchema = new mongoose.Schema(
     timezone: {
       type: String,
       trim: true,
+    },
+    lastImportRunId: {
+      type: String,
+      trim: true,
+    },
+    importSourceVersion: {
+      type: Number,
     },
   },
   { timestamps: true }
@@ -158,68 +170,11 @@ targetingSchema.index(
 );
 
 targetingSchema.index({
-  campaignId: 1,
-  adGroupId: 1,
-  targetId: 1,
-  profileId: 1,
-  reportDate: 1
-});
-
-targetingSchema.index({
-  reportDate: 1,
-  campaignId: 1,
-  adGroupId: 1,
-  targetId: 1,
-  profileId: 1
-});
-
-targetingSchema.index({
-  campaignId: 1,
-  adGroupId: 1,
-  targetId: 1,
-  profileId: 1,
-  reportDate: 1,
-  impressions: 1,
-  clicks: 1,
-  orders: 1,
-  spend: 1,
-  sales: 1
-});
-
-targetingSchema.index({
   configId: 1,
   profileId: 1,
   targeting: 1,
   matchType: 1
 }, { name: "lookup_fast_index" });
-
-targetingSchema.index({
-  configId: 1,
-  profileId: 1,
-  reportDate: 1,
-  keywordType: 1,
-  status: 1,
-  campaignId: 1,
-  targeting: 1,
-  matchType: 1,
-  adGroupId: 1,
-  impressions: 1,
-  clicks: 1,
-  spend: 1,
-  sales: 1,
-  orders: 1
-}, { name: "keyword_analysis_covered_index" });
-
-targetingSchema.index(
-  {
-    configId: 1,
-    profileId: 1,
-    reportDate: 1,
-    campaignId: 1,
-    targetId: 1
-  },
-  { name: "keyword_analysis_campaign_target" }
-);
 
 // 🔵 Auto-calc before SAVE
 targetingSchema.pre("save", function (next) {
@@ -245,7 +200,9 @@ targetingSchema.pre("findOneAndUpdate", function () {
   this.setUpdate({ $set: { ...tempDoc, ...m } });
 });
 
-targetingSchema.index({ profileId: 1, reportDate: 1, campaignId: 1, adGroupId: 1, targeting: 1 });
 targetingSchema.index({ configId: 1, profileId: 1, status: 1, reportDate: 1, targeting: 1 });
+targetingSchema.index({ createdAt: 1 });
+
+targetingSchema.index(snapshotTargetingExistsIndex.key, { name: snapshotTargetingExistsIndex.name });
 
 module.exports = new mongoose.model("targeting", targetingSchema);

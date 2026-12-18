@@ -15,8 +15,9 @@ const CronJobHistory = lazy(() => import("../layout/views/cronJobHistory/CronJob
 const CronJobSchedular = lazy(() => import("../layout/views/cronJobSchedular/CronJobSchedular"));
 const ProductList = lazy(() => import("../layout/views/productList/ProductList"));
 const InventoryManagement = lazy(() => import("../layout/views/inventoryManagement/Inventory"));
-const WarehouseDetails = lazy(() => import("../layout/views/warehouseDetails/WarehouseDetails"));
+const WarehouseInventoryRoute = lazy(() => import("../layout/views/warehouseDetails/WarehouseInventoryRoute"));
 const ProductPerformance = lazy(() => import("../layout/views/productPerformance/ProductPerformance"));
+const CompetitorComparison = lazy(() => import("../layout/views/competitorComparison/CompetitorComparison"));
 const FbaPlanning = lazy(() => import("../layout/views/fbaPlanning/FbaPlanning"));
 const MfnToFbaPage = lazy(() => import("../layout/views/fbaPlanning/MfnToFbaPage"));
 const ReconciliationReimbursement = lazy(() => import("../layout/views/reconciliationReimbursement/ReconciliationReimbursement"));
@@ -43,6 +44,9 @@ const Placement = lazy(() => import("../layout/views/placement/Placement"));
 const Holidays = lazy(() => import("../layout/views/holidays/Holidays"));
 const Coupons = lazy(() => import("../layout/views/coupons/Coupons"));
 const AiAssistantPage = lazy(() => import("../layout/views/aiAssistant/AiAssistantPage"));
+const AiCreditsPage = lazy(() => import("../layout/views/aiCredits/AiCreditsPage"));
+const AiKeysPage = lazy(() => import("../layout/views/aiKeys/AiKeysPage"));
+const AiCreditsAdmin = lazy(() => import("../layout/views/aiCredits/admin/AiCreditsAdmin"));
 
 const AdminDashboard = lazy(() => import("../layout/views/adminDashboard/AdminDashboard"));
 const OwnerDashboard = lazy(() => import("../layout/views/adminDashboard/OwnerDashboard"));
@@ -55,12 +59,15 @@ const CronJob = lazy(() => import("../layout/views/cronJob/CronJob"));
 const Packages = lazy(() => import("../layout/views/packages/Packages"));
 const Retention = lazy(() => import("../layout/views/retention/Retention"));
 const SupportTicket = lazy(() => import("../layout/views/supportTicket/SupportTicket"));
+const UnansweredQuestions = lazy(() => import("../layout/views/unansweredQuestions/UnansweredQuestions"));
+const ApiCapacity = lazy(() => import("../layout/views/apiCapacity/ApiCapacity"));
 const AuthSupportChat = lazy(() => import("../layout/views/supportTicket/AuthSupportChat"));
 const RuleBlockedTime = lazy(() => import("../layout/views/ruleBlockedTime/RuleBlockedTime"));
 const DealsDashboard = lazy(() => import("../layout/views/deals-dashboard/DealsDashboard"));
 const UserGuide = lazy(() => import("../layout/views/userGuide/UserGuide"));
 const Profile = lazy(() => import("../layout/views/Profile/Profile"));
 const PurchasePlans = lazy(() => import("../layout/views/PurchasePlans"));
+const SyncDiagnostic = lazy(() => import("../layout/views/superAdmin/SyncDiagnostic"));
 
 const PagesRoutes = [
   {
@@ -239,7 +246,7 @@ const PagesRoutes = [
   },
   {
     path: "/warehouse-inventory",
-    component: <WarehouseDetails />,
+    component: <WarehouseInventoryRoute />,
     exact: true,
     name: "Warehouse Inventory",
   },
@@ -248,6 +255,12 @@ const PagesRoutes = [
     component: <ProductPerformance />,
     exact: true,
     name: "Product Performance",
+  },
+  {
+    path: "/competitor-comparison",
+    component: <CompetitorComparison />,
+    exact: true,
+    name: "Competitor Comparison",
   },
   {
     path: "/fba-planning",
@@ -430,6 +443,18 @@ const PagesRoutes = [
     name: "Support Ticket",
   },
   {
+    path: "/unanswered-questions",
+    component: <UnansweredQuestions />,
+    exact: true,
+    name: "Chatbot Gaps",
+  },
+  {
+    path: "/api-capacity",
+    component: <ApiCapacity />,
+    exact: true,
+    name: "API Capacity & Usage",
+  },
+  {
     path: "/support-ticket/:ticketId?",
     component: <AuthSupportChat />,
     exact: true,
@@ -459,5 +484,30 @@ const PagesRoutes = [
     exact: true,
     name: "AI Assistant",
   },
+  {
+    path: "/ai-credits",
+    component: <AiCreditsPage />,
+    exact: true,
+    name: "AI Credits",
+  },
+  {
+    path: "/ai-keys",
+    component: <AiKeysPage />,
+    exact: true,
+    name: "AI API Keys",
+  },
+  {
+    path: "/ai-credits-admin",
+    component: <AiCreditsAdmin />,
+    exact: true,
+    name: "AI Credit Management",
+  },
 ];
+PagesRoutes.push({
+  path: "/sync-diagnostic",
+  component: <SyncDiagnostic />,
+  exact: true,
+  name: "Sync Diagnostic",
+});
+
 export default PagesRoutes;

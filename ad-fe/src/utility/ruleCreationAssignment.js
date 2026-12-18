@@ -12,9 +12,15 @@ export function assignCampaignsToDraft(draft, selectedIds, campaigns) {
     }
   }
   if (!Object.values(campaignIds).some((ids) => ids.length)) return null;
+  const isNoCondition = !Array.isArray(draft.conditions) || draft.conditions.length === 0;
   const query = {};
   for (const type of Object.keys(campaignIds)) {
-    const original = draft.query?.[type] ?? '{}';
+    if (isNoCondition) {
+      query[type] = '';
+      continue;
+    }
+    const raw = draft.query?.[type];
+    const original = typeof raw === 'string' && raw.trim() === '' ? '{}' : (raw ?? '{}');
     const conditions = typeof original === 'string' ? JSON.parse(original) : original;
     query[type] = JSON.stringify({ ...conditions, campaignId: { $in: campaignIds[type] } });
   }

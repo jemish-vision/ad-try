@@ -1,11 +1,17 @@
 import React, { forwardRef, useRef, useCallback, useEffect, useState, useContext, useMemo, useImperativeHandle } from "react";
 import { useTranslation } from "react-i18next";
 import { AgGridReact } from "ag-grid-react";
+import { ModuleRegistry, AllCommunityModule } from "ag-grid-community";
+import { AllEnterpriseModule } from "ag-grid-enterprise";
+
 import "ag-grid-community/styles/ag-grid.css";
 import "ag-grid-community/styles/ag-theme-alpine.css";
 import { ApiListGetColumns, ApiListUpdateColumns } from "../../api-wrapper/columns/ApiColumns";
 import { ProfileContext } from "../../helper/usecontext/useContext";
 import CustomizeColumns from "../../helper/modal/CustomizeColumns";
+import { createRowIdentityMap } from "./rowIdentity.mjs";
+
+ModuleRegistry.registerModules([AllCommunityModule, AllEnterpriseModule]);
 
 const DEFAULT_PAGE_SIZES = [10, 25, 50, 100];
 
@@ -51,6 +57,9 @@ export const CustomNoRowsOverlay = () => {
 };
 
 const GRID_ICONS = {
+  menu: '<i class="fa-solid fa-ellipsis-vertical custom-header-menu-icon"></i>',
+  menuAlt: '<i class="fa-solid fa-ellipsis-vertical custom-header-menu-icon"></i>',
+  columnMenu: '<i class="fa-solid fa-ellipsis-vertical custom-header-menu-icon"></i>',
   sortAscending: '<i class="fa-solid fa-arrow-up custom-sort-icon"></i>',
   sortDescending: '<i class="fa-solid fa-arrow-down custom-sort-icon"></i>',
   sortUnSort: '<i class="fa-solid fa-sort custom-sort-icon"></i>',
@@ -114,6 +123,7 @@ const AgTable = forwardRef(function AgTable(
     isLoading = false,
     onRefresh,
     enableCustomizeColumns = true,
+    sideBar = false,
     ...rest
   },
   ref
@@ -226,20 +236,26 @@ const AgTable = forwardRef(function AgTable(
         return { ...col, _isInternal: true, order: index - 100, hide: false };
       }
       const fallbackOrder = (col.order !== undefined && col.order !== 9999) ? col.order : (index + 1);
-      const matched = savedCols.find(
-        (sc) => (sc.title && sc.title === col.title) || (col.field && sc.field && sc.field === col.field)
-      );
+      // Match by colId first: grouped/dynamic columns can share the same title
+      // (e.g. "Stock" for every FC in the SKU matrix), so title matching alone
+      // collapses their saved width/order onto one another.
+      const matched =
+        savedCols.find((sc) => sc.colId && sc.colId === (col.colId || col.field)) ||
+        savedCols.find(
+          (sc) => (sc.title && sc.title === col.title) || (col.field && sc.field && sc.field === col.field)
+        );
       if (matched) {
         return {
           ...col,
           order: (matched.order !== undefined && matched.order !== 9999) ? matched.order : fallbackOrder,
-          hide: matched.isDisplay === false,
-          ...(matched.width ? { width: matched.width, flex: null } : {}),
+          hide: col.lockVisible ? false : matched.isDisplay === false,
+          ...(matched.width ? { width: Math.max(matched.width, col.minWidth || 0), flex: null } : {}),
         };
       }
       return {
         ...col,
         order: fallbackOrder,
+        hide: false,
       };
     });
   }, [normalizedColumnDefs, savedCols]);
@@ -289,9 +305,15 @@ const AgTable = forwardRef(function AgTable(
       .sort((a, b) => (a._originalIndex ?? 0) - (b._originalIndex ?? 0));
 
     // 2. Visible user columns sorted strictly by order ascending
-    const userVisibleCols = activeCols
+    let userVisibleCols = activeCols
       .filter((c) => !c._isInternal && !c.hide)
       .sort((a, b) => ((a.order ?? 999) - (b.order ?? 999)) || ((a._originalIndex ?? 0) - (b._originalIndex ?? 0)));
+
+    const tagIndex = userVisibleCols.findIndex((c) => c.field === "isNew" || c.colId === "isNew");
+    if (tagIndex > 1 && String(savePageName || "").startsWith("Recommendation_") && (userVisibleCols[tagIndex]?.order ?? 999) >= userVisibleCols.length) {
+      const [tagCol] = userVisibleCols.splice(tagIndex, 1);
+      userVisibleCols.splice(1, 0, tagCol);
+    }
 
     // 3. Hidden columns placed at the end
     const hiddenCols = activeCols
@@ -318,7 +340,7 @@ const AgTable = forwardRef(function AgTable(
         applyOrder: true,
       });
     }
-  }, [ref]);
+  }, [ref, savePageName]);
 
   // ── Fetch Custom Columns from API on mount ───────────────────────────────
   useEffect(() => {
@@ -353,7 +375,7 @@ const AgTable = forwardRef(function AgTable(
             title: col.title,
             field: col.field,
             order: matched.order ?? (index + 1),
-            isDisplay: Boolean(matched.isDisplay),
+            isDisplay: col.lockVisible ? true : Boolean(matched.isDisplay),
             ...(matched.width ? { width: matched.width } : {}),
           };
         }
@@ -361,7 +383,7 @@ const AgTable = forwardRef(function AgTable(
           title: col.title,
           field: col.field,
           order: 9999,
-          isDisplay: false,
+          isDisplay: Boolean(col.lockVisible || col.isDefault),
         };
       });
 
@@ -406,9 +428,31 @@ const AgTable = forwardRef(function AgTable(
 
   useEffect(() => {
     const api = gridApiInstanceRef.current || (typeof ref === "object" && ref?.current?.api);
+    if (!api || !Array.isArray(rowData)) return;
+    if (typeof api.setGridOption === "function") {
+      api.setGridOption("rowData", rowData);
+    }
+    if (rowData.length > 0) {
+      if (typeof api.hideOverlay === "function") api.hideOverlay();
+      const hasAutoHeight = (columnDefsRef.current ?? []).some((c) => c?.autoHeight);
+      if (hasAutoHeight) {
+        requestAnimationFrame(() => {
+          if (typeof api.resetRowHeights === "function") {
+            api.resetRowHeights();
+          }
+        });
+      }
+    }
+  }, [rowData, ref]);
+
+  useEffect(() => {
+    const api = gridApiInstanceRef.current || (typeof ref === "object" && ref?.current?.api);
     if (!api) return;
+    if (typeof api.setGridOption === "function") {
+      api.setGridOption("loading", false);
+    }
     if (isGridLoading) {
-      if (typeof api.showLoadingOverlay === "function") api.showLoadingOverlay();
+      if (typeof api.hideOverlay === "function") api.hideOverlay();
     } else {
       if (rowData && rowData.length > 0) {
         if (typeof api.hideOverlay === "function") api.hideOverlay();
@@ -429,6 +473,23 @@ const AgTable = forwardRef(function AgTable(
     },
     ...externalDefaultColDef,
   }), [externalDefaultColDef, t]);
+
+  const rowIds = useMemo(() => createRowIdentityMap(rowData), [rowData]);
+  const pinnedRowIds = useMemo(
+    () => createRowIdentityMap(pinnedBottomRowData, 'pinned'), [pinnedBottomRowData]
+  );
+  // Resolve against the supplied rows: getRowId does not receive a node/index.
+  const getRowId = useCallback(
+    (params) => {
+      if (typeof rest.getRowId === "function") {
+        return rest.getRowId(params);
+      }
+      const data = params?.data;
+      return (params.rowPinned ? pinnedRowIds.get(data) : rowIds.get(data))
+        ?? pinnedRowIds.get(data);
+    },
+    [rest.getRowId, rowIds, pinnedRowIds]
+  );
 
   const getRowClass = useCallback(({ rowIndex, data }) => {
     if (data?.isTotalRow) return "";
@@ -476,6 +537,7 @@ const AgTable = forwardRef(function AgTable(
         const matched = normalizedColumnDefs.find((c) => (c.colId || c.field) === col.colId);
         if (matched?._isInternal) return null;
         return {
+          colId: col.colId,
           title: matched?.title || col.colId,
           field: matched?.field || col.colId,
           isDisplay: !col.hide,
@@ -502,15 +564,18 @@ const AgTable = forwardRef(function AgTable(
     }
   }, [normalizedColumnDefs, savePageName, ref]);
 
-  const handleColumnResizeStart = useCallback(() => {
-    isResizingRef.current = true;
-  }, []);
-
   const handleColumnResized = useCallback((params) => {
-    if (params.finished && isResizingRef.current) {
-      isResizingRef.current = false;
-      handleColumnSaved();
+    // Ignore programmatic column-state applications (our own applyColumnState).
+    if (!params || params.source === "api") return;
+    // AG Grid has no "columnResizeStarted" event, so track the start from the
+    // first in-progress resize event instead of relying on a start handler.
+    if (!params.finished) {
+      isResizingRef.current = true;
+      return;
     }
+    if (!isResizingRef.current) return;
+    isResizingRef.current = false;
+    handleColumnSaved();
   }, [handleColumnSaved]);
 
   const handleDragStopped = useCallback(() => {
@@ -525,17 +590,23 @@ const AgTable = forwardRef(function AgTable(
     const el = gridWrapperRef.current;
     if (!el) return;
 
-    let target = null;
     const handleWheel = (e) => {
       if (!e.shiftKey || e.deltaY === 0) return;
-      if (!target || !el.contains(target)) {
-        target =
-          el.querySelector(".ag-center-cols-viewport") ||
-          el.querySelector(".ag-body-viewport") ||
-          el.querySelector(".ag-body-horizontal-scroll-viewport");
-      }
-      if (target) {
-        target.scrollLeft += e.deltaY;
+      const scrollMaster =
+        el.querySelector(".ag-body-horizontal-scroll-viewport") ||
+        el.querySelector(".ag-center-cols-viewport") ||
+        el.querySelector(".ag-body-viewport");
+
+      if (scrollMaster) {
+        scrollMaster.scrollLeft += e.deltaY;
+        const headerViewport = el.querySelector(".ag-header-viewport");
+        const centerCols = el.querySelector(".ag-center-cols-viewport");
+        if (headerViewport && scrollMaster !== headerViewport) {
+          headerViewport.scrollLeft = scrollMaster.scrollLeft;
+        }
+        if (centerCols && scrollMaster !== centerCols) {
+          centerCols.scrollLeft = scrollMaster.scrollLeft;
+        }
         e.preventDefault();
       }
     };
@@ -545,6 +616,37 @@ const AgTable = forwardRef(function AgTable(
       el.removeEventListener("wheel", handleWheel);
     };
   }, []);
+
+  // ── Auto-recalculate layout on container resize / navigation mount ───────
+  useEffect(() => {
+    const el = gridWrapperRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+
+    let rafId = null;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const { width, height: h } = entry.contentRect;
+        if (width > 0 && h > 0) {
+          const api = gridApiInstanceRef.current || (typeof ref === "object" && ref?.current?.api);
+          if (api) {
+            cancelAnimationFrame(rafId);
+            rafId = requestAnimationFrame(() => {
+              const hasAutoHeight = (columnDefsRef.current ?? []).some((c) => c?.autoHeight);
+              if (hasAutoHeight && typeof api.resetRowHeights === "function") {
+                api.resetRowHeights();
+              }
+            });
+          }
+        }
+      }
+    });
+
+    observer.observe(el);
+    return () => {
+      cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
+  }, [ref]);
 
   const activeColumnDefsToPass = useMemo(() => {
     const activeCols = customColumnDefs.length ? customColumnDefs : normalizedColumnDefs;
@@ -600,8 +702,15 @@ const AgTable = forwardRef(function AgTable(
       >
         <AgGridReact
           ref={internalGridRef}
+          theme={rest.theme || "legacy"}
+          getRowId={getRowId}
           onGridReady={(params) => {
             gridApiInstanceRef.current = params.api;
+            if (Array.isArray(rowData) && rowData.length > 0) {
+              if (typeof params.api.setGridOption === "function") {
+                params.api.setGridOption("rowData", rowData);
+              }
+            }
             const activeDefs = customColumnDefs.length ? customColumnDefs : normalizedColumnDefs;
             if (activeDefs?.length) {
               applyGridColumnOrdering(activeDefs);
@@ -640,7 +749,6 @@ const AgTable = forwardRef(function AgTable(
 
           // ── Column state ────────────────────────────────────────────────
           onColumnMoved={onColumnMoved}
-          onColumnResizeStarted={handleColumnResizeStart}
           onColumnResized={handleColumnResized}
           onDragStopped={handleDragStopped}
           onColumnVisible={onColumnVisible}
@@ -653,6 +761,7 @@ const AgTable = forwardRef(function AgTable(
           tooltipHideDelay={3000}
 
           // ── Custom Overlays ─────────────────────────────────────────────
+          loading={false}
           loadingOverlayComponent={CustomLoadingOverlay}
           noRowsOverlayComponent={CustomNoRowsOverlay}
           suppressNoRowsOverlay={isGridLoading}
@@ -672,7 +781,7 @@ const AgTable = forwardRef(function AgTable(
           suppressRowVirtualisation={false}
 
           // Column sidebar
-          sideBar={GRID_SIDEBAR}
+          sideBar={sideBar || false}
 
           {...rest}
         />

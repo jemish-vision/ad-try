@@ -1,3 +1,4 @@
+const { createRunJobSafely } = require("./runJobSafely.helper");
 const pLimit = require("p-limit").default;
 const cron = require("node-cron");
 const mongoose = require("mongoose");
@@ -19,6 +20,7 @@ const { cronRequestReview } = require("../api-server/controllers/order.controlle
 const { cronNegativeListingFromAmazon } = require("../api-server/controllers/keyword.controller");
 const { cronProductUnavailabilityCheck } = require("../api-server/controllers/productAds.controller");
 const { cronReminderForReimbursement } = require("../api-server/controllers/reconciliationReimbursement.controller");
+const { cronDailySystemHealthAudit } = require("../api-server/controllers/systemHealthAudit.controller");
 const { pingHeartbeat, sendThrottledCronAlert } = require("../api-server/helper/heartbeat.helper");
 const { processStagedReportBatches } = require("../api-server/services/reportBatchWriter.service");
 
@@ -51,7 +53,7 @@ const taskHandlers = {
     RefreshToken: async () => { /* Managed distributed and on-demand via amazonAuth.service */ },
     RulesUpdate: async () => { await runJobSafely("Rules Update", removePausedCampaignFromRules); },
     MaxBidSetting: async () => { await runJobSafely("Max Bid Setting", cronMaxBidSetting); },
-    RecommendationSnapshot: async () => { await runJobSafely("Recommendation Snapshot", cronRecommendationSnapshot); },
+    RecommendationSnapshot: cronRecommendationSnapshot,
     ProductUnavailabilityCheck: async () => { await runJobSafely("Product Unavailability Check", cronProductUnavailabilityCheck); },
     RenewalReminder: async () => { await runJobSafely("Renewal Reminder", cronSendSubscriptionRenewalEmail); },
     NegativeListing: async () => { await runJobSafely("Negative Listing", cronNegativeListingFromAmazon); },
@@ -66,6 +68,7 @@ const taskHandlers = {
 
     DisconnectReminder: async () => { await runJobSafely("Disconnect Reminder", cronDisconnectReminder); },
     StuckSyncReset: async () => { await runJobSafely("Stuck Sync Reset", resetStuckSyncRecords); },
+    DailySystemHealthAudit: cronDailySystemHealthAudit,
 
     // --- Migrated to BullMQ hourly-sync-queue (hourlySync.worker.js) ---
     // ReportBatchWriter: async () => {
@@ -79,15 +82,14 @@ const running = new Set();
 
 const JOB_TIMEOUT_MS = {
     default: 10 * 60 * 1000,
+    RecommendationSnapshot: 15 * 60 * 1000,
 };
 
-const withTimeout = (promise, ms, name) => {
-    let timer;
-    const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`Job ${name} exceeded ${ms}ms timeout`)), ms);
-    });
-    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-};
+const { withDrainingTimeout } = require("./drainingTimeout.helper");
+const withTimeout = (promise, ms, name) => withDrainingTimeout(promise, ms, name, error => {
+    cron_logs({ message: `[worker-fast] ${error.message}; retaining task guard and worker slot until execution settles`, log_type: "error" });
+    return sendThrottledCronAlert(name, error);
+});
 
 function scheduleJobs(jobList) {
     jobList.forEach(job => {
@@ -120,9 +122,13 @@ function scheduleJobs(jobList) {
                 const timeoutMs = JOB_TIMEOUT_MS[taskName] ?? JOB_TIMEOUT_MS.default;
 
                 try {
-                    await GLOBAL_LIMIT(() =>
-                        runJobSafely(taskName, () => withTimeout(Promise.resolve(taskHandlers[taskName]()), timeoutMs, taskName))
-                    );
+                    const execute = () => withTimeout(Promise.resolve(taskHandlers[taskName]()), timeoutMs, taskName);
+                    // The audit records its own history, including failed health results.
+                    await GLOBAL_LIMIT(() => taskName === "DailySystemHealthAudit"
+                        ? execute()
+                        : runJobSafely(taskName, execute));
+                } catch (error) {
+                    cron_logs({ message: `[worker-fast] ${taskName}: ${error.message}`, log_type: "error" });
                 } finally {
                     running.delete(taskName);
                     cron_logs({ message: `[worker-fast] ${taskName} finished in ${Date.now() - startedAt}ms`, log_type: "info" });
@@ -135,17 +141,7 @@ function scheduleJobs(jobList) {
     });
 }
 
-const runJobSafely = async (taskName, fn) => {
-    if (typeof fn !== "function") return;
-    try {
-        cron_logs({ message: `[worker-fast] Started: ${taskName}`, log_type: "info" });
-        await fn();
-        cron_logs({ message: `[worker-fast] Ended: ${taskName}`, log_type: "info" });
-    } catch (error) {
-        cron_logs({ message: `[worker-fast] Failed: ${taskName}, Error:${error.message || error}`, log_type: "error" });
-        await sendThrottledCronAlert(taskName, error);
-    }
-};
+const runJobSafely = createRunJobSafely("worker-fast");
 
 const startCronChangeStream = () => {
     if (mongoose.connection.readyState !== 1) {

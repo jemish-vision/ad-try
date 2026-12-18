@@ -32,11 +32,12 @@ export const addRuleTourConfig = {
         { target: "#rule-date-filter", icon: Calendar, title: "Date Filter", content: "Select the lookback window for the performance data.", blockTargetInteraction: true },
         { target: "#rule-days-since", icon: CalendarBlank, title: "Days Since", content: "Toggle and specify days since creation if applicable.", blockTargetInteraction: true },
         { target: "#rule-type", icon: SlidersHorizontal, title: "Rule Type", content: "Choose when this rule should evaluate and run.", blockTargetInteraction: true },
+        { target: "#targeting-auto-revert-on-end", icon: SlidersHorizontal, title: "Auto-revert changes after End Date", content: "Restores initial values unless someone or another rule changed them in the meantime.", blockTargetInteraction: true },
         { target: "#rule-conditions", icon: Target, title: "Conditions", content: "Define performance thresholds that trigger the rule.", blockTargetInteraction: true },
         { target: "#rule-actions", icon: Lightning, title: "Actions", content: "Specify exactly how much to adjust the budgets or bids.", blockTargetInteraction: true },
         { target: "#rule-rule-days", icon: Calendar, title: "Rule Days", content: "Select specific days of the week or intervals to run.", blockTargetInteraction: true },
         { target: "#rule-revert-section", icon: ClockCounterClockwise, title: "Revert Changes", content: "Enable to automatically restore previous bids, budgets, or statuses when the time slot or active day ends.", blockTargetInteraction: true },
-        { target: "#rule-hourly-bid-section", icon: Clock, title: "Hourly Bid & Budget Dayparting", content: "Toggle to replace fixed rule times with multi-slot dayparting. Configure custom percentage adjustments (+% or -%) for specific time windows throughout the day.", blockTargetInteraction: true },
+        { target: "#rule-hourly-bid-section", icon: Clock, title: "Hourly Bid & Budget Dayparting", content: "Choose start and end times for each adjustment. The original value is restored when the schedule ends.", blockTargetInteraction: true },
         { target: "#rule-rule-times", icon: Clock, title: "Rule Times", content: "When hourly mode is off, set the exact execution times when the rule should run.", blockTargetInteraction: true },
         { target: "#rule-submit", icon: FloppyDisk, title: "Submit", content: "Save and activate your new automated rule.", blockTargetInteraction: true },
         { target: "#rule-close .btn-close", icon: XCircle, title: "Close Window", content: "Click here to close the modal and return to the rules page.", requireClick: true }

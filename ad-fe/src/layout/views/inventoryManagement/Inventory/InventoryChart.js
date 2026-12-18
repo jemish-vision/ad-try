@@ -33,7 +33,7 @@ const getMetrics = (t) => [
 ];
 
 // ── Stat pill ─────────────────────────────────────────────────────────────────
-function StatPill({ label, fbaVal, fbmVal, fbaColor, fbmColor, unit = "", isDark }) {
+function StatPill({ label, primaryTag = "FBA", secondaryTag = "FBM", fbaVal, fbmVal, fbaColor, fbmColor, unit = "", isDark }) {
     return (
         <div style={{
             background: isDark ? "var(--glass-bg)" : "#ffffff",
@@ -58,7 +58,7 @@ function StatPill({ label, fbaVal, fbmVal, fbaColor, fbmColor, unit = "", isDark
             }}>
                 <div className="flex items-center" style={{ gap: 8 }}>
                     <div style={{ width: 8, height: 8, borderRadius: "50%", background: fbaColor, flexShrink: 0 }} />
-                    <span style={{ fontSize: 11, color: isDark ? "var(--text-secondary)" : "#64748b", fontWeight: 600 }}>FBA</span>
+                    <span style={{ fontSize: 11, color: isDark ? "var(--text-secondary)" : "#64748b", fontWeight: 600 }}>{primaryTag}</span>
                     <span style={{ fontSize: 15, fontWeight: 800, color: isDark ? "var(--text-primary)" : "#1e293b", marginLeft: 2 }}>
                         {typeof fbaVal === "number" && !Number.isInteger(fbaVal)
                             ? fbaVal.toFixed(1)
@@ -67,7 +67,7 @@ function StatPill({ label, fbaVal, fbmVal, fbaColor, fbmColor, unit = "", isDark
                 </div>
                 <div className="flex items-center" style={{ gap: 8 }}>
                     <div style={{ width: 8, height: 8, borderRadius: "50%", background: fbmColor, flexShrink: 0 }} />
-                    <span style={{ fontSize: 11, color: isDark ? "var(--text-secondary)" : "#64748b", fontWeight: 600 }}>FBM</span>
+                    <span style={{ fontSize: 11, color: isDark ? "var(--text-secondary)" : "#64748b", fontWeight: 600 }}>{secondaryTag}</span>
                     <span style={{ fontSize: 15, fontWeight: 800, color: isDark ? "var(--text-primary)" : "#1e293b", marginLeft: 2 }}>
                         {typeof fbmVal === "number" && !Number.isInteger(fbmVal)
                             ? fbmVal.toFixed(1)
@@ -80,7 +80,7 @@ function StatPill({ label, fbaVal, fbmVal, fbaColor, fbmColor, unit = "", isDark
 }
 
 // ── Chart canvas ──────────────────────────────────────────────────────────────
-function BarChart({ chartData, isDark }) {
+function BarChart({ chartData, isDark, isVendor = false }) {
     const { t } = useTranslation();
     const canvasRef = useRef(null);
     const chartRef = useRef(null);
@@ -88,8 +88,10 @@ function BarChart({ chartData, isDark }) {
     useEffect(() => {
         if (!canvasRef.current) return;
 
-        const fba = chartData?.find(r => r.fulfillmentType === "FBA");
-        const fbm = chartData?.find(r => r.fulfillmentType === "FBM");
+        const primaryType = isVendor ? "VENDOR" : "FBA";
+        const secondaryType = isVendor ? "DIRECT_FULFILLMENT" : "FBM";
+        const fba = chartData?.find(r => r.fulfillmentType === primaryType);
+        const fbm = chartData?.find(r => r.fulfillmentType === secondaryType);
 
         const labels = [t("Current Stock"), t("Inbound Stock"), t("Days Left (avg)")];
         const fbaVals = [fba?.currentStock ?? 0, fba?.inboundStock ?? 0, fba?.avgDaysLeft ?? 0];
@@ -106,7 +108,7 @@ function BarChart({ chartData, isDark }) {
                 labels,
                 datasets: [
                     {
-                        label: "FBA",
+                        label: isVendor ? t("Vendor") : "FBA",
                         data: fbaVals,
                         backgroundColor: isDark ? ["#2374F2", "#34d399", "#fbbf24"] : ["#1A9FD4", "#0e7d5b", "#b45309"],
                         borderRadius: 6,
@@ -116,7 +118,7 @@ function BarChart({ chartData, isDark }) {
                         borderColor: "transparent",
                     },
                     {
-                        label: "FBM",
+                        label: isVendor ? t("Direct") : "FBM",
                         data: fbmVals,
                         backgroundColor: isDark ? ["#1a7bd4", "#22c55e", "#f59e0b"] : ["#1a7bd4", "#22c55e", "#f59e0b"],
                         borderRadius: 6,
@@ -184,7 +186,7 @@ function BarChart({ chartData, isDark }) {
             chartRef.current?.destroy();
             chartRef.current = null;
         };
-    }, [chartData, isDark, t]);
+    }, [chartData, isDark, isVendor, t]);
 
     return (
         <div style={{ position: "relative", height: 220 }}>
@@ -194,7 +196,7 @@ function BarChart({ chartData, isDark }) {
 }
 
 // ── Main component ────────────────────────────────────────────────────────────
-function InventoryChart({ chartData = [], loading = false }) {
+function InventoryChart({ chartData = [], loading = false, isVendor = false }) {
     const { t } = useTranslation();
     const [isMobile, setIsMobile] = useState(window.innerWidth < 768);
     const [isTablet, setIsTablet] = useState(window.innerWidth >= 768 && window.innerWidth < 1200);
@@ -249,15 +251,21 @@ function InventoryChart({ chartData = [], loading = false }) {
                             {t("Inventory Overview")}
                         </h6>
                         <p style={{ margin: "2px 0 0", fontSize: 12, color: isDark ? "var(--text-secondary)" : "#94a3b8" }}>
-                            {t("FBA vs FBM stock breakdown")}
+                            {isVendor ? t("Vendor vs Direct Fulfillment stock breakdown") : t("FBA vs FBM stock breakdown")}
                         </p>
                     </div>
                 </div>
                 <div className="flex" style={{ gap: 6 }}>
-                    {[
-                        { label: "FBA", color: isDark ? "#2374F2" : "#1A9FD4", bg: isDark ? "rgba(60, 187, 242, 0.12)" : "#E0F4FD" },
-                        { label: "FBM", color: isDark ? "#a78bfa" : "#7c3aed", bg: isDark ? "rgba(167, 139, 250, 0.12)" : "#f5f3ff" },
-                    ].map(b => (
+                    {(isVendor
+                        ? [
+                            { label: t("Vendor"), color: isDark ? "#2374F2" : "#1A9FD4", bg: isDark ? "rgba(60, 187, 242, 0.12)" : "#E0F4FD" },
+                            { label: t("Direct"), color: isDark ? "#a78bfa" : "#7c3aed", bg: isDark ? "rgba(167, 139, 250, 0.12)" : "#f5f3ff" },
+                        ]
+                        : [
+                            { label: "FBA", color: isDark ? "#2374F2" : "#1A9FD4", bg: isDark ? "rgba(60, 187, 242, 0.12)" : "#E0F4FD" },
+                            { label: "FBM", color: isDark ? "#a78bfa" : "#7c3aed", bg: isDark ? "rgba(167, 139, 250, 0.12)" : "#f5f3ff" },
+                        ]
+                    ).map(b => (
                         <span key={b.label} style={{
                             padding: "4px 12px", borderRadius: 20,
                             fontSize: 11, fontWeight: 700,
@@ -333,7 +341,7 @@ function InventoryChart({ chartData = [], loading = false }) {
             ) : (
                 <>
                     {/* Bar chart */}
-                    <BarChart chartData={chartData} isDark={isDark} />
+                    <BarChart chartData={chartData} isDark={isDark} isVendor={isVendor} />
 
                     {/* Stat pills */}
                     <div style={{
@@ -346,8 +354,10 @@ function InventoryChart({ chartData = [], loading = false }) {
                             <StatPill
                                 key={m.key}
                                 label={m.label}
-                                fbaVal={getVal(chartData, "FBA", m.key)}
-                                fbmVal={getVal(chartData, "FBM", m.key)}
+                                primaryTag={isVendor ? t("Vendor") : "FBA"}
+                                secondaryTag={isVendor ? t("Direct") : "FBM"}
+                                fbaVal={getVal(chartData, isVendor ? "VENDOR" : "FBA", m.key)}
+                                fbmVal={getVal(chartData, isVendor ? "DIRECT_FULFILLMENT" : "FBM", m.key)}
                                 fbaColor={m.fbaColor}
                                 fbmColor={m.fbmColor}
                                 unit={m.key === "avgDaysLeft" ? ` ${t("days")}` : ""}

@@ -5,6 +5,8 @@ const pageSchema = require("../models/superAdmin/pages.model");
 const organizationSchema = require("../models/organization.model");
 const mongoose = require("mongoose");
 const { ROLES } = require("../constants/roles");
+const { getPricingContext, priceForPlan, clearRegionCache } = require("../helper/regionalPricing");
+const PricingRegion = require("../models/pricingRegion.model");
 
 exports.getAllPackages = async (req, res) => {
   try {
@@ -15,12 +17,24 @@ exports.getAllPackages = async (req, res) => {
       { $sort: { price: 1 } }
     ];
 
-    const packages = await packageSchema.aggregate(pipeline);
+    let packages = await packageSchema.aggregate(pipeline);
+
+    // Customers see the price for their country (regional pricing); Super Admin sees the stored plans.
+    let pricing = null;
+    if (!isOwner) {
+      const ctx = await getPricingContext(null, req);
+      packages = packages.map((pkg) => {
+        const p = priceForPlan(pkg, ctx);
+        return { ...pkg, monthlyPrice: p.monthlyPrice, yearlyPrice: p.yearlyPrice, price: p.monthlyPrice, currency: p.currency, pricing: p };
+      });
+      pricing = { country: ctx.country, countrySource: ctx.source, regionName: ctx.region?.name || null, currency: ctx.region?.currency || null };
+    }
 
     return res.status(200).json({
       isSuccess: true,
       message: "Packages fetched successfully",
       data: packages,
+      pricing,
     });
 
   } catch (error) {
@@ -31,6 +45,13 @@ exports.getAllPackages = async (req, res) => {
       error: "An internal server error occurred",
     });
   }
+};
+
+// AI credits a month for organizations on the plan: blank = the global standard allowance.
+const parseAiMonthlyCredits = (v) => {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
 };
 
 exports.createPackages = async (req, res) => {
@@ -52,7 +73,8 @@ exports.createPackages = async (req, res) => {
       description,
       features,
       isPopular,
-      pages
+      pages,
+      aiMonthlyCredits,
     } = req.body;
 
     /* -------------------- 1. Validation -------------------- */
@@ -108,6 +130,7 @@ exports.createPackages = async (req, res) => {
       features: Array.isArray(features) ? features : [],
       isPopular: Boolean(isPopular),
       pages: formattedPages,
+      aiMonthlyCredits: parseAiMonthlyCredits(aiMonthlyCredits),
     });
 
     return res.status(200).json({
@@ -183,6 +206,7 @@ exports.updatePackages = async (req, res) => {
       features,
       isPopular,
       pages,
+      aiMonthlyCredits,
     } = req.body;
 
     if (!packageId) {
@@ -220,6 +244,7 @@ exports.updatePackages = async (req, res) => {
       ...(description !== undefined && { description }),
       ...(features !== undefined && { features: Array.isArray(features) ? features : [] }),
       ...(isPopular !== undefined && { isPopular: Boolean(isPopular) }),
+      ...(aiMonthlyCredits !== undefined && { aiMonthlyCredits: parseAiMonthlyCredits(aiMonthlyCredits) }),
     };
 
     if (Array.isArray(pages)) {
@@ -278,6 +303,11 @@ exports.deletePackages = async (req, res) => {
     }
 
     const deletedPackage = await packageSchema.findByIdAndDelete(packageId);
+    // Drop this plan's regional prices too.
+    if (deletedPackage) {
+      await PricingRegion.updateMany({}, { $pull: { prices: { packageId: deletedPackage._id } } });
+      clearRegionCache();
+    }
     if (!deletedPackage) {
       return res.status(203).json({
         isSuccess: false,
@@ -361,6 +391,7 @@ exports.getSubscriptionHistory = async (req, res) => {
               $project: {
                 _id: 1,
                 price: 1,
+                currency: { $ifNull: ["$currency", "$package.currency"] },
                 paymentDate: 1,
                 startDate: 1,
                 endDate: 1,
@@ -381,6 +412,11 @@ exports.getSubscriptionHistory = async (req, res) => {
             { $match: { price: { $gt: 0 } } },
             { $group: { _id: null, amount: { $sum: "$price" } } },
           ],
+          revenueByCurrency: [
+            { $match: { price: { $gt: 0 } } },
+            { $group: { _id: { $toUpper: { $ifNull: ["$currency", { $ifNull: ["$package.currency", "USD"] }] } }, amount: { $sum: "$price" } } },
+            { $sort: { amount: -1 } },
+          ],
         },
       },
     ];
@@ -395,6 +431,8 @@ exports.getSubscriptionHistory = async (req, res) => {
       isSuccess: true,
       data,
       revenue: totalRevenue,
+      // With regional pricing, payments are in several currencies: totals per currency.
+      revenueByCurrency: (result[0]?.revenueByCurrency || []).map((r) => ({ currency: r._id, amount: r.amount })),
       totalRow: totalRecords ? { count: totalRecords } : {},
       currentPageNo: Number(pageNo),
       totalRecords,

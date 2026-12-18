@@ -16,6 +16,8 @@ import { ApiUpdatePlacementBidApplyInAmazon } from "../../../api-wrapper/placeme
 import ViewCampaign from "./ViewCampaign";
 import moment from "moment-timezone";
 import { ProfileContext } from "../../../helper/usecontext/useContext";
+import { AdTypeScopeNote, AdTypeBadge } from "../../../helper/filter/AdTypeScopeNote";
+import { isShowingAllAdTypes } from "../../../helper/filter/adTypeAll";
 import { handleLoader, Link, Toast, useDispatch } from "../../../helper/links/Link";
 import { ShadcnDateRangePicker as DateRangePicker } from "../../../components/ui/date-range-picker";
 import { predefinedRanges } from "../../../common/helper/calendarValues/calendarValues";
@@ -64,6 +66,16 @@ import { buildMongoQuery, formatCondition } from "../../../utility/common";
 import usePageFilter from "../../../helper/filter/usePageFilter";
 import { AppTooltip } from "../../../components/ui/AppTooltip";
 import { openCampaignViewInNewTab, CampaignNameCell } from "../../../utility/campaignNavigation";
+
+/** "SD" / "Sponsored Display" / "sd" → "SD" (same for SP, SB). Unknown → null. */
+const normalizeAdType = (value) => {
+  const v = String(value || "").trim().toUpperCase();
+  if (["SP", "SB", "SD"].includes(v)) return v;
+  if (v === "SPONSORED PRODUCTS") return "SP";
+  if (v === "SPONSORED BRANDS") return "SB";
+  if (v === "SPONSORED DISPLAY") return "SD";
+  return null;
+};
 
 const P = {
   primary: "#1A9FD4",
@@ -129,15 +141,24 @@ const HealthScoreBadge = React.memo(({ healthScore }) => {
 export const getCampaignDeliveryStatus = (row) => {
   if (!row) return { key: "UNKNOWN", label: "-", tooltip: "" };
   const rawStatus = (row.status || "").toUpperCase();
-  const spend = Number(row.spend) || 0;
-  const budget = Number(row.budget) || 0;
+  const dailySpend = row.dailySpend !== undefined && row.dailySpend !== null ? Number(row.dailySpend) : null;
+  const budget = Number(row.latestBudget || row.budget) || 0;
   const timeInBudget = row.timeInBudget !== undefined && row.timeInBudget !== null ? Number(row.timeInBudget) : undefined;
+  const estSpend = Number(row.budgetTracking?.estimatedSpend) || 0;
+  const usagePct = Number(row.budgetTracking?.lastUsagePercentage) || 0;
 
-  // 1. Check Out of Budget (Amazon Ads logic)
+  // 1. Check Out of Budget (Amazon Ads logic based on latest report date status / today's budget tracking & daily spend)
   const isOutOfBudget =
     rawStatus === "OUT_OF_BUDGET" ||
-    (rawStatus === "ENABLED" && budget > 0 && spend >= budget) ||
-    (timeInBudget !== undefined && timeInBudget > 0 && timeInBudget < 100 && budget > 0 && spend >= budget * 0.95);
+    (rawStatus === "ENABLED" && budget > 0 && (
+      usagePct >= 100 ||
+      estSpend >= budget ||
+      (dailySpend !== null && dailySpend >= budget) ||
+      (timeInBudget !== undefined && timeInBudget > 0 && timeInBudget < 100 && (
+        (dailySpend !== null && dailySpend >= budget * 0.8) ||
+        (estSpend >= budget * 0.8)
+      ))
+    ));
 
   if (isOutOfBudget) {
     return {
@@ -409,7 +430,13 @@ function Campaign() {
   }, []);
 
   const { t } = useTranslation();
-  let { profileId, selectedAdType, selectedDate, setSelectedDate } = useContext(ProfileContext);
+  let { profileId, selectedAdType, setSelectedAdType, selectedDate, setSelectedDate, loginUser } = useContext(ProfileContext);
+  const isMockUser = Boolean(loginUser?.isMockUser || localStorage.getItem("isMockUser") === "true");
+  // Combined SP+SB+SD view active on the /campaigns screen?
+  const showAllTypes = isShowingAllAdTypes(
+    typeof window !== "undefined" ? window.location.pathname : "",
+    selectedAdType
+  );
 
   const dispatch = useDispatch();
   const location = useLocation();
@@ -417,6 +444,7 @@ function Campaign() {
 
   const gridRef = useRef(null);
   const lastFetchParamsRef = useRef("");
+  const fetchIdRef = useRef(0);
   const placementPromiseRef = useRef(null);
   const lastPlacementProfileRef = useRef(null);
   const lastFilterProfileRef = useRef(null);
@@ -532,6 +560,8 @@ function Campaign() {
     params.delete("budgetType");
     params.delete("startDate");
     params.delete("endDate");
+    params.delete("fromDate");
+    params.delete("toDate");
     const remaining = params.toString();
     navigate(remaining ? `/campaigns?${remaining}` : "/campaigns", { replace: false });
   };
@@ -618,7 +648,7 @@ function Campaign() {
   }, [selectedRows, tableData]);
 
   const checkOrderColumns = useCallback((title) => {
-    const matchedIndex = visibleColumns?.findIndex((col) => col?.title === title);
+    const matchedIndex = visibleColumns?.findIndex((col) => col?.title === title || (title === "Purchases" && col?.title === "Orders") || (title === "Orders" && col?.title === "Purchases"));
     const matched = matchedIndex !== undefined && matchedIndex !== -1 ? visibleColumns?.[matchedIndex] : undefined;
     return {
       width: matched?.width ?? 200,
@@ -715,7 +745,9 @@ function Campaign() {
       field: "action",
       title: "Action",
       ...(checkOrderColumns("Action")),
-      maxWidth: 70,
+      width: 95,
+      minWidth: 90,
+      maxWidth: 120,
       pinned: disablePinning ? null : "left",
       lockPinned: !disablePinning,
       sortable: false,
@@ -763,6 +795,24 @@ function Campaign() {
         );
       },
     },
+
+    // ── Ad Type (only under the combined "All" view) ─────────────────────
+    ...(showAllTypes ? [{
+      headerName: t("Type"),
+      field: "adType",
+      title: "Type",
+      maxWidth: 90,
+      sortable: true,
+      resizable: true,
+      suppressMovable: true,
+      exportFormatter: (val) => String(val || "").toUpperCase(),
+      cellStyle: { display: "flex", alignItems: "center", justifyContent: "center" },
+      cellRenderer: (params) => {
+        const row = params.data;
+        if (!row || row?.isTotalRow) return null;
+        return <AdTypeBadge type={params.value} />;
+      },
+    }] : []),
 
     // ── Status Column ─────────────────────────────────────────────────────
     {
@@ -970,10 +1020,10 @@ function Campaign() {
     },
     // ── Orders ────────────────────────────────────────────────────────────
     {
-      headerName: t("Orders"),
+      headerName: t("Purchases"),
       field: "orders",
-      title: "Orders",
-      ...(checkOrderColumns("Orders")),
+      title: "Purchases",
+      ...(checkOrderColumns("Purchases")),
       sortable: true,
       resizable: true,
       cellRenderer: (params) => <>{CurrencyFormat(params.value ?? 0)}</>,
@@ -1093,9 +1143,10 @@ function Campaign() {
       ...(checkOrderColumns("Budget Type")),
       sortable: true,
       resizable: true,
-      cellRenderer: (params) => <>{params.value ?? "N/A"}</>,
+      valueFormatter: (params) => (params.value ? String(params.value).toUpperCase() : "N/A"),
+      cellRenderer: (params) => <>{params.value ? String(params.value).toUpperCase() : "N/A"}</>,
     },
-  ], [isMobile, disablePinning, selectAll, selectedRows, handleToggleAll, handleToggleRow, t, visibleColumns, sharedFilterParams, checkOrderColumns]);
+  ], [isMobile, disablePinning, selectAll, selectedRows, handleToggleAll, handleToggleRow, t, visibleColumns, sharedFilterParams, checkOrderColumns, showAllTypes]);
 
   // ── Detail cell renderer params (placement expansion) ────────────────────
   const detailCellRenderer = useCallback((params) => <PlacementDetailCellRenderer {...params} handleSubmit={async () => await ApiListing(arg)} />, [arg]);
@@ -1247,6 +1298,20 @@ function Campaign() {
     return () => clearTimeout(debounce);
   }, [targetACOS]);
 
+  const campaignViewDate = useMemo(() => {
+    const params = new URLSearchParams(location.search);
+    const queryFrom = params.get("fromDate");
+    const queryTo = params.get("toDate");
+    const [from, to] = queryFrom && queryTo
+      ? [queryFrom, queryTo]
+      : [location.state?.fromDate, location.state?.toDate];
+    const start = moment(from, "YYYY-MM-DD", true);
+    const end = moment(to, "YYYY-MM-DD", true);
+    return start.isValid() && end.isValid() && !start.isAfter(end)
+      ? [start.toDate(), end.toDate()]
+      : null;
+  }, [location.search, location.state?.fromDate, location.state?.toDate]);
+
   useEffect(() => {
     const searchParams = new URLSearchParams(location.search);
     const paramCampaignId = searchParams.get("campaignId") || location.state?.campaignId;
@@ -1254,10 +1319,17 @@ function Campaign() {
     const isView = Boolean(paramCampaignId) || Boolean(paramCampaignName) || searchParams.get("view") === "true" || searchParams.get("viewCampaign") === "true" || location.state?.viewCampaign;
 
     if (isView && (paramCampaignId || paramCampaignName)) {
+      // A campaign link (dashboard, search, new tab…) carries the campaign's ad type: switch the global
+      // ad type selector to it, otherwise an SD/SB campaign opened while "SP" is selected shows no data.
+      const linkAdType = normalizeAdType(searchParams.get("type") || location.state?.type);
+      if (linkAdType && linkAdType !== selectedAdType && setSelectedAdType) {
+        setSelectedAdType(linkAdType);
+        localStorage.setItem("adType", linkAdType);
+      }
       setCampaignDetails({
         campaignId: paramCampaignId ? (Number(paramCampaignId) || paramCampaignId) : undefined,
         name: paramCampaignName || "",
-        type: searchParams.get("type") || location.state?.type || "SP",
+        type: normalizeAdType(searchParams.get("type") || location.state?.type) || "SP",
         status: searchParams.get("status") || location.state?.status || "ENABLED",
         budget: searchParams.get("budget") ? Number(searchParams.get("budget")) : (location.state?.budget ?? 0),
         budgetType: searchParams.get("budgetType") || location.state?.budgetType || "",
@@ -1266,11 +1338,6 @@ function Campaign() {
         targetingType: searchParams.get("targetingType") || location.state?.targetingType,
       });
       setViewPress(true);
-      if (searchParams.get("fromDate") && searchParams.get("toDate")) {
-        setDate([new Date(searchParams.get("fromDate")), new Date(searchParams.get("toDate"))]);
-      } else if (location.state?.fromDate && location.state?.toDate) {
-        setDate([new Date(location.state.fromDate), new Date(location.state.toDate)]);
-      }
       return;
     } else {
       setViewPress(false);
@@ -1433,6 +1500,14 @@ function Campaign() {
   };
 
   const ApiListing = async (arg) => {
+    if (!profileId?.value || !selectedAdType || !date || date.length === 0) {
+      setLoading(false);
+      setChartLoading(false);
+      setTableData([]);
+      setCampaignData({});
+      return;
+    }
+
     if (profileId?.value && selectedAdType && date?.length != 0) {
       const isReload = !!arg?.skipLoader || !!arg?.isReload;
 
@@ -1470,6 +1545,7 @@ function Campaign() {
       }
 
       lastFetchParamsRef.current = requestSignature;
+      const currentFetchId = ++fetchIdRef.current;
       setLoading(true);
       setChartLoading(true);
       const apiOptions = isReload ? { skipLoader: true } : {};
@@ -1539,6 +1615,8 @@ function Campaign() {
 
       Promise.all([campaignPromise, placementPromise])
         .then(([e, currentPlacementData]) => {
+          // Discard a stale response if a newer request (ad-type / filter change) started.
+          if (currentFetchId !== fetchIdRef.current) return;
           if (e?.isSuccess) {
             const processedData = placementFieldCalculation({ data: e?.getCampaign, placementData: currentPlacementData, bestArr });
 
@@ -1574,15 +1652,17 @@ function Campaign() {
           }
         })
         .catch((e) => {
+          if (currentFetchId !== fetchIdRef.current) return;
           lastFetchParamsRef.current = "";
           Toast.error(t("Something went wrong"));
         })
         .finally(() => {
-          setLoading(false);
+          if (currentFetchId === fetchIdRef.current) setLoading(false);
         });
 
       chartPromise
         .then((e) => {
+          if (currentFetchId !== fetchIdRef.current) return;
           if (e?.isSuccess) {
             setChartData(e?.data);
           } else {
@@ -1590,10 +1670,11 @@ function Campaign() {
           }
         })
         .catch((e) => {
+          if (currentFetchId !== fetchIdRef.current) return;
           Toast.error(t("Something went wrong"));
         })
         .finally(() => {
-          setChartLoading(false);
+          if (currentFetchId === fetchIdRef.current) setChartLoading(false);
         });
     }
   };
@@ -1675,7 +1756,7 @@ function Campaign() {
         campaignId: Number(campaignId),
         ...(getValue("Top of Search") && { topOfSearchBid: getValue("Top of Search") }),
         ...(getValue("Rest of Search") && { restOfSearchBid: getValue("Rest of Search") }),
-        ...(getValue("Product pages") && { productPageBid: getValue("Product pages") }),
+        ...(getValue("Product Pages") && { productPageBid: getValue("Product Pages") }),
       };
     });
 
@@ -1837,7 +1918,7 @@ function Campaign() {
               "budget": "Budget",
               "impressions": "Impressions",
               "clicks": "Clicks",
-              "orders": "Orders",
+              "orders": "Purchases",
               "sales": "Sales",
               "roas": "ROAS",
               "acos": "ACOS",
@@ -1846,7 +1927,7 @@ function Campaign() {
             };
 
             const filterType = reverseFieldMap[key] || key;
-            const filterOption = filterOptions.find(opt => opt.value === filterType);
+            const filterOption = filterOptions.find(opt => opt.value === filterType || (filterType === "Orders" && opt.value === "Purchases") || (filterType === "Purchases" && opt.value === "Orders"));
 
             if (filterOption) {
               // Get the proper label for the condition
@@ -1980,7 +2061,7 @@ function Campaign() {
           viewPress={viewPress}
           setViewPress={setViewPress}
           campaignDetails={campaignDetails}
-          campaignDate={date}
+          campaignDate={campaignViewDate || date}
           handleBack={handleCloseViewCampaign}
         />
       ) : (
@@ -2165,7 +2246,37 @@ function Campaign() {
               </div>
             </div>
 
-            <Chart chartLoading={chartLoading} isTotalsLoading={loading} chartData={chartData} totalRow={totalRow} id="chart" />
+            {!profileId?.value && (
+              <div className="w-full mb-4 p-4 rounded-xl border border-sky-200 dark:border-sky-800/60 bg-sky-50 dark:bg-sky-950/30 flex items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-lg bg-sky-100 dark:bg-sky-900/50 flex items-center justify-center text-sky-600 dark:text-sky-400 shrink-0">
+                    <InfoIcon className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h6 className="font-bold text-slate-800 dark:text-slate-100 text-sm mb-0.5">
+                      {t("No Amazon Ads Profile Connected")}
+                    </h6>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mb-0">
+                      {t("Please connect your Amazon Advertising account in Settings or choose an active profile from the top header.")}
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  onClick={() => navigate("/settings")}
+                  className="btn custom-primary-btn text-xs h-9 shrink-0"
+                >
+                  {t("Connect Account")}
+                </Button>
+              </div>
+            )}
+
+            <Chart chartLoading={chartLoading} isTotalsLoading={loading} chartData={chartData} totalRow={totalRow} id="chart" chartId="Campaign" />
+
+            {showAllTypes && (
+              <div style={{ padding: "0 0 10px 0" }}>
+                <AdTypeScopeNote selectedAdType={selectedAdType} excludedAdTypes={campaignData?.excludedAdTypes} />
+              </div>
+            )}
 
             <div className="glass-grid-container overflow-hidden" id="campaign-data">
               {/* Header Title Row */}
@@ -2287,15 +2398,54 @@ function Campaign() {
 
                   {/* Add Campaign */}
                   {PermissionCheck(SYSTEM_PAGES.CAMPAIGNS, PAGE_ACTIONS.CREATE) && (
-                    <Button
-                      id="campaign-add"
-                      className="customize-button clicked m-0 gap-0 btn-campaign-primary"
-                      style={{ flexGrow: isMobile ? 1 : 0, whiteSpace: "nowrap" }}
-                      onClick={() => navigate("/add-campagin")}
+                    <span
+                      className="d-inline-block"
+                      style={{ flexGrow: isMobile ? 1 : 0, cursor: isMockUser ? "not-allowed" : "default" }}
+                      title={
+                        isMockUser
+                          ? t("Campaign creation is disabled in Demo Mode")
+                          : (showAllTypes ? t("Select a single ad type (SP, SB or SD) to create a campaign") : undefined)
+                      }
+                      onClickCapture={(e) => {
+                        if (isMockUser) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          Toast.error(t("Campaign creation is disabled in Demo Mode"));
+                        }
+                      }}
                     >
-                      <AddIcon style={{ fontSize: 16, marginRight: 4 }} />
-                      {t("addCampaign")}
-                    </Button>
+                      <Button
+                        id="campaign-add"
+                        disabled={isMockUser}
+                        className={`customize-button clicked m-0 gap-0 btn-campaign-primary ${isMockUser ? "opacity-50 cursor-not-allowed" : ""}`}
+                        style={{
+                          width: "100%",
+                          flexGrow: isMobile ? 1 : 0,
+                          whiteSpace: "nowrap",
+                          cursor: isMockUser ? "not-allowed" : "pointer",
+                          pointerEvents: isMockUser ? "none" : "auto",
+                        }}
+                        title={
+                          isMockUser
+                            ? t("Campaign creation is disabled in Demo Mode")
+                            : (showAllTypes ? t("Select a single ad type (SP, SB or SD) to create a campaign") : undefined)
+                        }
+                        onClick={() => {
+                          if (isMockUser) {
+                            Toast.error(t("Campaign creation is disabled in Demo Mode"));
+                            return;
+                          }
+                          if (showAllTypes) {
+                            Toast.error(t("Select a single ad type (SP, SB or SD) to create a campaign"));
+                            return;
+                          }
+                          navigate("/add-campagin");
+                        }}
+                      >
+                        <AddIcon style={{ fontSize: 16, marginRight: 4 }} />
+                        {t("addCampaign")}
+                      </Button>
+                    </span>
                   )}
                 </div>
               </div>
@@ -2372,7 +2522,7 @@ function Campaign() {
         showModal={showHourlyTrackingModal}
         setShowModal={setShowHourlyTrackingModal}
         campaignId={hourlyTrackingCampaigns}
-        profileId={profileId?.value}
+        profileId={profileId?.value || profileId}
         closeHandler={handleCloseHourlyTrackingModel}
       />
 
@@ -2380,7 +2530,7 @@ function Campaign() {
         showModal={showCreativeModal}
         setShowModal={setShowCreativeModal}
         campaignId={campaignDetails?.campaignId}
-        profileId={profileId?.value}
+        profileId={profileId?.value || profileId}
       />
 
       {/* Filter Modal */}
@@ -2505,6 +2655,7 @@ function Campaign() {
               <div
                 className="campaign-type-card h-full p-4 border rounded-3 text-center cursor-pointer transition-all shadow-sm hover-shadow"
                 onClick={() => {
+                  if (isMockUser) { Toast.error(t("Campaign creation is disabled in Demo Mode")); return; }
                   setShowCampaignTypeModal(false);
                   navigate("/add-campagin", { state: { type: "SPONSORED_PRODUCTS" } });
                 }}
@@ -2521,6 +2672,7 @@ function Campaign() {
               <div
                 className="campaign-type-card h-full p-4 border rounded-3 text-center cursor-pointer transition-all shadow-sm hover-shadow"
                 onClick={() => {
+                  if (isMockUser) { Toast.error(t("Campaign creation is disabled in Demo Mode")); return; }
                   setShowCampaignTypeModal(false);
                   navigate("/add-campagin", { state: { type: "SPONSORED_BRANDS" } });
                 }}

@@ -11,7 +11,6 @@ import WarehousePlanningModal from "./WarehousePlanningModal";
 import WarehousePlanningAccordion from "./WarehousePlanningAccordion";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
 import { Button } from "../../../components/ui/button";
-import { ChevronDown as ExpandMoreIcon } from "lucide-react";
 import { AppTooltip } from "../../../components/ui/AppTooltip";
 
 const P = {
@@ -51,7 +50,7 @@ const CustomHeader = (props) => {
 
     const handleClick = (e) => {
         if (enableSorting) {
-            progressSort(e.shiftKey);
+            progressSort(e.shiftKey);  
         }
     };
 
@@ -85,7 +84,7 @@ const CustomHeader = (props) => {
             </div>
             {tooltipText && (
                 <AppTooltip text={tooltipText}>
-                    <i
+                    <i  
                         className="fa-solid fa-circle-info ml-1"
                         style={{ fontSize: 13, color: '#fff', cursor: 'help', flexShrink: 0 }}
                         onClick={(e) => e.stopPropagation()}
@@ -109,8 +108,10 @@ const FbaPlanningGrid = ({
     setSelectedStatus,
     statusOptions,
     isDark,
+    accountType = "SELLER",
     refreshData
 }) => {
+    const isVendor = accountType === "VENDOR";
     const { t } = useTranslation();
     const { profileId } = useContext(ProfileContext);
     const gridRef = useRef(null);
@@ -127,21 +128,26 @@ const FbaPlanningGrid = ({
 
     const columns = useMemo(() => [
         {
+            colId: "expand",
+            field: "expand",
+            headerName: "",
+            title: "",
             width: 45,
             maxWidth: 45,
             minWidth: 45,
-            pinned: !isMobile ? "left" : false,
-            lockPinned: !isMobile,
+            pinned: 'left',
+            lockPinned: true,
             suppressMovable: true,
             sortable: false,
             resizable: false,
-            cellRenderer: "agGroupCellRenderer",
+            cellRenderer: 'agGroupCellRenderer',
             cellRendererParams: {
                 suppressCount: true,
                 innerRenderer: () => null,
             },
         },
         {
+            colId: "productName",
             headerName: t("Product Details"),
             field: "productName",
             title: "Product Details",
@@ -182,6 +188,7 @@ const FbaPlanningGrid = ({
             }
         },
         {
+            colId: "availableInventory",
             headerName: t("Current Stock"),
             field: "availableInventory",
             title: "Current Stock",
@@ -201,9 +208,10 @@ const FbaPlanningGrid = ({
             }
         },
         {
-            headerName: t("ADS"),
+            colId: "salesPerDay",
+            headerName: t("Average Daily Sales"),
             field: "salesPerDay",
-            title: "ADS",
+            title: t("Average Daily Sales"),
             width: 120,
             headerComponent: CustomHeader,
             headerComponentParams: {
@@ -221,7 +229,8 @@ const FbaPlanningGrid = ({
             }
         },
         {
-            headerName: t("DOI"),
+            colId: "doi",
+            headerName: t("Days of Inventory"),
             field: "doi",
             title: "Days of Inventory",
             width: 110,
@@ -245,7 +254,75 @@ const FbaPlanningGrid = ({
                 );
             }
         },
+        ...(isVendor ? [
+            {
+                colId: "vendorDemandHistory",
+                headerName: `${t("Demand")} (7/14/30/60/90d)`,
+                field: "last30DaysDemand",
+                title: "Historical Demand",
+                width: 195,
+                sortable: false,
+                headerComponent: CustomHeader,
+                headerComponentParams: {
+                    tooltipText: t("Consumer Demand History (Ordered/Shipped Units) over last 7, 14, 30, 60, and 90 days.")
+                },
+                cellRenderer: (params) => {
+                    const r = params.data;
+                    if (!r) return null;
+                    return (
+                        <div className="flex flex-col justify-center h-full leading-tight" style={{ fontSize: 11 }}>
+                            <span>7d: <strong>{r.last7DaysDemand || 0}</strong> | 14d: <strong>{r.last14DaysDemand || 0}</strong> | 30d: <strong>{r.last30DaysDemand || 0}</strong></span>
+                            <span style={{ color: isDark ? "var(--text-secondary)" : P.neutral600, fontSize: 10 }}>
+                                60d: {r.last60DaysDemand || 0} | 90d: {r.last90DaysDemand || 0}
+                            </span>
+                        </div>
+                    );
+                }
+            },
+            {
+                colId: "vendorForecastedDemand",
+                headerName: `${t("Forecast")} (7/14/30/60/90d)`,
+                field: "forecast30Days",
+                title: "Forecasted Demand",
+                width: 195,
+                sortable: false,
+                headerComponent: CustomHeader,
+                headerComponentParams: {
+                    tooltipText: t("Forecasted Consumer Demand for the next 7, 14, 30, 60, and 90 days based on Daily Average Demand.")
+                },
+                cellRenderer: (params) => {
+                    const r = params.data;
+                    if (!r) return null;
+                    return (
+                        <div className="flex flex-col justify-center h-full leading-tight" style={{ fontSize: 11 }}>
+                            <span>7d: <strong>{r.forecast7Days || 0}</strong> | 14d: <strong>{r.forecast14Days || 0}</strong> | 30d: <strong>{r.forecast30Days || 0}</strong></span>
+                            <span style={{ color: isDark ? "var(--text-secondary)" : P.neutral600, fontSize: 10 }}>
+                                60d: {r.forecast60Days || 0} | 90d: {r.forecast90Days || 0}
+                            </span>
+                        </div>
+                    );
+                }
+            },
+            {
+                colId: "expectedStockoutDate",
+                headerName: t("Stockout Date"),
+                field: "expectedStockoutDate",
+                title: t("Stockout Date"),
+                width: 135,
+                sortable: false,
+                headerComponent: CustomHeader,
+                headerComponentParams: {
+                    tooltipText: t("Projected date when current inventory will reach zero at current Daily Average Demand.")
+                },
+                cellRenderer: (params) => (
+                    <div className="flex items-center h-full font-semibold" style={{ fontSize: 12, color: params.value ? P.warning : P.neutral400 }}>
+                        {params.value || "—"}
+                    </div>
+                )
+            }
+        ] : []),
         {
+            colId: "inventoryForecastStatus",
             headerName: t("Forecast Status"),
             field: "inventoryForecastStatus",
             title: "Forecast Status",
@@ -282,6 +359,7 @@ const FbaPlanningGrid = ({
             }
         },
         {
+            colId: "reorderPoint",
             headerName: t("Reorder Point"),
             field: "reorderPoint",
             title: "Reorder Point",
@@ -297,6 +375,7 @@ const FbaPlanningGrid = ({
             )
         },
         {
+            colId: "recommendedShipmentQty",
             headerName: t("Recommended"),
             field: "recommendedShipmentQty",
             title: "Recommended Qty",
@@ -322,11 +401,17 @@ const FbaPlanningGrid = ({
         },
         ...(PermissionCheck(SYSTEM_PAGES.FBA_PLANNING, PAGE_ACTIONS.UPDATE) || PermissionCheck(SYSTEM_PAGES.FBA_PLANNING, PAGE_ACTIONS.REMOVE) ? [
             {
+                colId: "actions",
+                field: "actions",
                 headerName: t("Actions"),
+                title: "Actions",
                 width: 80,
                 pinned: 'right',
+                lockPinned: true,
+                suppressMovable: true,
                 headerComponent: CustomHeader,
                 cellRenderer: (params) => {
+                    if (!params?.data) return null;
                     const isCustom = params.data.isCustomSetting;
                     return (
                         <div className="flex items-center justify-center h-full">
@@ -358,41 +443,45 @@ const FbaPlanningGrid = ({
                 }
             }
         ] : [])
-    ], [t, isDark, isMobile]);
+    ], [t, isDark, isVendor]);
 
     // ── Detail cell renderer (Warehouse-wise inline expansion) ─────────────
     const detailCellRenderer = useCallback(
-        (params) => (
-            <div
-                style={{
-                    padding: "12px 20px",
-                    background: isDark ? "rgba(15, 23, 42, 0.5)" : "#f8fafc",
-                }}
-            >
-                <WarehousePlanningAccordion
-                    data={params?.data}
-                    profileId={profileId?.value ?? profileId}
-                    isDark={isDark}
-                    onUpdated={refreshData}
-                    onOpenSettings={() => {
-                        setSelectedProduct({
-                            asin: params?.data?.asin,
-                            sku: params?.data?.sku,
-                            productName: params?.data?.productName,
-                            isCustomSetting: params?.data?.isCustomSetting
-                        });
-                        setWarehouseModalOpen(true);
+        (params) => {
+            const isDarkMode = isDark || (typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark");
+            return (
+                <div
+                    className="fba-detail-row-wrapper"
+                    style={{
+                        padding: "12px 20px",
+                        backgroundColor: isDarkMode ? "#0B1120" : "#f8fafc",
                     }}
-                />
-            </div>
-        ),
+                >
+                    <WarehousePlanningAccordion
+                        data={params?.data}
+                        profileId={profileId?.value ?? profileId}
+                        isDark={isDarkMode}
+                        onUpdated={refreshData}
+                        onOpenSettings={() => {
+                            setSelectedProduct({
+                                asin: params?.data?.asin,
+                                sku: params?.data?.sku,
+                                productName: params?.data?.productName,
+                                isCustomSetting: params?.data?.isCustomSetting
+                            });
+                            setWarehouseModalOpen(true);
+                        }}
+                    />
+                </div>
+            );
+        },
         [profileId, isDark, refreshData]
     );
 
     const detailCellRendererParams = useMemo(() => ({ detailGridOptions: {} }), []);
 
     return (
-        <div className="glass-grid-container overflow-hidden mt-4">
+        <div className="glass-grid-container mt-4">
             {/* Grid Header with Local Filters */}
             <div
                 className="data_model_btn camapgin_btn flex flex-col md:flex-row md:items-center justify-between gap-3"

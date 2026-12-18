@@ -1,6 +1,7 @@
-import React, { useState, useContext, useEffect } from 'react';
+import React, { useState, useContext, useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ApiAddRules, ApiUpdateRules, ApiGetRuleById } from '../../../api-wrapper/recommendation/ApiRecommendation';
+import { ApiAddRules, ApiUpdateRules, ApiGetRuleById, ApiGetRecommendationTags } from '../../../api-wrapper/recommendation/ApiRecommendation';
+import { TagSelector } from '../../../components/recommendation-tags/RecommendationTags';
 import { ProfileContext } from '../../../helper/usecontext/useContext';
 import { handleLoader, Toast, useDispatch } from '../../../helper/links/Link';
 import { AiOutlinePlus } from 'react-icons/ai';
@@ -12,7 +13,7 @@ import { Button } from "../../../components/ui/button";
 import { RuleWizardChoosePath, RuleWizardTemplates } from '../../../components/rule-wizard/RuleWizardSteps';
 import { RecommendationRuleTemplates } from './recommendationRuleTemplate';
 import RecommendationCampaignModal from './RecommendationCampaignModal';
-import { FiLayers } from 'react-icons/fi';
+import { FiLayers, FiInfo } from 'react-icons/fi';
 import { getCurrencySymbol } from '../../../helper/currencyCode/CurrencyCode';
 
 
@@ -38,12 +39,13 @@ const GRID_NAMES = [
   { value: 'Placement', label: 'Placement' },
   { value: 'Targeting', label: 'Targeting' },
   { value: 'Search Term', label: 'Search Term' },
+  { value: 'Products', label: 'Products' },
 ];
 
 const CONDITION_METRICS = [
   { value: 'Impressions', label: 'Impressions' },
   { value: 'Clicks', label: 'Clicks' },
-  { value: 'Orders', label: 'Orders' },
+  { value: 'Orders', label: 'Purchases' },
   { value: 'Sales', label: 'Sales' },
   { value: 'ACOS', label: 'ACOS' },
   { value: 'ROAS', label: 'ROAS' },
@@ -52,6 +54,16 @@ const CONDITION_METRICS = [
   { value: 'CTR', label: 'CTR' },
   { value: 'CVR', label: 'CVR' },
 ];
+
+const getConditionMetrics = (grid) => {
+  if (!grid || grid === 'Campaign' || grid === 'Targeting' || grid === 'Placement') {
+    return [
+      ...CONDITION_METRICS,
+      { value: 'Out of Budget', label: 'Out of Budget' },
+    ];
+  }
+  return CONDITION_METRICS;
+};
 
 const CONDITION_OPERATORS = [
   { value: 'LESS_THAN', label: 'Less Than' },
@@ -86,12 +98,16 @@ const ACTION_OPTIONS = {
     { value: 'AddAsTargeting', label: 'Add as Targeting' },
     { value: 'AddAsNegativeTargeting', label: 'Add as Negative Targeting' },
   ],
+  Products: [
+    { value: 'EnableProduct', label: 'Enabled Product' },
+    { value: 'DisableProduct', label: 'Disabled Product' },
+  ],
 };
 
 const PLACEMENT_OPTIONS = [
   { value: 'Top of Search', label: 'Top of Search' },
   { value: 'Rest of Search', label: 'Rest of Search' },
-  { value: 'Product pages', label: 'Product Page' },
+  { value: 'Product Pages', label: 'Product Page' },
 ];
 
 const MATCH_TYPE_OPTIONS = [
@@ -105,19 +121,29 @@ const VALUE_TYPE_OPTIONS = [
 ];
 
 // Actions that do NOT need a numeric value (toggle-style)
-const NO_VALUE_ACTIONS = ['CampaignEnable', 'CampaignPause', 'EnableTargeting', 'PauseTargeting'];
+const NO_VALUE_ACTIONS = ['CampaignEnable', 'CampaignPause', 'EnableTargeting', 'PauseTargeting', 'EnableProduct', 'DisableProduct', 'None'];
 
 // Actions that need placement sub-field
 const PLACEMENT_ACTIONS = ['IncreaseBid', 'DecreaseBid', 'SetBid'];
 
 // Grids that allow only one action
-const SINGLE_ACTION_GRIDS = ['Campaign', 'Targeting'];
+const SINGLE_ACTION_GRIDS = ['Campaign', 'Targeting', 'Products'];
+
+// Out of Budget look-back period options
+const OOB_PERIOD_OPTIONS = [
+  { value: 'LAST_7_DAYS', label: 'Last 7 Days' },
+  { value: 'LAST_14_DAYS', label: 'Last 14 Days' },
+  { value: 'LAST_30_DAYS', label: 'Last 30 Days' },
+  { value: 'CUSTOM', label: 'Custom' },
+];
 
 // Default empty condition
 const emptyCondition = () => ({
   conditionType: '',
   conditionOperator: '',
   conditionValue: '',
+  oobPeriod: '',
+  oobDays: '',
 });
 
 // Default empty action
@@ -141,6 +167,8 @@ function AddRecommendationRule({
   editData,
   setEditData,
   allRulesSchedule = [],
+  // Tags are added/removed only from the Recommendation Configuration section.
+  showTags = true,
 }) {
   const { t } = useTranslation();
   const dispatch = useDispatch();
@@ -169,6 +197,15 @@ function AddRecommendationRule({
   const [campaignIds, setCampaignIds] = useState({ SP: [], SB: [], SD: [] });
   const [showCampaignModal, setShowCampaignModal] = useState(false);
   const [error, setError] = useState({});
+  const [tags, setTags] = useState([]); // selected [{ _id, name, color }]
+  const [tagOptions, setTagOptions] = useState([]); // all tags of the account
+
+  useEffect(() => {
+    if (!showTags) return;
+    ApiGetRecommendationTags({}).then((res) => {
+      if (res?.isSuccess) setTagOptions(res.data || []);
+    });
+  }, [showTags]);
 
   const [step, setStep] = useState(editId ? 'form' : 'choose-path');
 
@@ -185,6 +222,8 @@ function AddRecommendationRule({
 
     if (template.data.actions && template.data.actions.length > 0) {
       setActions(template.data.actions);
+    } else if ((template.data.conditions || []).some(c => c?.conditionType === 'Out of Budget' || c?.conditionType === 'OutOfBudget')) {
+      setActions([{ ...emptyAction(), actionName: 'None' }]);
     } else {
       setActions([emptyAction()]);
     }
@@ -218,13 +257,22 @@ function AddRecommendationRule({
         .then((res) => {
           if (res.isSuccess) {
             const d = res.data;
+            const loadedConditions = d.conditions?.length ? d.conditions : [emptyCondition()];
+            const isOob = loadedConditions.some(c => c?.conditionType === 'Out of Budget' || c?.conditionType === 'OutOfBudget');
             setRuleName(d.ruleName || '');
             setReportDate(d.reportDate || '');
             setGridName(d.gridName || '');
-            setConditions(d.conditions?.length ? d.conditions : [emptyCondition()]);
-            setActions(d.actions?.length ? d.actions : [emptyAction()]);
+            setConditions(loadedConditions);
+            setActions(
+              d.actions?.length
+                ? d.actions
+                : isOob
+                  ? [{ ...emptyAction(), actionName: 'None' }]
+                  : [emptyAction()]
+            );
             setCampaignSelectionType(d.campaignSelectionType || 'ALL');
             setCampaignIds(d.campaignIds || { SP: [], SB: [], SD: [] });
+            setTags(Array.isArray(d.tags) ? d.tags : []);
           } else {
             Toast.error(res.message);
           }
@@ -244,8 +292,18 @@ function AddRecommendationRule({
   const handleGridNameChange = (val) => {
     setGridName(val);
     setActions([emptyAction()]);
+    if (val && val !== 'Campaign' && val !== 'Targeting' && val !== 'Placement') {
+      setConditions((prev) => {
+        const filtered = prev.filter(c => c.conditionType !== 'Out of Budget' && c.conditionType !== 'OutOfBudget');
+        return filtered.length > 0 ? filtered : [emptyCondition()];
+      });
+    }
     setError({});
   };
+
+  const hasOutOfBudget = useMemo(() => {
+    return conditions.some(c => c?.conditionType === 'Out of Budget' || c?.conditionType === 'OutOfBudget');
+  }, [conditions]);
 
   // ── Condition handlers ───────────────────────────────────────────────────────
   const handleConditionChange = (index, field, value) => {
@@ -255,16 +313,41 @@ function AddRecommendationRule({
       if (field === 'conditionType') {
         updated[index].conditionOperator = '';
         updated[index].conditionValue = '';
+        updated[index].oobPeriod = '';
+        updated[index].oobDays = '';
       }
+      if (field === 'oobPeriod' && value !== 'CUSTOM') {
+        updated[index].oobDays = '';
+      }
+
+      if (field === 'conditionType') {
+        const nextHasOob = updated.some(c => c?.conditionType === 'Out of Budget' || c?.conditionType === 'OutOfBudget');
+        if (!nextHasOob) {
+          setActions((prevActions) => prevActions.map(a => a.actionName === 'None' ? emptyAction() : a));
+        }
+      }
+
       return updated;
     });
+
+    if (field === 'conditionType' && (value === 'Out of Budget' || value === 'OutOfBudget')) {
+      if (!gridName) {
+        setGridName('Campaign');
+      }
+    }
+
     removeError('conditions', index, field);
   };
 
   const addCondition = () => setConditions((prev) => [...prev, emptyCondition()]);
 
   const removeCondition = (index) => {
-    setConditions((prev) => prev.filter((_, i) => i !== index));
+    const nextConditions = conditions.filter((_, i) => i !== index);
+    setConditions(nextConditions);
+    const nextHasOob = nextConditions.some(c => c?.conditionType === 'Out of Budget' || c?.conditionType === 'OutOfBudget');
+    if (!nextHasOob) {
+      setActions((prev) => prev.map(a => a.actionName === 'None' ? emptyAction() : a));
+    }
     // Remove errors for removed condition
     if (error?.conditions) {
       const newConditions = [...error.conditions];
@@ -276,6 +359,9 @@ function AddRecommendationRule({
   // ── Action handlers ──────────────────────────────────────────────────────────
   const handleActionChange = (index, field, value) => {
     setActions((prev) => {
+      if (field === 'actionName' && value === 'None') {
+        return [{ ...emptyAction(), actionName: 'None' }];
+      }
       const updated = [...prev];
       updated[index] = { ...updated[index], [field]: value };
       if (field === 'actionName') {
@@ -342,9 +428,9 @@ function AddRecommendationRule({
       err.gridName = 'Affected parameter is required.';
     }
 
-    // Validate at least one action exists
-    const validActions = sendData.actions.filter(action => action.actionName);
-    if (validActions.length === 0) {
+    // Validate at least one action is selected
+    const hasSelectedAction = actions.some(action => action.actionName);
+    if (!hasSelectedAction) {
       flag = true;
       err.actions = { general: 'At least one action is required.' };
     }
@@ -354,21 +440,30 @@ function AddRecommendationRule({
     sendData.conditions.forEach((c, i) => {
       const e = {};
       if (!c.conditionType) e.conditionType = 'Metric is required.';
-      if (!c.conditionOperator) e.conditionOperator = 'Operator is required.';
-      if (c.conditionValue === '' || c.conditionValue === null || c.conditionValue === undefined)
-        e.conditionValue = 'Value is required.';
+      const isOob = c.conditionType === 'Out of Budget' || c.conditionType === 'OutOfBudget';
+      if (!isOob) {
+        if (!c.conditionOperator) e.conditionOperator = 'Operator is required.';
+        if (c.conditionValue === '' || c.conditionValue === null || c.conditionValue === undefined)
+          e.conditionValue = 'Value is required.';
+      } else {
+        if (!c.oobPeriod) e.oobPeriod = 'Period is required.';
+        if (c.oobPeriod === 'CUSTOM') {
+          const d = Number(c.oobDays);
+          if (!Number.isInteger(d) || d < 1 || d > 365) e.oobDays = 'Enter days between 1 and 365.';
+        }
+      }
       if (Object.keys(e).length) { conditionErrs[i] = e; flag = true; }
     });
     if (conditionErrs.length) err.conditions = conditionErrs;
 
     // Validate actions
     const actionErrs = [];
-    sendData.actions.forEach((a, i) => {
+    actions.forEach((a, i) => {
       const e = {};
       if (!a.actionName) {
         e.actionName = 'Action is required.';
         flag = true;
-      } else {
+      } else if (a.actionName !== 'None') {
         const needsValue = !NO_VALUE_ACTIONS.includes(a.actionName);
         const needsPlacement = sendData.gridName === 'Placement';
         const isSearchTerm = sendData.gridName === 'Search Term';
@@ -409,6 +504,7 @@ function AddRecommendationRule({
     setCampaignIds({ SP: [], SB: [], SD: [] });
     setShowCampaignModal(false);
     setError({});
+    setTags([]);
   };
 
   const handleCancel = () => {
@@ -423,6 +519,7 @@ function AddRecommendationRule({
     e.preventDefault();
 
     const query = buildRecommendationQuery(conditions);
+    const effectiveActions = actions.filter(action => action.actionName && action.actionName !== 'None');
 
     const sendData = {
       ruleName,
@@ -430,7 +527,7 @@ function AddRecommendationRule({
       gridName,
       profileId: profileId?.value,
       conditions,
-      actions: actions.filter(action => action.actionName),
+      actions: effectiveActions,
       query,
       campaignSelectionType,
       campaignIds,
@@ -447,6 +544,7 @@ function AddRecommendationRule({
   // ── Final Save with Campaign Selection ───────────────────────────────────────
   const handleSaveRuleWithCampaigns = ({ campaignSelectionType: selectedType, campaignIds: selectedCampaignIds }) => {
     const query = buildRecommendationQuery(conditions);
+    const effectiveActions = actions.filter(action => action.actionName && action.actionName !== 'None');
 
     const sendData = {
       ruleName,
@@ -454,10 +552,12 @@ function AddRecommendationRule({
       gridName,
       profileId: profileId?.value,
       conditions,
-      actions: actions.filter(action => action.actionName),
+      actions: effectiveActions,
       query,
       campaignSelectionType: selectedType,
       campaignIds: selectedCampaignIds,
+      // Only sent from the configuration form, so saving elsewhere never clears tags.
+      ...(showTags && { tagIds: tags.map((tg) => tg._id) }),
     };
 
     setSubmitting(true);
@@ -494,10 +594,21 @@ function AddRecommendationRule({
     return e ? <p className="error">{e}</p> : null;
   };
 
-  const currentActions = ACTION_OPTIONS[gridName] || [];
+  const currentActions = useMemo(() => {
+    const baseActions = ACTION_OPTIONS[gridName] || [];
+    if (hasOutOfBudget && baseActions.length > 0) {
+      return [{ value: 'None', label: 'None' }, ...baseActions];
+    }
+    return baseActions;
+  }, [gridName, hasOutOfBudget]);
+
+  const isNoneActionSelected = useMemo(() => {
+    return actions.some(a => a.actionName === 'None');
+  }, [actions]);
 
   const showAddAction = () => {
     if (!gridName) return false;
+    if (isNoneActionSelected) return false;
     if (SINGLE_ACTION_GRIDS.includes(gridName)) return false;
     if (gridName === 'Placement') {
       return actions.length < PLACEMENT_OPTIONS.length;
@@ -505,7 +616,7 @@ function AddRecommendationRule({
     if (gridName === 'Search Term') {
       return actions.length < 4;
     }
-    return actions.length < currentActions.length;
+    return actions.length < (ACTION_OPTIONS[gridName]?.length || 0);
   };
 
   const isCombinationDisabled = (index, actionValue, matchValue) => {
@@ -622,6 +733,23 @@ function AddRecommendationRule({
             </div>
           </div>
 
+          {showTags && (
+            <div className="mb-3 w-full" id="recommendation-rule-tags">
+              <label className="block mb-2 text-[13px] font-semibold text-slate-700 dark:text-slate-300">
+                {t("Tags")} <span className="font-normal text-slate-400">({t("optional")})</span>
+              </label>
+              <TagSelector
+                value={tags}
+                options={tagOptions}
+                onChange={setTags}
+                placeholder={t("Search and select tags")}
+              />
+              <p className="text-[11.5px] text-slate-400 mt-1.5 mb-0">
+                {t("Tags are shared across your organization. Create, rename or delete them in the Tag Management tab.")}
+              </p>
+            </div>
+          )}
+
 
           <div className="add_border" />
 
@@ -634,73 +762,115 @@ function AddRecommendationRule({
               </Button>
             </div>
 
-            {conditions.map((condition, index) => (
-              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 mb-2 items-start w-full" key={index}>
-                <div className="col-span-1 md:col-span-3">
-                  <Select
-                    value={condition.conditionType || undefined}
-                    onValueChange={(val) => handleConditionChange(index, 'conditionType', val || '')}
-                  >
-                    <SelectTrigger className={`w-full ${error?.conditions?.[index]?.conditionType ? 'border-red-500' : ''}`}>
-                      <SelectValue placeholder={t("Select")} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {CONDITION_METRICS.map((opt) => (
-                        <SelectItem key={opt.value} value={opt.value}>{t(opt.label)}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  {conditionErr(index, 'conditionType')}
-                </div>
+            {conditions.map((condition, index) => {
+              const isOob = condition.conditionType === 'Out of Budget' || condition.conditionType === 'OutOfBudget';
+              const availableMetrics = getConditionMetrics(gridName);
 
-                <div className="col-span-1 md:col-span-3">
-                  <Select
-                    value={condition.conditionOperator || undefined}
-                    onValueChange={(val) => handleConditionChange(index, 'conditionOperator', val || '')}
-                    disabled={!condition.conditionType}
-                  >
-                    <SelectTrigger className={`w-full ${error?.conditions?.[index]?.conditionOperator ? 'border-red-500' : ''}`}>
-                      <SelectValue placeholder={t("Select")} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {CONDITION_OPERATORS.map((opt) => (
-                        <SelectItem key={opt.value} value={opt.value}>{t(opt.label)}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  {conditionErr(index, 'conditionOperator')}
-                </div>
+              return (
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-4 mb-2 items-start w-full" key={index}>
+                  <div className="col-span-1 md:col-span-3">
+                    <Select
+                      value={condition.conditionType || undefined}
+                      onValueChange={(val) => handleConditionChange(index, 'conditionType', val || '')}
+                    >
+                      <SelectTrigger className={`w-full ${error?.conditions?.[index]?.conditionType ? 'border-red-500' : ''}`}>
+                        <SelectValue placeholder={t("Select")} />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {availableMetrics.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>{t(opt.label)}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    {conditionErr(index, 'conditionType')}
+                  </div>
 
-                <div className="col-span-1 md:col-span-3">
-                  <div className="flex rounded-md shadow-sm">
-                    {['Sales', 'Spend', 'CPC'].includes(condition.conditionType) && (
-                      <span className={`flex items-center justify-center px-3 border border-r-0 rounded-l-md text-[14px] ${error?.conditions?.[index]?.conditionValue ? (isDark ? 'bg-red-500/10 border-red-500 text-red-500' : 'bg-red-50 border-red-400 text-red-500') : (isDark ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-slate-100 border-gray-200 text-slate-500')}`}>{getCurrencySymbol(currencyCode)}</span>
-                    )}
-                    <Input
-                      type="number"
-                      name={`conditions.${index}.conditionValue`}
-                      className={`w-full ${error?.conditions?.[index]?.conditionValue ? 'border-red-500 focus-visible:ring-red-500' : ''} ${['Sales', 'Spend', 'CPC'].includes(condition.conditionType) ? 'rounded-l-none' : ''} ${['ACOS', 'CTR', 'CVR'].includes(condition.conditionType) ? 'rounded-r-none' : ''}`}
-                      placeholder={t("Value")}
-                      value={condition.conditionValue}
-                      disabled={!condition.conditionOperator}
-                      onChange={(e) => handleConditionChange(index, 'conditionValue', e.target.value)}
-                    />
-                    {['ACOS', 'CTR', 'CVR'].includes(condition.conditionType) && (
-                      <span className={`flex items-center justify-center px-3 border border-l-0 rounded-r-md text-[14px] ${error?.conditions?.[index]?.conditionValue ? (isDark ? 'bg-red-500/10 border-red-500 text-red-500' : 'bg-red-50 border-red-400 text-red-500') : (isDark ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-slate-100 border-gray-200 text-slate-500')}`}>%</span>
+                  {isOob ? (
+                    <>
+                      <div className="col-span-1 md:col-span-3">
+                        <Select
+                          value={condition.oobPeriod || undefined}
+                          onValueChange={(val) => handleConditionChange(index, 'oobPeriod', val || '')}
+                        >
+                          <SelectTrigger className={`w-full ${error?.conditions?.[index]?.oobPeriod ? 'border-red-500' : ''}`}>
+                            <SelectValue placeholder={t("Select period")} />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {OOB_PERIOD_OPTIONS.map((opt) => (
+                              <SelectItem key={opt.value} value={opt.value}>{t(opt.label)}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        {conditionErr(index, 'oobPeriod')}
+                      </div>
+                      {condition.oobPeriod === 'CUSTOM' && (
+                        <div className="col-span-1 md:col-span-2">
+                          <Input
+                            type="number"
+                            min={1}
+                            max={365}
+                            className={`w-full ${error?.conditions?.[index]?.oobDays ? 'border-red-500 focus-visible:ring-red-500' : ''}`}
+                            placeholder={t("Days")}
+                            value={condition.oobDays}
+                            onChange={(e) => handleConditionChange(index, 'oobDays', e.target.value)}
+                          />
+                          {conditionErr(index, 'oobDays')}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <div className="col-span-1 md:col-span-3">
+                        <Select
+                          value={condition.conditionOperator || undefined}
+                          onValueChange={(val) => handleConditionChange(index, 'conditionOperator', val || '')}
+                          disabled={!condition.conditionType}
+                        >
+                          <SelectTrigger className={`w-full ${error?.conditions?.[index]?.conditionOperator ? 'border-red-500' : ''}`}>
+                            <SelectValue placeholder={t("Select")} />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {CONDITION_OPERATORS.map((opt) => (
+                              <SelectItem key={opt.value} value={opt.value}>{t(opt.label)}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        {conditionErr(index, 'conditionOperator')}
+                      </div>
+
+                      <div className="col-span-1 md:col-span-3">
+                        <div className="flex rounded-md shadow-sm">
+                          {['Sales', 'Spend', 'CPC'].includes(condition.conditionType) && (
+                            <span className={`flex items-center justify-center px-3 border border-r-0 rounded-l-md text-[14px] ${error?.conditions?.[index]?.conditionValue ? (isDark ? 'bg-red-500/10 border-red-500 text-red-500' : 'bg-red-50 border-red-400 text-red-500') : (isDark ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-slate-100 border-gray-200 text-slate-500')}`}>{getCurrencySymbol(currencyCode)}</span>
+                          )}
+                          <Input
+                            type="number"
+                            name={`conditions.${index}.conditionValue`}
+                            className={`w-full ${error?.conditions?.[index]?.conditionValue ? 'border-red-500 focus-visible:ring-red-500' : ''} ${['Sales', 'Spend', 'CPC'].includes(condition.conditionType) ? 'rounded-l-none' : ''} ${['ACOS', 'CTR', 'CVR'].includes(condition.conditionType) ? 'rounded-r-none' : ''}`}
+                            placeholder={t("Value")}
+                            value={condition.conditionValue}
+                            disabled={!condition.conditionOperator}
+                            onChange={(e) => handleConditionChange(index, 'conditionValue', e.target.value)}
+                          />
+                          {['ACOS', 'CTR', 'CVR'].includes(condition.conditionType) && (
+                            <span className={`flex items-center justify-center px-3 border border-l-0 rounded-r-md text-[14px] ${error?.conditions?.[index]?.conditionValue ? (isDark ? 'bg-red-500/10 border-red-500 text-red-500' : 'bg-red-50 border-red-400 text-red-500') : (isDark ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-slate-100 border-gray-200 text-slate-500')}`}>%</span>
+                          )}
+                        </div>
+                        {conditionErr(index, 'conditionValue')}
+                      </div>
+                    </>
+                  )}
+
+                  <div className="col-span-1 md:col-span-1 flex items-center gap-2 mt-1">
+                    {conditions.length > 1 && (
+                      <div className="delete_icon" onClick={() => removeCondition(index)}>
+                        <AiFillDelete size={20} />
+                      </div>
                     )}
                   </div>
-                  {conditionErr(index, 'conditionValue')}
                 </div>
-
-                <div className="col-span-1 md:col-span-1 flex items-center gap-2 mt-1">
-                  {conditions.length > 1 && (
-                    <div className="delete_icon" onClick={() => removeCondition(index)}>
-                      <AiFillDelete size={20} />
-                    </div>
-                  )}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <div className="add_border" />
@@ -757,12 +927,13 @@ function AddRecommendationRule({
                             key={a.value}
                             value={a.value}
                             disabled={
-                              isSearchTermGrid && action.matchType &&
-                              actions.some((ac, i) =>
-                                i !== index &&
-                                ac.actionName === a.value &&
-                                ac.matchType === action.matchType
-                              )
+                              (a.value === 'None' && actions.length > 1) ||
+                              (isSearchTermGrid && action.matchType &&
+                                actions.some((ac, i) =>
+                                  i !== index &&
+                                  ac.actionName === a.value &&
+                                  ac.matchType === action.matchType
+                                ))
                             }
                           >
                             {t(a.label)}
@@ -800,7 +971,7 @@ function AddRecommendationRule({
                   )}
 
                   {/* Match Type */}
-                  {isSearchTermGrid && action.actionName && (
+                  {isSearchTermGrid && action.actionName && action.actionName !== 'None' && (
                     <div className="col-span-1 md:col-span-3">
                       <Select
                         value={action.matchType || undefined}
@@ -882,6 +1053,28 @@ function AddRecommendationRule({
             {error?.actions?.general && (
               <p className="error" style={{ marginBottom: '10px' }}>{error.actions.general}</p>
             )}
+
+            {hasOutOfBudget && isNoneActionSelected && (
+              <div className="mt-3 p-4 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 flex items-center gap-3">
+                <FiInfo className="w-5 h-5 text-sky-500 shrink-0" />
+                <div>
+                  <p className="text-xs font-bold text-sky-800 dark:text-sky-200">
+                    {gridName === 'Targeting'
+                      ? t("Note: This condition was only for displaying targets whose campaign was out of budget. It will not trigger any actions.")
+                      : gridName === 'Placement'
+                        ? t("Note: This condition was only for displaying placements whose campaign was out of budget. It will not trigger any actions.")
+                        : t("Note: This condition was only for displaying campaigns that were out of budget. It will not trigger any actions.")}
+                  </p>
+                  <p className="text-[11px] text-sky-600 dark:text-sky-400 mt-0.5">
+                    {gridName === 'Targeting'
+                      ? t("No action will happen when None is selected. The recommendation will display only targets whose campaign status is out of budget.")
+                      : gridName === 'Placement'
+                        ? t("No action will happen when None is selected. The recommendation will display only placements whose campaign status is out of budget.")
+                        : t("No action will happen when None is selected. The recommendation will display only campaigns whose status is out of budget.")}
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -935,7 +1128,7 @@ function AddRecommendationRule({
         initialCampaignIds={campaignIds}
         profileId={profileId?.value}
         gridName={gridName}
-        actions={actions.filter(a => a.actionName)}
+        actions={actions.filter(a => a.actionName && a.actionName !== 'None')}
         ruleName={ruleName}
       />
     </div>

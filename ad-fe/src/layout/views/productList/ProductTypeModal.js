@@ -38,6 +38,10 @@ export default function ProductTypeModal({ show, onClose, onSelect }) {
 
     // ---------------------- Fetch Product Types ----------------------
     const loadProductTypes = async () => {
+        if (!profileId?.value) {
+            setProductTypes([]);
+            return;
+        }
         try {
             const res = await ApiGetProductTypes({ profileId: profileId.value });
             if (res?.isSuccess) {

@@ -85,6 +85,12 @@ const getRunManifest = async (importRunId) => {
     expectedClicks: data.expectedClicks !== undefined ? Number(data.expectedClicks) : undefined,
     expectedSales: data.expectedSales !== undefined ? Number(data.expectedSales) : undefined,
     expectedOrders: data.expectedOrders !== undefined ? Number(data.expectedOrders) : undefined,
+    expectedVendorMetrics: data.expectedVendorMetrics
+      ? JSON.parse(data.expectedVendorMetrics)
+      : undefined,
+    vendorReportRecords: data.vendorReportRecords
+      ? JSON.parse(data.vendorReportRecords)
+      : undefined,
   };
 };
 

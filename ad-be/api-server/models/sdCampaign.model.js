@@ -22,6 +22,12 @@ const sdCampaignsSchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+    budgetTracking: {
+      isOutOfBudget: { type: Boolean },
+      estimatedSpend: { type: Number },
+      lastUsagePercentage: { type: Number },
+      lastUpdated: { type: Date },
+    },
     status: {
       type: String,
       trim: true,
@@ -98,7 +104,25 @@ const sdCampaignsSchema = new mongoose.Schema(
       type: Number,
       trim: true,
       default: 0,
-    }
+    },
+    lastImportRunId: {
+      type: String,
+      trim: true,
+    },
+    importSourceVersion: {
+      type: Number,
+    },
+    // AMS stream totals for this campaign-day, recalculated from hourly rows.
+    streaming: {
+      impressions: { type: Number, default: 0 },
+      clicks: { type: Number, default: 0 },
+      spend: { type: Number, default: 0 },
+      sales: { type: Number, default: 0 },
+      units: { type: Number, default: 0 },
+      orders: { type: Number, default: null },
+      lastSyncAt: { type: Date },
+      computedAt: { type: Date },
+    },
   },
   { timestamps: true }
 );
@@ -109,14 +133,7 @@ sdCampaignsSchema.index(
   { unique: true }
 );
 
-// 2️⃣ Cron / reporting
-sdCampaignsSchema.index({
-  configId: 1,
-  profileId: 1,
-  reportDate: 1,
-});
-
-// 3️⃣ Rules execution
+// 2️⃣ Rules execution
 sdCampaignsSchema.index({
   configId: 1,
   profileId: 1,
@@ -124,7 +141,7 @@ sdCampaignsSchema.index({
   reportDate: 1,
 });
 
-// 4️⃣ UI listing (optional)
+// 3️⃣ UI listing / Reporting
 sdCampaignsSchema.index({
   configId: 1,
   profileId: 1,
@@ -132,6 +149,16 @@ sdCampaignsSchema.index({
   spend: -1,
 });
 
+// 4️⃣ Covered index for campaign lookups & pipelines
+sdCampaignsSchema.index({
+  campaignId: 1,
+  profileId: 1,
+  reportDate: 1,
+  status: 1,
+  name: 1
+}, { name: "campaign_lookup_covered_index" });
+
+// 5️⃣ Covered index for recommendations & active campaign status
 sdCampaignsSchema.index({
   profileId: 1,
   reportDate: 1,

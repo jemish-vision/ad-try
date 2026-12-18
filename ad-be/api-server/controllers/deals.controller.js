@@ -1,8 +1,9 @@
 const mongoose = require("mongoose");
+const { withDownloadedReportFile } = require("../helper/reportFile.helper");
 const { retryWithBackoff } = require("../helper/retryHelper");
+const { runHistoricalSellerReport, aggregateSellerReportStatus } = require("../services/historicalSellerReport.service");
 
 const moment = require("moment-timezone");
-const path = require("path");
 const fs = require("fs");
 const { chain } = require("stream-chain");
 const { parser } = require("stream-json");
@@ -13,14 +14,33 @@ const dealPerformanceSchema = require("../models/dealPerformance.model");
 const reportsSchema = require("../models/report.model");
 const marketPlaceConfigSchema = require("../models/marketPlaceConfig.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
+const { reportRequestFailureReason, syncNotCompletedReason } = require("../helpers/cronHistoryError.helper");
 const profileSchema = require("../models/profiles.model");
+const { resolveVendorInventoryContext } = require("./inventory.controller");
+const {
+    getVendorDealsStats,
+    getVendorDealsList,
+    syncVendorDealsData,
+} = require("../services/vendorDeals.service");
+const {
+    normalizeDealAccountType,
+    buildDealScopeFilter,
+    normalizeDealPerformance,
+} = require("../helper/dealPerformance.helper");
+
+// Node 22 has no RegExp.escape. Keep a local fallback so Deals search does not depend on another controller.
+const escapeRegExp = (value) => {
+    const text = String(value ?? "");
+    if (typeof RegExp.escape === "function") return RegExp.escape(text);
+    return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+};
 
 const {
     getSPAccessToken,
+    getVendorAccessToken,
     getActivePlanProfiles,
     parallelBulkWrite,
     downloadFile,
-    unzipReport,
     getAllowedSyncProfiles
 } = require("../helper/common");
 
@@ -29,6 +49,8 @@ const amazonAxios = require("../helper/amazonAxios");
 const { write_logs } = require("../../winston/utility/logger");
 
 exports.cronSyncDealPerformance = async (customStartDate = null, customEndDate = null) => {
+    const reportPhase = customStartDate?.reportPhase;
+    const phaseResults = [];
     cron_logs({
         message: `India Time = ${moment().tz("Asia/Kolkata").format("HH:mm")} cronSyncDealPerformance`,
         log_type: "info",
@@ -46,44 +68,50 @@ exports.cronSyncDealPerformance = async (customStartDate = null, customEndDate =
             cronjobid = pastSyncObj.cronjobid;
             startDateParam = pastSyncObj.startDate;
             endDateParam = pastSyncObj.endDate;
-            recurring = pastSyncObj.recurring;
+            recurring = pastSyncObj.recurring ?? true;
         } else {
             startDateParam = customStartDate;
             endDateParam = customEndDate;
         }
 
-        const targetProfileId = pastSyncObj?.profileId;
+        const targetProfileId = pastSyncObj?.profileId || "ALL";
         const targetConfigId = pastSyncObj?.configId;
-        let profiles = await getActivePlanProfiles(targetProfileId, "sp", targetConfigId);
-        const allowedProfiles = await getAllowedSyncProfiles("SELLER_CATALOG", "seller", recurring);
-        profiles = profiles.filter(p =>
-            allowedProfiles.some(item => item.profileId === Number(p.profileId) && item.configId === String(p.configId))
+        const [sellerProfiles, vendorProfiles] = await Promise.all([
+            getActivePlanProfiles(targetProfileId, "sp", targetConfigId),
+            getActivePlanProfiles(targetProfileId, "vendor", targetConfigId),
+        ]);
+        const allowedSellerProfiles = await getAllowedSyncProfiles("SELLER_CATALOG", "seller", recurring);
+        const eligibleSellerProfiles = (sellerProfiles || []).filter(p =>
+            allowedSellerProfiles.some(item => item.profileId === Number(p.profileId) && item.configId === String(p.configId))
         );
+        const profileMap = new Map();
+        [...eligibleSellerProfiles, ...(vendorProfiles || [])].forEach((profile) => {
+            profileMap.set(`${String(profile.configId)}:${Number(profile.profileId)}`, profile);
+        });
+        const profiles = Array.from(profileMap.values());
 
         if (!profiles || profiles.length === 0) {
             if (cronjobid) {
                 await cronJobHistorySchema.findByIdAndUpdate(
                     cronjobid,
-                    { status: "FAILED" },
+                    { status: "FAILED", error: syncNotCompletedReason("SELLER_CATALOG", "seller") },
                     { new: true }
                 );
             }
+            if (reportPhase) return "ERROR";
             return cron_logs({
-                message: `Cron Deals sync stopped: No active profiles found with matching permissions for configId: ${targetConfigId || 'any'}, profileId: ${targetProfileId || 'any'}.`,
+                message: `Cron Deals sync stopped: No active Seller or Vendor profiles found for configId: ${targetConfigId || "any"}, profileId: ${targetProfileId || "any"}.`,
                 log_type: "warn"
             });
         }
 
         for (const profile of profiles) {
+            let cronData;
+            const accountType = normalizeDealAccountType(profile);
             try {
-                const token = await getSPAccessToken(profile.configId, profile.profileId);
-                if (!token) continue;
-
-                const now = moment().tz(profile.timezone);
+                const now = moment().tz(profile.timezone || "UTC");
                 const currentDate = now.format("YYYY-MM-DD");
 
-                // Check or Create Cron History
-                let cronData;
                 if (recurring) {
                     cronData = await cronJobHistorySchema.findOneAndUpdate(
                         {
@@ -97,21 +125,54 @@ exports.cronSyncDealPerformance = async (customStartDate = null, customEndDate =
                     ).lean();
                 }
 
-                // Sync logic: Request last 90 days to ensure updates are caught, and 60 days into the future to fetch Upcoming scheduled deals.
-                let startDate, endDate;
-                if (startDateParam && endDateParam) {
-                    startDate = startDateParam;
-                    endDate = endDateParam;
-                } else {
-                    startDate = now.clone().subtract(90, "days").format("YYYY-MM-DD");
-                    endDate = now.clone().add(60, "days").format("YYYY-MM-DD");
+                const token = accountType === "VENDOR"
+                    ? await getVendorAccessToken(profile.configId, profile.profileId)
+                    : await getSPAccessToken(profile.configId, profile.profileId);
+                if (!token || (accountType === "VENDOR" ? !token.vendorAccessToken : !token.spAccessToken)) {
+                    const message = `${accountType} account token is unavailable for profile ${profile.profileId}.`;
+                    if (recurring && cronData?._id) {
+                        await cronJobHistorySchema.findByIdAndUpdate(cronData._id, { status: "FAILED", error: message });
+                    } else if (!recurring && cronjobid) {
+                        await cronJobHistorySchema.findByIdAndUpdate(cronjobid, { status: "FAILED", error: message }, { new: true });
+                    }
+                    if (reportPhase) phaseResults.push("ERROR");
+                    cron_logs({ message, log_type: "error" });
+                    continue;
                 }
 
-                const syncStatus = await syncDealsReport(profile, token, startDate, endDate, recurring);
+                const vendorContext = accountType === "VENDOR"
+                    ? await resolveVendorInventoryContext(profile.configId, profile.profileId)
+                    : null;
 
-                if (recurring && cronData?._id && syncStatus !== "FAILED") {
-                    await cronJobHistorySchema.findByIdAndUpdate(cronData._id, { status: "COMPLETED" });
-                } else if (!recurring && cronjobid && syncStatus === "COMPLETED") {
+                let syncStatus;
+                if (accountType === "VENDOR") {
+                    syncStatus = await syncVendorDealsData(profile, startDateParam, endDateParam);
+                } else {
+                    // Sync logic: Request last 90 days to ensure updates are caught, and 60 days into the future to fetch Upcoming scheduled deals.
+                    let startDate, endDate;
+                    if (startDateParam && endDateParam) {
+                        startDate = startDateParam;
+                        endDate = endDateParam;
+                    } else {
+                        startDate = now.clone().subtract(90, "days").format("YYYY-MM-DD");
+                        endDate = now.clone().add(60, "days").format("YYYY-MM-DD");
+                    }
+
+                    syncStatus = await syncDealsReport(profile, token, startDate, endDate, recurring, {
+                        phase: reportPhase,
+                        accountType,
+                        vendorId: vendorContext?.vendorId || token.vendorId || "",
+                        allowedAsins: vendorContext?.allowedAsins ?? null,
+                    });
+                }
+                if (reportPhase) phaseResults.push(syncStatus);
+
+                const syncFailed = ["FAILED", "ERROR", "FATAL"].includes(syncStatus);
+                if (recurring && cronData?._id) {
+                    await cronJobHistorySchema.findByIdAndUpdate(cronData._id, syncFailed
+                        ? { status: "FAILED", error: `Deals report sync ${syncStatus.toLowerCase()} for ${accountType} profile ${profile.profileId}.` }
+                        : { status: "COMPLETED", error: null });
+                } else if (!reportPhase && !recurring && cronjobid && syncStatus === "COMPLETED") {
                     await cronJobHistorySchema.findByIdAndUpdate(
                         cronjobid,
                         { status: "COMPLETED" },
@@ -119,31 +180,79 @@ exports.cronSyncDealPerformance = async (customStartDate = null, customEndDate =
                     );
                 }
             } catch (err) {
+                if (reportPhase) phaseResults.push("ERROR");
+                const message = err?.message || String(err);
+                if (recurring && cronData?._id) {
+                    await cronJobHistorySchema.findByIdAndUpdate(cronData._id, { status: "FAILED", error: message });
+                } else if (!recurring && cronjobid) {
+                    await cronJobHistorySchema.findByIdAndUpdate(cronjobid, { status: "FAILED", error: message }, { new: true });
+                }
                 cron_logs({ message: `Err for profile ${profile.profileId}: ${err}`, log_type: "error" });
             }
         }
 
+        if (reportPhase) {
+            const result = aggregateSellerReportStatus(phaseResults);
+            if (cronjobid) await cronJobHistorySchema.findByIdAndUpdate(cronjobid, { status: result === "ERROR" ? "FAILED" : result });
+            return result;
+        }
         return cron_logs({ message: "Deals Dashboard sync completed.", log_type: "info" });
     } catch (error) {
+        if (reportPhase) {
+            if (customStartDate?.cronjobid) await cronJobHistorySchema.findByIdAndUpdate(customStartDate.cronjobid, { status: "FAILED" });
+            return "ERROR";
+        }
         return cron_logs({ message: `Deals Dashboard cron err: ${error}`, log_type: "error" });
     }
 };
 
 
-const syncDealsReport = async (profile, token, startDate, endDate, recurring = true) => {
+const syncDealsReport = async (profile, token, startDate, endDate, recurring = true, options = {}) => {
     const marketPlaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: profile.marketplaceStringId }).lean();
     if (!marketPlaceConfig) return "FAILED";
 
+    const accountType = options.accountType === "VENDOR" ? "VENDOR" : "SELLER";
+    const isVendor = accountType === "VENDOR";
+    const reportName = isVendor ? "Vendor Deals Performance" : "Deals Performance";
+    const accessToken = isVendor ? token?.vendorAccessToken : token?.spAccessToken;
+    if (!accessToken) return "FAILED";
+    const requestMeta = {
+        configId: profile.configId,
+        profileId: profile.profileId,
+        tokenKey: isVendor ? "vendorAccessToken" : "spAccessToken",
+        ...(isVendor ? { vendor: true } : { sp: true }),
+    };
+
     const reportTypeId = "GET_PROMOTION_PERFORMANCE_REPORT";
+    if (options.phase) {
+        return runHistoricalSellerReport({
+            phase: options.phase,
+            identity: { configId: profile.configId, profileId: profile.profileId, reportName, reportTypeId, startDate, endDate },
+            createRequest: () => syncDealsReport(profile, token, startDate, endDate, false, {
+                createOnly: true,
+                accountType,
+                vendorId: options.vendorId,
+                allowedAsins: options.allowedAsins,
+            }),
+            processReport: report => syncDealsReport(profile, token, startDate, endDate, false, {
+                report,
+                accountType,
+                vendorId: options.vendorId,
+                allowedAsins: options.allowedAsins,
+            }),
+        });
+    }
 
     // Check for existing pending report
-    let existing = null;
-    if (recurring) {
+    let existing = options.report || null;
+    if (options.report || options.createOnly) {
+        // Explicit phases consume the locked exact report or create under the request lease.
+    } else if (recurring) {
         const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
         existing = await reportsSchema.findOne({
             profileId: profile.profileId,
             configId: profile.configId,
-            reportName: "Deals Performance",
+            reportName,
             reportTypeId: reportTypeId,
             status: { $in: ["PENDING"] },
             createdAt: { $gte: twentyFourHoursAgo },
@@ -152,7 +261,7 @@ const syncDealsReport = async (profile, token, startDate, endDate, recurring = t
         existing = await reportsSchema.findOne({
             profileId: profile.profileId,
             configId: profile.configId,
-            reportName: "Deals Performance",
+            reportName,
             startDate,
             endDate,
             reportTypeId: reportTypeId
@@ -170,7 +279,7 @@ const syncDealsReport = async (profile, token, startDate, endDate, recurring = t
             method: "POST",
             url: `${marketPlaceConfig.endPoint}/reports/2021-06-30/reports`,
             headers: {
-                "x-amz-access-token": token?.spAccessToken,
+                "x-amz-access-token": accessToken,
                 "Content-Type": "application/json",
             },
             data: {
@@ -183,7 +292,7 @@ const syncDealsReport = async (profile, token, startDate, endDate, recurring = t
                     promotionStartDateTo: `${endDate}T23:59:59Z`
                 }
             },
-            meta: { configId: profile?.configId, profileId: profile?.profileId, tokenKey: "spAccessToken", sp: true }
+            meta: requestMeta
         }));
 
         if (!createResp?.data?.reportId) return "FAILED";
@@ -191,18 +300,18 @@ const syncDealsReport = async (profile, token, startDate, endDate, recurring = t
         reportId = createResp.data.reportId;
         cron_logs({ message: `Report requested successfully. ReportId: ${reportId}`, log_type: "info" });
 
-        await reportsSchema.create({
+        const createdReport = await reportsSchema.create({
             profileId: profile.profileId,
             configId: profile.configId,
             reportId: reportId,
             startDate: startDate,
             endDate: endDate,
-            reportName: "Deals Performance",
+            reportName,
             reportTypeId: reportTypeId,
             status: "PENDING"
         });
 
-        return "PENDING";
+        return options.createOnly ? createdReport : "PENDING";
     }
 
     // Polling Status
@@ -210,16 +319,20 @@ const syncDealsReport = async (profile, token, startDate, endDate, recurring = t
         method: "GET",
         url: `${marketPlaceConfig.endPoint}/reports/2021-06-30/reports/${reportId}`,
         headers: {
-            "x-amz-access-token": token?.spAccessToken,
+            "x-amz-access-token": accessToken,
             "Content-Type": "application/json",
         },
-        meta: { configId: profile?.configId, profileId: profile?.profileId, tokenKey: "spAccessToken", sp: true }
+        meta: requestMeta
     }));
 
-    if (statusRes?.data?.processingStatus === "FATAL") {
+    if (statusRes?.data?.processingStatus === "FATAL" || (options.report && ["FAILED", "ERROR"].includes(statusRes?.data?.processingStatus))) {
         await reportsSchema.updateOne({ reportId }, { $set: { status: "FATAL" } });
         cron_logs({ message: `Report FATAL: ${reportId}`, log_type: "error" });
         return "FAILED";
+    }
+    if (options.report && statusRes?.data?.processingStatus === "CANCELLED") {
+        await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "CANCELLED" } });
+        return "COMPLETED";
     }
 
     if (statusRes?.data?.processingStatus !== "DONE") {
@@ -233,115 +346,122 @@ const syncDealsReport = async (profile, token, startDate, endDate, recurring = t
         method: "GET",
         url: `${marketPlaceConfig.endPoint}/reports/2021-06-30/documents/${statusRes?.data?.reportDocumentId}`,
         headers: {
-            "x-amz-access-token": token?.spAccessToken,
+            "x-amz-access-token": accessToken,
             "Content-Type": "application/json",
         },
-        meta: { configId: profile?.configId, profileId: profile?.profileId, tokenKey: "spAccessToken", sp: true }
+        meta: requestMeta
     }));
 
     if (!docRes?.data?.url) return "FAILED";
 
-    // Download & Process
-    const dir = path.resolve(__dirname, "../../uploads/deals/sp-report");
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
-    const zipPath = path.join(dir, `${reportId}.gz.json`);
-    const extractionPath = zipPath.replace(".gz.json", ".json");
-
-    await downloadFile(docRes?.data?.url, zipPath);
-    await unzipReport(zipPath, extractionPath);
-
-    await processDealsReport(extractionPath, { profileId: profile?.profileId, configId: profile?.configId });
+    await withDownloadedReportFile(docRes.data.url, downloadFile, (filePath) =>
+        processDealsReport(filePath, {
+            configId: profile.configId,
+            profileId: profile.profileId,
+            accountType,
+            vendorId: options.vendorId,
+            allowedAsins: options.allowedAsins,
+        })
+    );
 
     await reportsSchema.updateOne({ reportId }, { $set: { status: "COMPLETED" } });
-
-    // Cleanup files
-    try {
-        if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
-        if (fs.existsSync(extractionPath)) fs.unlinkSync(extractionPath);
-    } catch (e) {
-        write_logs({ message: `[syncDealsReport Error] ${e?.message || e}`, log_type: "error" });
-    }
     return "COMPLETED";
 };
 
-const processDealsReport = async (filePath, { profileId, configId }) => {
-    const BULK_SIZE = Number(process.env.BATCH) || 100;
-    return new Promise((resolve, reject) => {
-        const pipeline = chain([
-            fs.createReadStream(filePath),
-            parser(),
-            pick({ filter: "promotions" }),
-            streamArray(),
-        ]);
+const processDealsReport = async (filePath, scope) => {
+    const BULK_SIZE = Math.max(1, Number(process.env.BATCH) || 100);
+    const pipeline = chain([
+        fs.createReadStream(filePath),
+        parser(),
+        pick({ filter: "promotions" }),
+        streamArray(),
+    ]);
 
-        let bulkOps = [];
+    let bulkOps = [];
+    for await (const { value } of pipeline) {
+        const document = normalizeDealPerformance(value, scope);
+        if (!document) continue;
 
-        pipeline.on("data", async ({ value }) => {
-            pipeline.pause();
-
-            bulkOps.push({
-                updateOne: {
-                    filter: { profileId, promotionId: value.promotionId },
-                    update: {
-                        $set: {
-                            configId,
-                            marketplaceId: value.marketplaceId,
-                            merchantId: value.merchantId,
-                            promotionName: value.promotionName,
-                            type: value.type,
-                            status: value.status,
-                            glanceViews: value.glanceViews || 0,
-                            unitsSold: value.unitsSold || 0,
-                            revenue: value.revenue || 0,
-                            revenueCurrencyCode: value.revenueCurrencyCode,
-                            startDateTime: value.startDateTime ? new Date(value.startDateTime) : null,
-                            endDateTime: value.endDateTime ? new Date(value.endDateTime) : null,
-                            createdDateTime: value.createdDateTime ? new Date(value.createdDateTime) : null,
-                            lastUpdatedDateTime: value.lastUpdatedDateTime ? new Date(value.lastUpdatedDateTime) : null,
-                            includedProducts: (value.includedProducts || []).map(p => ({
-                                asin: p.asin,
-                                productName: p.productName,
-                                productGlanceViews: p.productGlanceViews || 0,
-                                productUnitsSold: p.productUnitsSold || 0,
-                                productRevenue: p.productRevenue || 0,
-                                productRevenueCurrencyCode: p.productRevenueCurrencyCode
-                            }))
-                        }
-                    },
-                    upsert: true
+        bulkOps.push({
+            updateOne: {
+                filter: {
+                    configId: scope.configId,
+                    profileId: scope.profileId,
+                    accountType: scope.accountType,
+                    promotionId: document.promotionId,
                 },
-            });
-
-            if (bulkOps.length >= BULK_SIZE) {
-                await parallelBulkWrite(dealPerformanceSchema, bulkOps.splice(0));
-            }
-            pipeline.resume();
+                update: { $set: document },
+                upsert: true,
+            },
         });
 
-        pipeline.on("end", async () => {
-            if (bulkOps.length > 0) await parallelBulkWrite(dealPerformanceSchema, bulkOps);
-            resolve();
-        });
+        if (bulkOps.length >= BULK_SIZE) {
+            await parallelBulkWrite(dealPerformanceSchema, bulkOps);
+            bulkOps = [];
+        }
+    }
 
-        pipeline.on("error", reject);
-    });
+    if (bulkOps.length > 0) {
+        await parallelBulkWrite(dealPerformanceSchema, bulkOps);
+    }
 };
+
+async function resolveDealsRequestScope(configId, profileId) {
+    const profileFilter = {
+        profileId: Number(profileId),
+        isActive: true,
+        ...(configId ? { configId } : {}),
+    };
+    const profile = await profileSchema.findOne(profileFilter).lean();
+    if (!profile) return null;
+
+    const effectiveConfigId = profile.configId;
+    const accountType = normalizeDealAccountType(profile);
+    const vendorContext = accountType === "VENDOR"
+        ? await resolveVendorInventoryContext(effectiveConfigId, profileId)
+        : null;
+
+    return {
+        profile,
+        accountType,
+        configId: effectiveConfigId,
+        vendorId: vendorContext?.vendorId || "",
+        allowedAsins: vendorContext?.allowedAsins ?? null,
+    };
+}
 
 /**
  * API Endpoint: Get Dashboard Stats
  */
 exports.getDealsDashboardStats = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getDealsDashboardStats(req, res);
     try {
         const configId = req?.config?.configId;
         const { profileId, startDate, endDate } = req.query;
         if (!profileId) return res.status(203).json({ isSuccess: false, message: "Profile ID required" });
 
-        const profile = await profileSchema.findOne({ profileId: Number(profileId), ...(configId && { configId }) }).lean();
-        if (!profile) return res.status(203).json({ isSuccess: false, message: "Access denied or profile not found" });
-        const timezone = profile?.timezone ?? "Asia/Kolkata";
+        const scope = await resolveDealsRequestScope(configId, profileId);
+        if (!scope) return res.status(203).json({ isSuccess: false, message: "Access denied or profile not found" });
 
-        let filter = { profileId: Number(profileId), ...(configId && { configId }) };
+        if (scope.accountType === "VENDOR") {
+            const vendorResult = await getVendorDealsStats({
+                configId: scope.configId,
+                profileId,
+                profile: scope.profile,
+                allowedAsins: scope.allowedAsins,
+                startDate,
+                endDate,
+            });
+            return res.json({ isSuccess: true, accountType: "VENDOR", data: vendorResult });
+        }
+
+        const timezone = scope.profile?.timezone ?? "Asia/Kolkata";
+        const filter = buildDealScopeFilter({
+            configId: scope.configId,
+            profileId,
+            accountType: scope.accountType,
+            vendorId: scope.vendorId,
+        });
 
         if (startDate && endDate) {
             const startDt = moment.tz(startDate, timezone).startOf("day").toDate();
@@ -349,17 +469,32 @@ exports.getDealsDashboardStats = async (req, res) => {
             filter.startDateTime = { $gte: startDt, $lte: endDt };
         }
 
-        const stats = await dealPerformanceSchema.aggregate([
-            { $match: filter },
-            {
+        const statsPipeline = [{ $match: filter }];
+        if (scope.accountType === "VENDOR" && Array.isArray(scope.allowedAsins)) {
+            statsPipeline.push(
+                { $unwind: "$includedProducts" },
+                { $match: { "includedProducts.asin": { $in: scope.allowedAsins } } },
+                {
+                    $group: {
+                        _id: null,
+                        totalSales: { $sum: "$includedProducts.productRevenue" },
+                        totalUnits: { $sum: "$includedProducts.productUnitsSold" },
+                        totalViews: { $sum: "$includedProducts.productGlanceViews" },
+                    },
+                }
+            );
+        } else {
+            statsPipeline.push({
                 $group: {
                     _id: null,
                     totalSales: { $sum: "$revenue" },
                     totalUnits: { $sum: "$unitsSold" },
                     totalViews: { $sum: "$glanceViews" },
-                }
-            }
-        ]);
+                },
+            });
+        }
+
+        const stats = await dealPerformanceSchema.aggregate(statsPipeline);
 
         const result = stats[0] || { totalSales: 0, totalUnits: 0, totalViews: 0 };
         // Conversion Rate calculation
@@ -376,16 +511,46 @@ exports.getDealsDashboardStats = async (req, res) => {
  * API Endpoint: Get Deals List
  */
 exports.getDealsList = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getDealsList(req, res);
     try {
         const configId = req?.config?.configId;
         const { profileId, pageNo = 1, perPage = 10, search, status, type, startDate, endDate, sortColumn, sortOrder } = req.query;
         if (!profileId) return res.status(203).json({ isSuccess: false, message: "Profile ID required" });
 
-        const profile = await profileSchema.findOne({ profileId: Number(profileId), ...(configId && { configId }) }).lean();
-        if (!profile) return res.status(203).json({ isSuccess: false, message: "Access denied or profile not found" });
-        const timezone = profile?.timezone ?? "Asia/Kolkata";
+        const scope = await resolveDealsRequestScope(configId, profileId);
+        if (!scope) return res.status(203).json({ isSuccess: false, message: "Access denied or profile not found" });
 
-        let filter = { profileId: Number(profileId), ...(configId && { configId }) };
+        if (scope.accountType === "VENDOR") {
+            const vendorList = await getVendorDealsList({
+                configId: scope.configId,
+                profileId,
+                profile: scope.profile,
+                allowedAsins: scope.allowedAsins,
+                startDate,
+                endDate,
+                search,
+                pageNo,
+                perPage,
+                sortColumn,
+                sortOrder,
+            });
+            return res.json({
+                isSuccess: true,
+                accountType: "VENDOR",
+                totalRecords: vendorList.totalRecords,
+                data: vendorList.data,
+                window: vendorList.window,
+            });
+        }
+
+        const timezone = scope.profile?.timezone ?? "Asia/Kolkata";
+
+        const filter = buildDealScopeFilter({
+            configId: scope.configId,
+            profileId,
+            accountType: scope.accountType,
+            vendorId: scope.vendorId,
+        });
         const now = moment().tz(timezone).toDate();
         const andConditions = [];
 
@@ -421,6 +586,11 @@ exports.getDealsList = async (req, res) => {
 
         if (type) filter.type = type;
 
+        const hasVendorAsinScope = scope.accountType === "VENDOR" && Array.isArray(scope.allowedAsins);
+        if (hasVendorAsinScope) {
+            filter["includedProducts.asin"] = { $in: scope.allowedAsins };
+        }
+
         if (startDate && endDate) {
             const startDt = moment.tz(startDate, timezone).startOf("day").toDate();
             const endDt = moment.tz(endDate, timezone).endOf("day").toDate();
@@ -430,11 +600,25 @@ exports.getDealsList = async (req, res) => {
         }
 
         if (search) {
+            const searchTerm = `${search}`.trim();
+            const asinSearch = hasVendorAsinScope
+                ? {
+                    "includedProducts.asin": {
+                        $in: scope.allowedAsins.filter(asin =>
+                            String(asin || "").toLowerCase().includes(searchTerm.toLowerCase())
+                        ),
+                    },
+                }
+                : {
+                    "includedProducts.asin": {
+                        $regex: new RegExp(escapeRegExp(searchTerm), "i"),
+                    },
+                };
             andConditions.push({
                 $or: [
-                    { promotionName: { $regex: new RegExp(RegExp.escape(`${search}`?.trim()), "i") } },
-                    { promotionId: { $regex: new RegExp(RegExp.escape(`${search}`?.trim()), "i") } },
-                    { "includedProducts.asin": { $regex: new RegExp(RegExp.escape(`${search}`?.trim()), "i") } }
+                    { promotionName: { $regex: new RegExp(escapeRegExp(searchTerm), "i") } },
+                    { promotionId: { $regex: new RegExp(escapeRegExp(searchTerm), "i") } },
+                    asinSearch,
                 ]
             });
         }
@@ -451,8 +635,30 @@ exports.getDealsList = async (req, res) => {
         }
 
         const totalRecords = await dealPerformanceSchema.countDocuments(filter);
-        const deals = await dealPerformanceSchema.aggregate([
-            { $match: filter },
+        const dealsPipeline = [{ $match: filter }];
+        if (hasVendorAsinScope) {
+            dealsPipeline.push(
+                {
+                    $addFields: {
+                        includedProducts: {
+                            $filter: {
+                                input: { $ifNull: ["$includedProducts", []] },
+                                as: "product",
+                                cond: { $in: ["$$product.asin", scope.allowedAsins] },
+                            },
+                        },
+                    },
+                },
+                {
+                    $addFields: {
+                        glanceViews: { $sum: "$includedProducts.productGlanceViews" },
+                        unitsSold: { $sum: "$includedProducts.productUnitsSold" },
+                        revenue: { $sum: "$includedProducts.productRevenue" },
+                    },
+                }
+            );
+        }
+        dealsPipeline.push(
             {
                 $addFields: {
                     conversionRate: {
@@ -467,10 +673,13 @@ exports.getDealsList = async (req, res) => {
             { $sort: sort },
             { $skip: (Number(pageNo) - 1) * Number(perPage) },
             { $limit: Number(perPage) }
-        ]);
+        );
+
+        const deals = await dealPerformanceSchema.aggregate(dealsPipeline);
 
         res.json({
             isSuccess: true,
+            accountType: scope.accountType,
             totalRecords,
             data: deals
         });

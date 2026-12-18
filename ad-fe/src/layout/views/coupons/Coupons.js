@@ -321,9 +321,12 @@ const Coupons = () => {
   }, [profileId?.value]);
 
   useEffect(() => {
-    if (isFilterReady && profileId?.value) ApiListing();
+    if (isFilterReady && profileId?.value) {
+      setArg((prev) => (prev.pageNo === 1 ? prev : { ...prev, pageNo: 1 }));
+      ApiListing({ pageNo: 1 });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isFilterReady, profileId?.value, date, status, performanceTag]);
+  }, [isFilterReady, profileId?.value, date, status, performanceTag, debouncedSearchName]);
 
   // ── Handlers ────────────────────────────────────────────────────────────────
   const handleSearch = (e) => {
@@ -464,7 +467,7 @@ const Coupons = () => {
       minWidth: 120,
       sortable: true,
       resizable: true,
-      cellRenderer: (params) => fmtDate(params.value),
+      cellRenderer: (params) => fmtDate(params.value || params.data?.startDate),
     },
 
     // ④ End date
@@ -475,7 +478,7 @@ const Coupons = () => {
       minWidth: 120,
       sortable: true,
       resizable: true,
-      cellRenderer: (params) => fmtDate(params.value),
+      cellRenderer: (params) => fmtDate(params.value || params.data?.endDate),
     },
 
     // ⑤ Discount — percentage stays as-is, fixed amount uses CurrencyCode

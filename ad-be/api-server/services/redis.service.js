@@ -60,6 +60,7 @@ const deletePatternWithLog = async (pattern) => {
 // Helper clear functions
 const clearAccessTokenCache = async (configId) => await deleteWithLog(`accessToken_${configId}`);
 const clearSPAccessTokenCache = async (configId, profileId) => await deleteWithLog(`spAccessToken_${configId}_${profileId}`);
+const clearVendorAccessTokenCache = async (configId, profileId) => await deleteWithLog(`vendorAccessToken_${configId}_${profileId}`);
 const clearProfileCache = async (configId, profileId) => await deleteWithLog(`profile_${configId}_${profileId}`);
 const clearActivePlanProfilesCache = async (profileId) => {
   const target = profileId || "ALL";
@@ -222,6 +223,7 @@ module.exports = {
   deletePatternWithLog,
   clearAccessTokenCache,
   clearSPAccessTokenCache,
+  clearVendorAccessTokenCache,
   clearProfileCache,
   clearActivePlanProfilesCache,
   clearOrgPagePermissionCache,

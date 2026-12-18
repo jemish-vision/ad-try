@@ -4,12 +4,49 @@ const processedSQSMessageSchema = new mongoose.Schema({
   idempotencyId: {
     type: String,
     required: true,
-    unique: true
+  },
+  state: {
+    type: String,
+    enum: ['IN_PROGRESS', 'COMPLETED'],
+    default: 'COMPLETED',
+  },
+  leaseOwner: {
+    type: String,
+    default: null,
+  },
+  leaseUntil: {
+    type: Date,
+    default: null,
+  },
+  campaignApplied: {
+    type: Boolean,
+    default: false,
+  },
+  hourlyApplied: {
+    type: Boolean,
+    default: false,
+  },
+  stagedApplied: {
+    type: Boolean,
+    default: false,
+  },
+  conversionApplied: {
+    type: Boolean,
+    default: false,
+  },
+  managementApplied: {
+    type: Boolean,
+    default: false,
+  },
+  completedAt: {
+    type: Date,
+    default: null,
   },
   createdAt: {
     type: Date,
     default: Date.now,
-    expires: '7d' // Automatically deletes record after 7 days
+    // Longer than SQS's 14-day maximum retention, so a late redelivery is still recognised.
+    expires: '15d'
   }
 });
 

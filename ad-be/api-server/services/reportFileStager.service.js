@@ -2,6 +2,7 @@ const fs = require("fs");
 const { chain } = require("stream-chain");
 const { parser } = require("stream-json");
 const { streamArray } = require("stream-json/streamers/StreamArray");
+const moment = require("moment-timezone");
 const { normalizeReportRow } = require("../helper/reportNormalization.helper");
 const { isExtendedEntity, normalizeExtendedRow, extendedRowKey } = require("../helper/reportExtendedEntities.helper");
 const { redisClient } = require("./redis.service");
@@ -22,10 +23,21 @@ const STAGE_BATCH_SIZE = 500;
  *
  * Sets manifest status to READY only after every single batch is confirmed staged in Redis.
  */
+const ROW_SAMPLE_LIMIT = 500;
+const rowSample = (value) => {
+  try {
+    const text = JSON.stringify(value) ?? String(value);
+    return text.length > ROW_SAMPLE_LIMIT ? `${text.slice(0, ROW_SAMPLE_LIMIT)}…` : text;
+  } catch (_) {
+    return "[unreadable row]";
+  }
+};
+
 const stageReportFileInRedis = async ({
   importRunId,
   entity,
   filePath,
+  beforeReady,
   meta: { profileId, configId, accountType, reportId, reportTypeId, startDate, endDate, reportCreatedAt },
 }) => {
   const fileChecksum = await getFileChecksum(filePath);
@@ -53,156 +65,183 @@ const stageReportFileInRedis = async ({
     createdAt: new Date().toISOString(),
   });
 
-  return new Promise((resolve, reject) => {
-    const pipeline = chain([
-      fs.createReadStream(filePath),
-      parser(),
-      streamArray(),
-    ]);
+  // For targeting reports where Amazon omits target IDs for auto-targets,
+  // pre-load existing Amazon target IDs (T-) for active auto-targets so rows map directly to genuine IDs.
+  // Uses index on { configId, profileId, reportDate } with recent dates to keep memory and query time minimal.
+  let targetIdMap = null;
+  if (entity === "targeting" || entity === "sbTargeting") {
+    try {
+      const mongoose = require("mongoose");
+      const targetModel = entity === "sbTargeting"
+        ? require("../models/sbTargeting.model")
+        : require("../models/targeting.model");
 
-    let currentBatch = [];
-    let batchIndex = 0;
-    let totalRows = 0;
-    let totalSpend = 0;
-    let totalClicks = 0;
-    let totalImpressions = 0;
-    let totalSales = 0;
-    let totalPurchases = 0;
-    const seenEntityKeys = new Set();
-    const stagedBatchIds = [];
+      const resolvedConfig = mongoose.Types.ObjectId.isValid(configId)
+        ? new mongoose.Types.ObjectId(String(configId))
+        : configId;
 
-    pipeline.on("data", async ({ value }) => {
-      pipeline.pause();
+      const latestDoc = await targetModel.findOne(
+        { configId: resolvedConfig, profileId: Number(profileId) },
+        { reportDate: 1 }
+      ).sort({ reportDate: -1 }).lean();
 
+      if (latestDoc?.reportDate) {
+        const dateThreshold = moment(latestDoc.reportDate).subtract(14, "days").format("YYYY-MM-DD");
+        const existingTargets = await targetModel.find({
+          configId: resolvedConfig,
+          profileId: Number(profileId),
+          reportDate: { $gte: dateThreshold },
+          keywordType: "TARGETING_EXPRESSION_PREDEFINED",
+          targetId: { $regex: /^T-/ },
+        }).select("campaignId adGroupId targeting targetId").lean();
+
+        targetIdMap = new Map();
+        for (const t of existingTargets) {
+          if (t.campaignId && t.adGroupId && t.targeting && t.targetId) {
+            const key = `${t.campaignId}:${t.adGroupId}:${t.targeting}`;
+            if (!targetIdMap.has(key)) {
+              targetIdMap.set(key, t.targetId);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      write_logs({ message: `[stageReportFileInRedis] Warning loading targetIdMap: ${err.message}`, log_type: "warn" });
+    }
+  }
+
+  const pipeline = chain([
+    fs.createReadStream(filePath),
+    parser(),
+    streamArray(),
+  ]);
+
+  let currentBatch = [];
+  let batchIndex = 0;
+  let totalRows = 0;
+  let totalSpend = 0;
+  let totalClicks = 0;
+  let totalImpressions = 0;
+  let totalSales = 0;
+  let totalPurchases = 0;
+  const seenEntityKeys = new Set();
+
+  try {
+    for await (const { value } of pipeline) {
+      // 1. Validate & Normalize
+      const normalize = isExtendedEntity(entity) ? normalizeExtendedRow : normalizeReportRow;
+      let normalized;
       try {
-        // 1. Validate & Normalize
-        const normalize = isExtendedEntity(entity) ? normalizeExtendedRow : normalizeReportRow;
-        const normalized = normalize(value, {
+        normalized = normalize(value, {
           importRunId,
           entity,
           configId,
           profileId,
           accountType,
+          targetIdMap,
         });
+      } catch (rowError) {
+        // Keep which row was rejected, so the bad row can be found in the provider file.
+        rowError.reportRow = { number: totalRows + 1, sample: rowSample(value) };
+        throw rowError;
+      }
 
-        // 2. Intra-file duplicate detection
-        let dedupKey = "";
+      // 2. Intra-file duplicate detection
+      let dedupKey = "";
+      if (isExtendedEntity(entity)) {
+        dedupKey = extendedRowKey(normalized);
+      } else if (entity.includes("campaign")) {
+        dedupKey = `${normalized.campaignId}#${normalized.reportDate}`;
+      } else if (entity.includes("adGroup")) {
+        dedupKey = `${normalized.campaignId}#${normalized.adGroupId}#${normalized.reportDate}`;
+      } else if (entity.includes("productAd")) {
+        dedupKey = `${normalized.campaignId}#${normalized.adGroupId}#${normalized.adId}#${normalized.reportDate}`;
+      }
+
+      if (seenEntityKeys.has(dedupKey)) {
         if (isExtendedEntity(entity)) {
-          dedupKey = extendedRowKey(normalized);
-        } else if (entity.includes("campaign")) {
-          dedupKey = `${normalized.campaignId}#${normalized.reportDate}`;
-        } else if (entity.includes("adGroup")) {
-          dedupKey = `${normalized.campaignId}#${normalized.adGroupId}#${normalized.reportDate}`;
-        } else if (entity.includes("productAd")) {
-          dedupKey = `${normalized.campaignId}#${normalized.adGroupId}#${normalized.adId}#${normalized.reportDate}`;
+          throw new Error(`[Validation Failure] Duplicate ${entity} row identity ${dedupKey} in report ${reportId}`);
         }
-
-        if (seenEntityKeys.has(dedupKey)) {
-          if (isExtendedEntity(entity)) {
-            throw new Error(`[Validation Failure] Duplicate ${entity} row identity ${dedupKey} in report ${reportId}`);
-          }
-          write_logs({
-            message: `[Report Staging Notice] Duplicate key within report file: ${dedupKey} in run ${importRunId}. Latest occurrence retained.`,
-            log_type: "warn",
-          });
-        }
-        seenEntityKeys.add(dedupKey);
-
-        totalSpend += Number(normalized.metrics.spend || 0);
-        totalClicks += Number(normalized.metrics.clicks || 0);
-        totalImpressions += Number(normalized.metrics.impressions || 0);
-        totalSales += Number(normalized.metrics.sales || 0);
-        totalPurchases += Number(normalized.metrics.purchases || 0);
-
-        currentBatch.push(normalized);
-        totalRows++;
-
-        if (currentBatch.length >= STAGE_BATCH_SIZE) {
-          const batchToStage = currentBatch;
-          currentBatch = [];
-          const idx = batchIndex++;
-
-          const staged = await stageBatchInRedis(importRunId, entity, idx, batchToStage);
-          stagedBatchIds.push(staged.batchId);
-        }
-
-        pipeline.resume();
-      } catch (err) {
-        pipeline.destroy(err);
-        await saveRunManifest(importRunId, {
-          status: RUN_STATUS.VALIDATION_FAILED,
-          error: err.message,
-        }).catch(() => {});
-        return reject(err);
-      }
-    });
-
-    pipeline.on("end", async () => {
-      try {
-        if (currentBatch.length > 0) {
-          const idx = batchIndex++;
-          const staged = await stageBatchInRedis(importRunId, entity, idx, currentBatch);
-          stagedBatchIds.push(staged.batchId);
-          currentBatch = [];
-        }
-
-        // Store expected entity keys in Redis set for strict verification
-        const keysKey = `${MANIFEST_KEY_PREFIX}${importRunId}:keys`;
-        if (seenEntityKeys.size > 0) {
-          const keysArray = Array.from(seenEntityKeys);
-          for (let i = 0; i < keysArray.length; i += 1000) {
-            await redisClient.sAdd(keysKey, keysArray.slice(i, i + 1000));
-          }
-          await redisClient.expire(keysKey, 7 * 24 * 3600);
-        }
-
-        // Even an empty report needs a stream entry so the writer can verify and
-        // transition the report record to COMPLETED.
-        if (batchIndex === 0) {
-          const staged = await stageBatchInRedis(importRunId, entity, batchIndex++, []);
-          stagedBatchIds.push(staged.batchId);
-        }
-
-        // Mark run as READY now that every single batch is staged
-        await saveRunManifest(importRunId, {
-          status: RUN_STATUS.READY,
-          expectedRows: totalRows,
-          expectedUniqueKeys: seenEntityKeys.size,
-          expectedBatches: batchIndex,
-          stagedBatches: batchIndex,
-          expectedSpend: Number(totalSpend.toFixed(2)),
-          expectedImpressions: totalImpressions,
-          expectedClicks: totalClicks,
-          expectedSales: Number(totalSales.toFixed(2)),
-          expectedOrders: totalPurchases,
-          stagedAt: new Date().toISOString(),
+        write_logs({
+          message: `[Report Staging Notice] Duplicate key within report file: ${dedupKey} in run ${importRunId}. Latest occurrence retained.`,
+          log_type: "warn",
         });
-
-        resolve({
-          importRunId,
-          totalRows,
-          totalBatches: batchIndex,
-          fileChecksum,
-        });
-      } catch (endErr) {
-        await saveRunManifest(importRunId, {
-          status: RUN_STATUS.VALIDATION_FAILED,
-          error: endErr.message,
-        }).catch(() => {});
-        reject(endErr);
       }
-    });
+      seenEntityKeys.add(dedupKey);
 
-    pipeline.on("error", async (err) => {
-      pipeline.removeAllListeners();
-      pipeline.destroy();
-      await saveRunManifest(importRunId, {
-        status: RUN_STATUS.VALIDATION_FAILED,
-        error: err.message,
-      }).catch(() => {});
-      reject(err);
+      totalSpend += Number(normalized.metrics.spend || 0);
+      totalClicks += Number(normalized.metrics.clicks || 0);
+      totalImpressions += Number(normalized.metrics.impressions || 0);
+      totalSales += Number(normalized.metrics.sales || 0);
+      totalPurchases += Number(normalized.metrics.purchases || 0);
+
+      currentBatch.push(normalized);
+      totalRows++;
+
+      if (currentBatch.length >= STAGE_BATCH_SIZE) {
+        const batchToStage = currentBatch;
+        currentBatch = [];
+        const idx = batchIndex++;
+
+        await stageBatchInRedis(importRunId, entity, idx, batchToStage);
+      }
+    }
+
+    if (currentBatch.length > 0) {
+      const idx = batchIndex++;
+      await stageBatchInRedis(importRunId, entity, idx, currentBatch);
+      currentBatch = [];
+    }
+
+    // Store expected entity keys in Redis set for strict verification
+    const keysKey = `${MANIFEST_KEY_PREFIX}${importRunId}:keys`;
+    if (seenEntityKeys.size > 0) {
+      const keysArray = Array.from(seenEntityKeys);
+      for (let i = 0; i < keysArray.length; i += 1000) {
+        await redisClient.sAdd(keysKey, keysArray.slice(i, i + 1000));
+      }
+      await redisClient.expire(keysKey, 7 * 24 * 3600);
+    }
+
+    // Even an empty report needs a stream entry so the writer can verify and
+    // transition the report record to COMPLETED.
+    if (batchIndex === 0) {
+      await stageBatchInRedis(importRunId, entity, batchIndex++, []);
+    }
+
+    // Publish the Mongo report state before the writer can claim this run.
+    if (beforeReady) await beforeReady();
+
+    // Mark run as READY now that every single batch is staged
+    await saveRunManifest(importRunId, {
+      status: RUN_STATUS.READY,
+      ...(beforeReady && { reportStatePublished: true }),
+      expectedRows: totalRows,
+      expectedUniqueKeys: seenEntityKeys.size,
+      expectedBatches: batchIndex,
+      stagedBatches: batchIndex,
+      expectedSpend: Number(totalSpend.toFixed(2)),
+      expectedImpressions: totalImpressions,
+      expectedClicks: totalClicks,
+      expectedSales: Number(totalSales.toFixed(2)),
+      expectedOrders: totalPurchases,
+      stagedAt: new Date().toISOString(),
     });
-  });
+    return { importRunId, totalRows, totalBatches: batchIndex, fileChecksum };
+  } catch (error) {
+    pipeline.destroy();
+    const row = error.reportRow;
+    write_logs({
+      message: `[stageReportFileInRedis] ${entity} run ${importRunId} (report ${reportId}) failed`
+        + (row ? ` at row #${row.number}: ${error.message} | row: ${row.sample}` : ` after ${totalRows} rows: ${error.message}`),
+      log_type: "error",
+    });
+    await saveRunManifest(importRunId, {
+      status: RUN_STATUS.VALIDATION_FAILED,
+      error: row ? `Row #${row.number}: ${error.message}` : error.message,
+    }).catch(() => {});
+    throw error;
+  }
 };
 
 module.exports = {

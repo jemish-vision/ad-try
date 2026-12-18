@@ -1,4 +1,11 @@
+const { settleTerminalReportStatus } = require("../helpers/spReportStatus.helper");
+const { withReportWorkspace } = require("../helper/reportFile.helper");
+const { runHistoricalSellerReport, aggregateSellerReportStatus, saveHistoricalSellerHistory, sellerReportStreamHandler } = require("../services/historicalSellerReport.service");
+const { syncVendorProductsForProfile, isVendorSyncInFlight } = require("../services/vendorCatalog.service");
+const { syncVendorOrdersForProfile, isVendorOrderSyncInFlight } = require("../services/vendorOrder.service");
+const vendorConfigSchema = require("../models/vendorConfig.model");
 
+const mongoose = require("mongoose");
 const moment = require("moment-timezone");
 const { retryWithBackoff } = require("../helper/retryHelper");
 
@@ -25,6 +32,7 @@ const adNotificationSchema = require("../models/adNotification.model");
 const marketPlaceConfigSchema = require("../models/marketPlaceConfig.model");
 const cronJobSchema = require("../models/cronJob.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
+const { reportRequestFailureReason, syncNotCompletedReason } = require("../helpers/cronHistoryError.helper");
 const reportsSchema = require("../models/report.model");
 const inventorySchema = require("../models/inventory.model");
 const productAdsSchema = require("../models/productAds.model");
@@ -39,6 +47,7 @@ const {
     getProfile,
     downloadReport,
     getSPAccessToken,
+    getVendorAccessToken,
     buildFieldFilter,
     getActivePlanProfiles,
     getRuleDate,
@@ -55,12 +64,77 @@ const {
 const { sendNotificationToUser } = require("../helper/sendNotification");
 const { ConditionRegistry, ConditionEvaluator, FlattenedFieldBuilder, ensureEnumIntegrity } = require("../helper/parseField");
 const { generateListingWithGPT, buildListingBodyPayload, buildListingDynamicBodyPayload, analyzeExistingListingWithGPT, buildOptimizationPatchPayload } = require("../helper/chatgpt");
+const { reserveAiCredits } = require("../services/aiCredits/withAiCredits");
+const { sendAiAccessError } = require("../services/aiKeys/aiKeyRouting");
 
 const { write_logs } = require("../../winston/orders/logger");
 const { cron_logs } = require("../../winston/cronAutomation/logger");
+const { recordCronStart, recordCronSuccess, recordCronFailure } = require("../helper/cronHistory.helper");
 const amazonAxios = require("../helper/amazonAxios");
 const { RETURN_REASON_LABELS, RETURN_TYPE_LABELS, RETURN_STATUS_LABELS, RETURN_SOURCE_LABELS } = require("../constants/returns");
 const { logAudit } = require("../helpers/auditHelper");
+const { auditValues } = require("../helpers/auditChanges");
+const productPriceFields = ["basePrice", "sellingPrice", "maximumRetailPrice"];
+
+/**
+ * Resolve Seller SP-API or Vendor SP-API auth + merchant/vendorCode for Listings & Definitions APIs.
+ */
+async function resolveListingAuth(configId, profileId, fallbackVendorCode = null) {
+    const profile = await profileSchema.findOne({ profileId: Number(profileId), ...(configId && { configId }) }).lean();
+    if (!profile) return null;
+
+    const isVendor = (profile?.type || "").toLowerCase() === "vendor";
+    if (!isVendor) {
+        const spCfg = await getSPAccessToken(profile.configId, profileId);
+        if (!spCfg?.spAccessToken) return null;
+        return {
+            isVendor: false,
+            profile,
+            accessToken: spCfg.spAccessToken,
+            merchantOrVendorId: spCfg.sellerId,
+            tokenKey: "spAccessToken",
+            metaFlags: { configId: profile.configId, tokenKey: "spAccessToken", sp: true, profileId: Number(profileId) },
+        };
+    }
+
+    const vCfg = await getVendorAccessToken(profile.configId, profileId);
+    if (!vCfg?.vendorAccessToken) return null;
+
+    let vendorCode = fallbackVendorCode ? String(fallbackVendorCode).trim().toUpperCase() : null;
+    if (!vendorCode) {
+        const sampleProduct = await productListingSchema.findOne(
+            { configId: profile.configId, profileId: Number(profileId), accountType: "VENDOR", "vendorDetails.manufacturerCode": { $nin: [null, ""] } },
+            { "vendorDetails.manufacturerCode": 1 }
+        ).lean();
+        vendorCode = sampleProduct?.vendorDetails?.manufacturerCode || null;
+    }
+
+    return {
+        isVendor: true,
+        profile,
+        accessToken: vCfg.vendorAccessToken,
+        merchantOrVendorId: vendorCode,
+        tokenKey: "vendorAccessToken",
+        metaFlags: { configId: profile.configId, tokenKey: "vendorAccessToken", vendor: true, profileId: Number(profileId) },
+    };
+}
+
+/**
+ * Resolve the actual Amazon Listings API item SKU (Seller SKU, or Vendor model_number/part_number).
+ */
+function resolveAmazonItemSku(product, fallbackSku = null) {
+    if (product?.accountType === "VENDOR") {
+        const vendorModelSku =
+            product?.liveAttributes?.model_number?.[0]?.value ||
+            product?.liveAttributes?.part_number?.[0]?.value;
+        if (vendorModelSku) return String(vendorModelSku).trim();
+        const mfrCode = product?.vendorDetails?.manufacturerCode;
+        if (product?.sku && mfrCode && String(product.sku).trim() === String(mfrCode).trim()) {
+            return null;
+        }
+    }
+    return fallbackSku || product?.sku || null;
+}
 
 exports.cronGenerateOrderReport = async (customStartDate = null, customEndDate = null) => {
     cron_logs({
@@ -100,7 +174,7 @@ exports.cronGenerateOrderReport = async (customStartDate = null, customEndDate =
             if (cronjobid) {
                 await cronJobHistorySchema.findByIdAndUpdate(
                     cronjobid,
-                    { status: "FAILED" },
+                    { status: "FAILED", error: syncNotCompletedReason("ORDERS_AND_FINANCE", "seller") },
                     { new: true }
                 );
             }
@@ -149,9 +223,14 @@ exports.cronGenerateOrderReport = async (customStartDate = null, customEndDate =
                     endDate,
                     checkSPConfig,
                     recurring,
-                    "GET_FLAT_FILE_ALL_ORDERS_DATA_BY_ORDER_DATE_GENERAL"
+                    "GET_FLAT_FILE_ALL_ORDERS_DATA_BY_ORDER_DATE_GENERAL",
+                    pastSyncObj?.reportPhase
                 );
 
+                if (pastSyncObj?.reportPhase) {
+                    await saveHistoricalSellerHistory(cronJobHistorySchema, cronjobid, [reportSpResponse]);
+                    return;
+                }
                 if (recurring && getCronData?._id && reportSpResponse != "ERROR") {
                     await cronJobHistorySchema.findByIdAndUpdate(
                         getCronData._id,
@@ -168,6 +247,7 @@ exports.cronGenerateOrderReport = async (customStartDate = null, customEndDate =
                 }
             }
             else {
+                if (pastSyncObj?.reportPhase) await saveHistoricalSellerHistory(cronJobHistorySchema, cronjobid, ["ERROR"]);
                 return cron_logs({
                     message: `Account disconnected in report ${profile.configId}, Config: ${checkSPConfig}`,
                     log_type: "info",
@@ -181,6 +261,7 @@ exports.cronGenerateOrderReport = async (customStartDate = null, customEndDate =
         });
     }
     catch (error) {
+        if (customStartDate?.reportPhase && customStartDate.cronjobid) await saveHistoricalSellerHistory(cronJobHistorySchema, customStartDate.cronjobid, ["ERROR"]);
         return cron_logs({
             message: `Order report err: ${error}`,
             log_type: "error",
@@ -195,38 +276,55 @@ const generateSPReport = async (
     endDate,
     checkSPConfig,
     recurring = true,
-    reportTypeId = "GET_FLAT_FILE_ALL_ORDERS_DATA_BY_LAST_UPDATE_GENERAL"
+    reportTypeId = "GET_FLAT_FILE_ALL_ORDERS_DATA_BY_LAST_UPDATE_GENERAL",
+    reportPhase = null,
+    phaseReport = null
 ) => {
     return new Promise(async (resolve, reject) => {
 
-        const getAccount = await getProfile(configId, profileId);
-        const marketPlaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: getAccount.marketplaceStringId }).lean();
-        const tz = getAccount?.timezone || "Asia/Kolkata";
-        const dataStartTime = moment.tz(startDate, tz).startOf("day").toISOString();
-        let dataEndTime = moment.tz(endDate, tz).endOf("day");
-        const currentMoment = moment().tz(tz);
-        if (dataEndTime.isAfter(currentMoment)) dataEndTime = currentMoment.clone().subtract(5, "minutes");
-
-        const bodyData = {
-            reportType: reportTypeId,
-            marketplaceIds: [getAccount.marketplaceStringId],
-            dataStartTime,
-            dataEndTime: dataEndTime.toISOString()
-        };
-        let reportPOSTOptions = {
-            method: "POST",
-            url: `${marketPlaceConfig.endPoint}/reports/2021-06-30/reports`,
-            headers: {
-                "x-amz-access-token": `${checkSPConfig.spAccessToken}`,
-                "Content-Type": "application/json",
-            },
-            data: bodyData,
-            meta: { configId: configId, tokenKey: "spAccessToken", sp: true, profileId: profileId }
-        };
-
         try {
-            let getReportData = null;
-            if (recurring) {
+            const getAccount = await getProfile(configId, profileId);
+            const marketPlaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: getAccount.marketplaceStringId }).lean();
+            const tz = getAccount?.timezone || "Asia/Kolkata";
+            const dataStartTime = moment.tz(startDate, tz).startOf("day").toISOString();
+            let dataEndTime = moment.tz(endDate, tz).endOf("day");
+            const currentMoment = moment().tz(tz);
+            if (dataEndTime.isAfter(currentMoment)) dataEndTime = currentMoment.clone().subtract(5, "minutes");
+
+            const bodyData = {
+                reportType: reportTypeId,
+                marketplaceIds: [getAccount.marketplaceStringId],
+                dataStartTime,
+                dataEndTime: dataEndTime.toISOString()
+            };
+            let reportPOSTOptions = {
+                method: "POST",
+                url: `${marketPlaceConfig.endPoint}/reports/2021-06-30/reports`,
+                headers: {
+                    "x-amz-access-token": `${checkSPConfig.spAccessToken}`,
+                    "Content-Type": "application/json",
+                },
+                data: bodyData,
+                meta: { configId: configId, tokenKey: "spAccessToken", sp: true, profileId: profileId }
+            };
+
+            if (reportPhase) {
+                const identity = {
+                    configId, profileId, startDate: moment(startDate).tz(tz).format("YYYY-MM-DD"),
+                    endDate: moment(endDate).tz(tz).format("YYYY-MM-DD"), reportTypeId, reportName: "Order Report"
+                };
+                return resolve(await runHistoricalSellerReport({
+                    phase: reportPhase, identity,
+                    createRequest: async () => {
+                        const response = await retryWithBackoff(() => amazonAxios(reportPOSTOptions));
+                        if (!response?.data?.reportId) throw new Error("Amazon report request did not return an ID");
+                        return reportsSchema.create({ ...identity, adProduct: "Seller Report", reportId: response.data.reportId, status: "PENDING" });
+                    },
+                    processReport: saved => generateSPReport(configId, profileId, startDate, endDate, checkSPConfig, false, reportTypeId, null, saved),
+                }));
+            }
+            let getReportData = phaseReport;
+            if (!phaseReport && recurring) {
                 const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
                 getReportData = await reportsSchema.findOne({
                     profileId,
@@ -236,7 +334,7 @@ const generateSPReport = async (
                     status: "PENDING",
                     createdAt: { $gte: twentyFourHoursAgo },
                 }).sort({ createdAt: -1 }).lean();
-            } else {
+            } else if (!phaseReport) {
                 getReportData = await reportsSchema.findOne({
                     startDate: moment(startDate).tz(getAccount.timezone).format("YYYY-MM-DD"),
                     endDate: moment(endDate).tz(getAccount.timezone).format("YYYY-MM-DD"),
@@ -572,6 +670,10 @@ const generateSPReport = async (
                         }
                         else {
                             const pStatus = response.data?.processingStatus;
+                            if (phaseReport) {
+                                const terminal = await settleTerminalReportStatus(reportsSchema, getReportData, pStatus);
+                                if (terminal) return resolve(terminal);
+                            }
                             if (["CANCELLED", "FATAL", "CANCELLED_BY_SYSTEM"].includes(pStatus)) {
                                 await reportsSchema.findByIdAndUpdate(
                                     { _id: getReportData._id },
@@ -646,7 +748,7 @@ exports.cronGenerateRefundReport = async (customStartDate = null, customEndDate 
             if (cronjobid) {
                 await cronJobHistorySchema.findByIdAndUpdate(
                     cronjobid,
-                    { status: "FAILED" },
+                    { status: "FAILED", error: syncNotCompletedReason("ORDERS_AND_FINANCE", "seller") },
                     { new: true }
                 );
             }
@@ -663,6 +765,7 @@ exports.cronGenerateRefundReport = async (customStartDate = null, customEndDate 
                     const checkSPConfig = await getSPAccessToken(profile.configId, profile.profileId);
 
                     if (!checkSPConfig) {
+                        if (pastSyncObj?.reportPhase) await saveHistoricalSellerHistory(cronJobHistorySchema, cronjobid, ["ERROR"]);
                         return cron_logs({
                             message: `Account disconnected ${profile.configId}`,
                             log_type: "info",
@@ -700,7 +803,7 @@ exports.cronGenerateRefundReport = async (customStartDate = null, customEndDate 
                         startDate,
                         endDate,
                         checkSPConfig,
-                        recurring
+                        recurring, pastSyncObj?.reportPhase
                     );
 
                     cron_logs({
@@ -713,7 +816,7 @@ exports.cronGenerateRefundReport = async (customStartDate = null, customEndDate 
                         startDate,
                         endDate,
                         checkSPConfig,
-                        recurring
+                        recurring, pastSyncObj?.reportPhase
                     );
 
                     cron_logs({
@@ -721,6 +824,10 @@ exports.cronGenerateRefundReport = async (customStartDate = null, customEndDate 
                         log_type: "info",
                     })
 
+                    if (pastSyncObj?.reportPhase) {
+                        await saveHistoricalSellerHistory(cronJobHistorySchema, cronjobid, [reportSpResponse, reportFBASpResponse]);
+                        return;
+                    }
                     if (recurring && getCronData?._id && reportSpResponse == "COMPLETED" && reportFBASpResponse == "COMPLETED") {
                         await cronJobHistorySchema.findByIdAndUpdate(
                             getCronData._id,
@@ -736,6 +843,7 @@ exports.cronGenerateRefundReport = async (customStartDate = null, customEndDate 
                         );
                     }
                 } catch (profileErr) {
+                    if (pastSyncObj?.reportPhase) await saveHistoricalSellerHistory(cronJobHistorySchema, cronjobid, ["ERROR"]);
                     cron_logs({
                         message: `Error syncing refund report for profile ${profile?.profileId} (config: ${profile?.configId}): ${profileErr.stack || profileErr.message}`,
                         log_type: "error",
@@ -752,6 +860,7 @@ exports.cronGenerateRefundReport = async (customStartDate = null, customEndDate 
         });
 
     } catch (error) {
+        if (customStartDate?.reportPhase && customStartDate.cronjobid) await saveHistoricalSellerHistory(cronJobHistorySchema, customStartDate.cronjobid, ["ERROR"]);
 
         return cron_logs({
             message: `Refund report err: ${error}`,
@@ -760,10 +869,48 @@ exports.cronGenerateRefundReport = async (customStartDate = null, customEndDate 
     }
 };
 
-async function generateReturnsSPReport(profile, startDate, endDate, token, recurring = true) {
-    let existing = null;
+async function generateReturnsSPReport(profile, startDate, endDate, token, recurring = true, reportPhase = null, phaseReport = null) {
+    if (reportPhase) {
+        const marketPlaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: profile?.marketplaceStringId }).lean();
+        return runHistoricalSellerReport({
+            phase: reportPhase,
+            identity: { configId: profile.configId, profileId: profile.profileId, startDate: startDate, endDate: endDate, reportTypeId: "MFN_RETURNS" },
+            createRequest: async () => {
+                const createResp = await retryWithBackoff(() => amazonAxios({
+                    method: "POST",
+                    url: `${marketPlaceConfig.endPoint}/reports/2021-06-30/reports`,
+                    headers: {
+                        "x-amz-access-token": token?.spAccessToken,
+                        "Content-Type": "application/json",
+                    },
+                    data: {
+                        reportType: "GET_XML_RETURNS_DATA_BY_RETURN_DATE",
+                        marketplaceIds: [profile.marketplaceStringId],
+                        dataStartTime: `${startDate}T00:00:00Z`,
+                        dataEndTime: `${endDate}T23:59:59Z`,
+                    },
+                    meta: { configId: profile.configId, tokenKey: "spAccessToken", sp: true, profileId: profile?.profileId }
+                }));
 
-    if (recurring) {
+                if (!createResp?.data?.reportId) throw new Error("Amazon report request did not return an ID");
+                return reportsSchema.create({
+                    profileId: profile.profileId,
+                    configId: profile.configId,
+                    reportId: createResp?.data?.reportId,
+                    startDate: startDate,
+                    endDate: endDate,
+                    reportTypeId: "MFN_RETURNS",
+                    status: "PENDING"
+                });
+
+            },
+            processReport: saved => generateReturnsSPReport(profile, startDate, endDate, token, false, null, saved),
+        });
+    }
+
+    let existing = phaseReport;
+
+    if (!phaseReport && recurring) {
         const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
         existing = await reportsSchema.findOne({
             profileId: profile.profileId,
@@ -773,7 +920,7 @@ async function generateReturnsSPReport(profile, startDate, endDate, token, recur
             createdAt: { $gte: twentyFourHoursAgo },
         }).sort({ createdAt: -1 }).lean();
     }
-    else {
+    else if (!phaseReport) {
         existing = await reportsSchema.findOne({
             profileId: profile.profileId,
             configId: profile.configId,
@@ -832,6 +979,10 @@ async function generateReturnsSPReport(profile, startDate, endDate, token, recur
         meta: { configId: profile.configId, tokenKey: "spAccessToken", sp: true, profileId: profile?.profileId }
     }));
 
+    if (phaseReport) {
+        const terminal = await settleTerminalReportStatus(reportsSchema, existing, statusRes?.data?.processingStatus);
+        if (terminal) return terminal;
+    }
     if (statusRes?.data?.processingStatus !== "DONE") {
         if (statusRes?.data?.processingStatus !== "CANCELLED") return statusRes?.data?.processingStatus;
         return "PENDING";
@@ -848,27 +999,28 @@ async function generateReturnsSPReport(profile, startDate, endDate, token, recur
         meta: { configId: profile.configId, tokenKey: "spAccessToken", sp: true, profileId: profile?.profileId }
     }));
 
-    const xmlPath = path.resolve(__dirname, "../../uploads/returns", `${existing.reportId}.xml`);
-    const jsonPath = xmlPath.replace(".xml", ".json");
-    console.log("docRes.data.url", docRes.data.url)
-    await downloadFile(docRes.data.url, xmlPath);
-    await convertXMLToJSON(xmlPath, jsonPath);
+    return await withReportWorkspace(async directory => {
+      const xmlPath = path.join(directory, "report.xml");
+      const jsonPath = xmlPath.replace(".xml", ".json");
+      await downloadFile(docRes.data.url, xmlPath);
+      await convertXMLToJSON(xmlPath, jsonPath);
 
-    const check = validateReportFile(jsonPath);
-    if (!check.isValid) {
-        cron_logs({
-            message: `[Refund Report MFN] Skipping profile ${profile.profileId} because report JSON is invalid: ${check.reason}`,
-            log_type: "warn"
-        });
-        await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "FAILED" } });
-        return "FAILED";
-    }
+      const check = validateReportFile(jsonPath);
+      if (!check.isValid) {
+          cron_logs({
+              message: `[Refund Report MFN] Skipping profile ${profile.profileId} because report JSON is invalid: ${check.reason}`,
+              log_type: "warn"
+          });
+          await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "FAILED" } });
+          return "FAILED";
+      }
 
-    await processReturnsReportStream(returnSchema, jsonPath, { profileId: profile.profileId, configId: profile.configId, currencyCode: profile?.currencyCode });
+      await processReturnsReportStream(returnSchema, jsonPath, { profileId: profile.profileId, configId: profile.configId, currencyCode: profile?.currencyCode });
 
-    await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "COMPLETED" } });
+      await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "COMPLETED" } });
 
-    return "COMPLETED";
+      return "COMPLETED";
+    });
 }
 
 const processReturnsReportStream = async (schema, filePath, { profileId, configId, currencyCode }) => {
@@ -886,7 +1038,7 @@ const processReturnsReportStream = async (schema, filePath, { profileId, configI
 
         let bulkOps = [];
 
-        pipeline.on("data", async ({ value }) => {
+        pipeline.on("data", sellerReportStreamHandler(pipeline, reject, async ({ value }) => {
             pipeline.pause();
 
             const item = value?.item_details || {};
@@ -956,22 +1108,60 @@ const processReturnsReportStream = async (schema, filePath, { profileId, configI
             }
 
             pipeline.resume();
-        });
+        }));
 
-        pipeline.on("end", async () => {
+        pipeline.on("end", sellerReportStreamHandler(pipeline, reject, async () => {
             if (bulkOps.length) {
                 await parallelBulkWrite(schema, bulkOps);
             }
             resolve();
-        });
+        }));
 
         pipeline.on("error", reject);
     });
 };
 
-async function generateFBAReturnsSPReport(profile, startDate, endDate, token, recurring) {
-    let existing = null;
-    if (recurring) {
+async function generateFBAReturnsSPReport(profile, startDate, endDate, token, recurring, reportPhase = null, phaseReport = null) {
+    if (reportPhase) {
+        const marketPlaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: profile?.marketplaceStringId }).lean();
+        return runHistoricalSellerReport({
+            phase: reportPhase,
+            identity: { configId: profile.configId, profileId: profile.profileId, startDate: startDate, endDate: endDate, reportTypeId: "FBA_RETURNS" },
+            createRequest: async () => {
+                const createResp = await retryWithBackoff(() => amazonAxios({
+                    method: "POST",
+                    url: `${marketPlaceConfig.endPoint}/reports/2021-06-30/reports`,
+                    headers: {
+                        "x-amz-access-token": token?.spAccessToken,
+                        "Content-Type": "application/json",
+                    },
+                    data: {
+                        reportType: "GET_FBA_FULFILLMENT_CUSTOMER_RETURNS_DATA",
+                        marketplaceIds: [profile.marketplaceStringId],
+                        dataStartTime: `${startDate}T00:00:00Z`,
+                        dataEndTime: `${endDate}T23:59:59Z`,
+                    },
+                    meta: { configId: profile.configId, tokenKey: "spAccessToken", sp: true, profileId: profile?.profileId }
+                }));
+
+                if (!createResp?.data?.reportId) throw new Error("Amazon report request did not return an ID");
+                return reportsSchema.create({
+                    profileId: profile.profileId,
+                    configId: profile.configId,
+                    reportId: createResp?.data?.reportId,
+                    startDate: startDate,
+                    endDate: endDate,
+                    reportTypeId: "FBA_RETURNS",
+                    status: "PENDING"
+                });
+
+            },
+            processReport: saved => generateFBAReturnsSPReport(profile, startDate, endDate, token, false, null, saved),
+        });
+    }
+
+    let existing = phaseReport;
+    if (!phaseReport && recurring) {
         const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
         existing = await reportsSchema.findOne({
             profileId: profile.profileId,
@@ -981,7 +1171,7 @@ async function generateFBAReturnsSPReport(profile, startDate, endDate, token, re
             createdAt: { $gte: twentyFourHoursAgo },
         }).sort({ createdAt: -1 }).lean();
     }
-    else {
+    else if (!phaseReport) {
         existing = await reportsSchema.findOne({
             profileId: profile.profileId,
             configId: profile.configId,
@@ -1040,6 +1230,10 @@ async function generateFBAReturnsSPReport(profile, startDate, endDate, token, re
         meta: { configId: profile.configId, tokenKey: "spAccessToken", sp: true, profileId: profile?.profileId }
     }));
 
+    if (phaseReport) {
+        const terminal = await settleTerminalReportStatus(reportsSchema, existing, statusRes?.data?.processingStatus);
+        if (terminal) return terminal;
+    }
     if (statusRes?.data?.processingStatus !== "DONE") {
         if (statusRes?.data?.processingStatus !== "CANCELLED") return statusRes?.data?.processingStatus;
         return "PENDING";
@@ -1056,9 +1250,10 @@ async function generateFBAReturnsSPReport(profile, startDate, endDate, token, re
         meta: { configId: profile.configId, tokenKey: "spAccessToken", sp: true, profileId: profile?.profileId }
     }));
 
-    const zipPath = path.resolve(__dirname, "../../uploads/returns", `${existing.reportId}.txt`);
+    return await withReportWorkspace(async directory => {
+      const zipPath = path.join(directory, "report.txt");
 
-    await downloadFile(docRes.data.url, zipPath);
+      await downloadFile(docRes.data.url, zipPath);
 
     if (!fs.existsSync(zipPath)) {
         cron_logs({
@@ -1095,7 +1290,7 @@ async function generateFBAReturnsSPReport(profile, startDate, endDate, token, re
         }
     } catch (err) {
         if (fd !== null) {
-            try { fs.closeSync(fd); } catch (_) {}
+            try { fs.closeSync(fd); } catch (_) { }
         }
         cron_logs({
             message: `[Refund Report FBA] Skipping profile ${profile.profileId} because of read failure: ${err.message}`,
@@ -1105,16 +1300,17 @@ async function generateFBAReturnsSPReport(profile, startDate, endDate, token, re
         return "FAILED";
     }
 
-    if (isHtmlError) {
-        await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "FAILED" } });
-        return "FAILED";
-    }
+      if (isHtmlError) {
+          await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "FAILED" } });
+          return "FAILED";
+      }
 
-    await processFBAReturnsReportStream(returnSchema, zipPath, { profileId: profile.profileId, configId: profile.configId, currencyCode: profile?.currencyCode });
+      await processFBAReturnsReportStream(returnSchema, zipPath, { profileId: profile.profileId, configId: profile.configId, currencyCode: profile?.currencyCode });
 
-    await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "COMPLETED" } });
+      await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "COMPLETED" } });
 
-    return "COMPLETED";
+      return "COMPLETED";
+    });
 }
 
 const processFBAReturnsReportStream = async (schema, filePath, { profileId, configId, currencyCode }) => {
@@ -1126,7 +1322,7 @@ const processFBAReturnsReportStream = async (schema, filePath, { profileId, conf
 
         let bulkOps = [];
 
-        pipeline.on("data", async (value) => {
+        pipeline.on("data", sellerReportStreamHandler(pipeline, reject, async (value) => {
             pipeline.pause();
 
             const orderPipeline = [
@@ -1198,14 +1394,14 @@ const processFBAReturnsReportStream = async (schema, filePath, { profileId, conf
             }
 
             pipeline.resume();
-        });
+        }));
 
-        pipeline.on("end", async () => {
+        pipeline.on("end", sellerReportStreamHandler(pipeline, reject, async () => {
             if (bulkOps.length) {
                 await parallelBulkWrite(schema, bulkOps);
             }
             resolve();
-        });
+        }));
 
         pipeline.on("error", reject);
     });
@@ -1672,11 +1868,12 @@ exports.SyncProductListing = async (pastSyncObj) => {
                 allowedProfiles.some(item => item.profileId === Number(profile.profileId) && item.configId === String(profile.configId))
             );
 
+
         if (!getProfileId || getProfileId.length === 0) {
             if (cronjobid) {
                 await cronJobHistorySchema.findByIdAndUpdate(
                     cronjobid,
-                    { status: "FAILED" },
+                    { status: "FAILED", error: syncNotCompletedReason("PRODUCT_ADS", "seller") },
                     { new: true }
                 );
             }
@@ -1821,6 +2018,312 @@ exports.SyncProductListing = async (pastSyncObj) => {
     }
 }
 
+/**
+ * ═══════════════════════════════════════════════════════════
+ * AMAZON VENDOR CATALOG & BSR SYNC (CRON JOB)
+ * ═══════════════════════════════════════════════════════════
+ * Runs on a schedule (e.g. 0 0 3 * * * / 3:00 AM daily) to sync:
+ * - Active Vendor Products & Variations (Sourcing + Manufacturing reports + Variation families)
+ * - Live Amazon Best Seller Ranks (BSR) & Category Rankings
+ * - Wholesale Cost Prices (netCost) from Purchase Orders
+ * - Maximum Retail Price (MRP) from live Catalog Attributes
+ *
+ * Scoped strictly to active VENDOR profiles — never touches 3P Seller or Ads accounts.
+ */
+exports.cronVendorCatalogSync = async (pastSyncObj) => {
+    cron_logs({
+        message: `India Time = ${moment().tz("Asia/Kolkata").format("HH:mm")} [Amazon Vendor Catalog & BSR Sync] Starting execution`,
+        log_type: "info",
+    });
+
+    try {
+        let profileId = null;
+        let configId = null;
+
+        if (pastSyncObj && typeof pastSyncObj === "object") {
+            profileId = pastSyncObj.profileId;
+            configId = pastSyncObj.configId;
+        }
+
+        const getCronStatus = await cronJobSchema.findOne({
+            cronName: "Amazon Vendor Catalog & BSR Sync",
+            isActive: false,
+        }).lean();
+
+        if (getCronStatus) {
+            return cron_logs({
+                message: "Cron Amazon Vendor Catalog & BSR Sync status is inactive. Skipping execution.",
+                log_type: "info",
+            });
+        }
+
+        // Query active VENDOR profiles only — strict isolation
+        const vendorProfiles = await profileSchema.find({
+            isActive: true,
+            isVendorSyncEnabled: { $ne: false },
+            type: { $regex: /^vendor$/i },
+            ...(profileId && { profileId: Number(profileId) }),
+            ...(configId && { configId }),
+        }).lean();
+
+        if (!vendorProfiles || vendorProfiles.length === 0) {
+            cron_logs({
+                message: "[cronVendorCatalogSync] No active Vendor profiles found to sync.",
+                log_type: "info",
+            });
+            return { isSuccess: true, processedProfiles: 0 };
+        }
+
+        cron_logs({
+            message: `[cronVendorCatalogSync] Found ${vendorProfiles.length} active Vendor profile(s) to sync.`,
+            log_type: "info",
+        });
+
+        let successCount = 0;
+        let failCount = 0;
+
+        for (const vProfile of vendorProfiles) {
+            const vConfigId = String(vProfile.configId || "");
+            const vProfileId = Number(vProfile.profileId);
+
+            const activeCfg = await vendorConfigSchema.findOne({
+                configId: vConfigId,
+                profileId: vProfileId,
+                isActive: true,
+            }).lean();
+
+            if (!activeCfg) {
+                cron_logs({
+                    message: `[cronVendorCatalogSync] Skipping profile=${vProfileId} — no active vendorConfig found.`,
+                    log_type: "warn",
+                });
+                continue;
+            }
+
+            const startTime = Date.now();
+            await recordCronStart({
+                configId: vConfigId,
+                profileId: vProfileId,
+                cronName: "Amazon Vendor Catalog & BSR Sync",
+                details: {
+                    vendorId: activeCfg.vendorId,
+                    brandName: vProfile.brandName || activeCfg.vendorId,
+                },
+            });
+
+            try {
+                const res = await syncVendorProductsForProfile({ profile: vProfile });
+                const durationMs = Date.now() - startTime;
+
+                if (res?.isSuccess) {
+                    successCount++;
+                    await recordCronSuccess({
+                        configId: vConfigId,
+                        profileId: vProfileId,
+                        cronName: "Amazon Vendor Catalog & BSR Sync",
+                        recordsCount: res.count || 0,
+                        durationMs,
+                        details: {
+                            message: "Vendor catalog & BSR sync completed successfully",
+                            count: res.count || 0,
+                            vendorId: activeCfg.vendorId,
+                        },
+                    });
+                } else {
+                    failCount++;
+                    await recordCronFailure({
+                        configId: vConfigId,
+                        profileId: vProfileId,
+                        cronName: "Amazon Vendor Catalog & BSR Sync",
+                        error: res?.message || "Sync failed",
+                        durationMs,
+                        details: { vendorId: activeCfg.vendorId },
+                    });
+                }
+            } catch (syncErr) {
+                failCount++;
+                const durationMs = Date.now() - startTime;
+                await recordCronFailure({
+                    configId: vConfigId,
+                    profileId: vProfileId,
+                    cronName: "Amazon Vendor Catalog & BSR Sync",
+                    error: syncErr?.message || String(syncErr),
+                    durationMs,
+                    details: { vendorId: activeCfg.vendorId },
+                });
+                cron_logs({
+                    message: `[cronVendorCatalogSync] Error syncing profile=${vProfileId}: ${syncErr?.message || syncErr}`,
+                    log_type: "error",
+                });
+            }
+        }
+
+        cron_logs({
+            message: `[Amazon Vendor Catalog & BSR Sync] Completed: ${successCount} profile(s) succeeded, ${failCount} failed.`,
+            log_type: "info",
+        });
+
+        return { isSuccess: true, processedProfiles: vendorProfiles.length, successCount, failCount };
+    } catch (error) {
+        cron_logs({
+            message: `[cronVendorCatalogSync Error] ${error?.message || error}`,
+            log_type: "error",
+        });
+        return { isSuccess: false, error: error?.message || error };
+    }
+};
+
+/**
+ * Scheduled Cron Runner: "Amazon Vendor Purchase Orders Sync"
+ * Runs every 3 hours (0 0 *\/3 * * *) across all active Vendor profiles.
+ * Fetches incremental Purchase Orders (latest - 3 days to now) per active vendorConfig,
+ * isolated strictly by (configId, profileId, vendorId, allowedBrands),
+ * and logs execution history to cronJobHistorySchema.
+ */
+exports.cronVendorOrderSync = async (pastSyncObj) => {
+    const CRON_NAME = "Amazon Vendor Purchase Orders Sync";
+    cron_logs({
+        message: `India Time = ${moment().tz("Asia/Kolkata").format("HH:mm")} [${CRON_NAME}] Starting execution`,
+        log_type: "info",
+    });
+
+    try {
+        let profileId = null;
+        let configId = null;
+
+        if (pastSyncObj && typeof pastSyncObj === "object") {
+            profileId = pastSyncObj.profileId;
+            configId = pastSyncObj.configId;
+        }
+
+        const getCronStatus = await cronJobSchema.findOne({
+            cronName: CRON_NAME,
+            isActive: false,
+        }).lean();
+
+        if (getCronStatus) {
+            return cron_logs({
+                message: `Cron ${CRON_NAME} status is inactive. Skipping execution.`,
+                log_type: "info",
+            });
+        }
+
+        // Query active VENDOR profiles only — strict isolation from Seller & Ads
+        const vendorProfiles = await profileSchema.find({
+            isActive: true,
+            isVendorSyncEnabled: { $ne: false },
+            type: { $regex: /^vendor$/i },
+            ...(profileId && { profileId: Number(profileId) }),
+            ...(configId && { configId }),
+        }).lean();
+
+        if (!vendorProfiles || vendorProfiles.length === 0) {
+            cron_logs({
+                message: `[cronVendorOrderSync] No active Vendor profiles found to sync.`,
+                log_type: "info",
+            });
+            return { isSuccess: true, processedProfiles: 0 };
+        }
+
+        cron_logs({
+            message: `[cronVendorOrderSync] Found ${vendorProfiles.length} active Vendor profile(s) to sync.`,
+            log_type: "info",
+        });
+
+        let successCount = 0;
+        let failCount = 0;
+
+        for (const vProfile of vendorProfiles) {
+            const vConfigId = String(vProfile.configId || "");
+            const vProfileId = Number(vProfile.profileId);
+
+            const activeCfg = await vendorConfigSchema.findOne({
+                configId: vConfigId,
+                profileId: vProfileId,
+                isActive: true,
+            }).sort({ updatedAt: -1 }).lean();
+
+            if (!activeCfg) {
+                cron_logs({
+                    message: `[cronVendorOrderSync] Skipping profile=${vProfileId} — no active vendorConfig found.`,
+                    log_type: "warn",
+                });
+                continue;
+            }
+
+            const startTime = Date.now();
+            await recordCronStart({
+                configId: vConfigId,
+                profileId: vProfileId,
+                cronName: CRON_NAME,
+                details: {
+                    vendorId: activeCfg.vendorId,
+                    brandName: vProfile.name || activeCfg.vendorId,
+                },
+            });
+
+            try {
+                const res = await syncVendorOrdersForProfile({ profile: vProfile });
+                const durationMs = Date.now() - startTime;
+
+                if (res?.isSuccess) {
+                    successCount++;
+                    await recordCronSuccess({
+                        configId: vConfigId,
+                        profileId: vProfileId,
+                        cronName: CRON_NAME,
+                        recordsCount: res.count || 0,
+                        durationMs,
+                        details: {
+                            message: "Vendor purchase orders sync completed successfully",
+                            count: res.count || 0,
+                            vendorId: activeCfg.vendorId,
+                        },
+                    });
+                } else {
+                    failCount++;
+                    await recordCronFailure({
+                        configId: vConfigId,
+                        profileId: vProfileId,
+                        cronName: CRON_NAME,
+                        error: res?.message || "Vendor orders sync failed",
+                        durationMs,
+                        details: { vendorId: activeCfg.vendorId },
+                    });
+                }
+            } catch (syncErr) {
+                failCount++;
+                const durationMs = Date.now() - startTime;
+                await recordCronFailure({
+                    configId: vConfigId,
+                    profileId: vProfileId,
+                    cronName: CRON_NAME,
+                    error: syncErr?.message || String(syncErr),
+                    durationMs,
+                    details: { vendorId: activeCfg.vendorId },
+                });
+                cron_logs({
+                    message: `[cronVendorOrderSync] Error syncing profile=${vProfileId}: ${syncErr?.message || syncErr}`,
+                    log_type: "error",
+                });
+            }
+        }
+
+        cron_logs({
+            message: `[${CRON_NAME}] Completed: ${successCount} profile(s) succeeded, ${failCount} failed.`,
+            log_type: "info",
+        });
+
+        return { isSuccess: true, processedProfiles: vendorProfiles.length, successCount, failCount };
+    } catch (error) {
+        cron_logs({
+            message: `[cronVendorOrderSync Error] ${error?.message || error}`,
+            log_type: "error",
+        });
+        return { isSuccess: false, error: error?.message || error };
+    }
+};
+
 exports.createProduct = async (req, res) => {
     try {
         const configId = req?.config?.configId;
@@ -1881,6 +2384,8 @@ exports.createProduct = async (req, res) => {
             .concat(parsedData.mainProductImage ? [parsedData.mainProductImage] : [])
             .concat(parsedData.additionalImages?.length ? parsedData.additionalImages : []);
 
+        // AI credits: hold credits before the AI call
+        if (!(await reserveAiCredits(req, res))) return;
         const generated = await generateListingWithGPT({
             imageUrls: allImageUrlsForGPT, locale: "en-IN", ...parsedData,
         });
@@ -1930,6 +2435,7 @@ exports.createProduct = async (req, res) => {
             });
         }
     } catch (error) {
+        if (sendAiAccessError(res, error)) return; // own API key refused / missing, or no credits
         write_logs({ message: `[createProduct Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
         return res.status(203).json({
             message: "Failed to create product",
@@ -1966,6 +2472,8 @@ exports.generateProduct = async (req, res) => {
     })
     try {
         const body = req.body;
+        // AI credits: hold credits before the AI call
+        if (!(await reserveAiCredits(req, res))) return;
         const generated = await generateListingWithGPT({ ...body });
 
         write_logs({
@@ -1979,6 +2487,7 @@ exports.generateProduct = async (req, res) => {
             data: { finalData: body, generated }
         });
     } catch (error) {
+        if (sendAiAccessError(res, error)) return; // own API key refused / missing, or no credits
 
         write_logs({
             message: `GenerateProduct: Error: ${error}`,
@@ -1996,7 +2505,7 @@ exports.generateProduct = async (req, res) => {
 exports.AddProduct = async (req, res) => {
     try {
         const configId = req?.config?.configId;
-        const { profileId, finalData: payload, generated, marketplace_id, language_tag } = req?.body
+        const { profileId, finalData: payload, generated, marketplace_id, language_tag, vendorCode } = req?.body
         const sku = payload?.sku?.[0]?.value
 
         write_logs({
@@ -2005,7 +2514,15 @@ exports.AddProduct = async (req, res) => {
         })
 
         const getAccount = await getProfile(configId, profileId);
-        const checkConfigSP = await getSPAccessToken(configId, profileId);
+        const listingAuth = await resolveListingAuth(getAccount?.configId || configId, profileId, vendorCode);
+        if (!listingAuth?.accessToken || !listingAuth?.merchantOrVendorId) {
+            return res.status(203).json({
+                isSuccess: false,
+                message: listingAuth?.isVendor
+                    ? "Vendor account or Vendor Code not found for this profile."
+                    : "Seller account not connected.",
+            });
+        }
 
         const marketPlace = await marketPlaceConfigSchema.findOne({ countryCode: getAccount.countryCode }).lean();
         const marketplaceId = marketPlace?.marketPlaceId
@@ -2018,7 +2535,7 @@ exports.AddProduct = async (req, res) => {
         })
 
         try {
-            const url = `${marketPlace?.endPoint}/listings/2021-08-01/items/${checkConfigSP?.sellerId}/${sku}?includedData=issues&marketplaceIds=${marketplaceId}`
+            const url = `${marketPlace?.endPoint}/listings/2021-08-01/items/${encodeURIComponent(listingAuth.merchantOrVendorId)}/${encodeURIComponent(sku)}?includedData=issues&marketplaceIds=${marketplaceId}`
             write_logs({
                 message: `AddProduct: URL: ${url}: ${listingBodyPayload}`,
                 log_type: "info",
@@ -2027,7 +2544,8 @@ exports.AddProduct = async (req, res) => {
                 method: "PUT",
                 url,
                 data: listingBodyPayload,
-                meta: { configId: checkConfigSP?.configId, profileId: profile?.profileId, sp: true }
+                headers: { "x-amz-access-token": listingAuth.accessToken },
+                meta: listingAuth.metaFlags
             });
 
             write_logs({
@@ -2035,7 +2553,10 @@ exports.AddProduct = async (req, res) => {
                 log_type: "info",
             })
             if (response.status === 200) {
-                await logAudit("PRODUCT_CREATION", `Product ${sku} created successfully.`, { itemName: payload?.itemName?.[0]?.value, sku: sku, marketplace_id: marketplaceId }, req?.user?.id);
+                await logAudit("PRODUCT_CREATION", `Product ${sku} created successfully.`, {
+                    configId, profileId, itemName: payload?.itemName?.[0]?.value, sku,
+                    resourceType: "product", resourceId: sku, marketplace_id: marketplaceId,
+                }, req?.user?.id);
                 return res.status(response.status).json({
                     isSuccess: true,
                     message: "Listing created successfully",
@@ -2103,7 +2624,10 @@ exports.updateProductPrice = async (req, res) => {
                 { ...(basePrice !== undefined && { basePrice: Number(basePrice) }) }
             ).lean();
 
-            await logAudit("PRODUCT_PRICE_UPDATE", `Product ${sku} base price updated successfully.`, { itemName: findProduct?.itemName, sku, basePrice: Number(basePrice) }, req?.user?.id);
+            await logAudit("PRODUCT_PRICE_UPDATE", `Product ${sku} base price updated successfully.`, {
+                configId, profileId, sku, resourceType: "product", resourceId: sku,
+                previousValue: auditValues(findProduct, ["basePrice"]), newValue: { basePrice: Number(basePrice) },
+            }, req?.user?.id);
 
             return res.status(200).json({
                 isSuccess: true,
@@ -2170,7 +2694,12 @@ exports.updateProductPrice = async (req, res) => {
                     }
                 ).lean()
 
-                await logAudit("PRODUCT_PRICE_UPDATE", `Product ${sku} price updated successfully.`, { itemName: findProduct?.itemName, sku, basePrice: Number(basePrice), sellingPrice: Number(sellingPrice), maximumRetailPrice: Number(maximumRetailPrice) }, req?.user?.id);
+                const newValue = auditValues({ basePrice, sellingPrice, maximumRetailPrice }, productPriceFields);
+                for (const field of Object.keys(newValue)) newValue[field] = Number(newValue[field]);
+                await logAudit("PRODUCT_PRICE_UPDATE", `Product ${sku} price updated successfully.`, {
+                    configId, profileId, sku, resourceType: "product", resourceId: sku,
+                    previousValue: auditValues(findProduct, Object.keys(newValue)), newValue,
+                }, req?.user?.id);
 
                 return res.status(response.status).json({
                     isSuccess: true,
@@ -2262,7 +2791,7 @@ exports.bulkUpdateProductPrice = async (req, res) => {
         for (const item of items) {
             const rawAsin = (item.asin || item.ASIN || "").toString().trim();
             const rawSku = (item.sku || item.SKU || item.productSku || item["Product SKU"] || "").toString().trim();
-            
+
             const rawBasePrice = item.basePrice !== undefined && item.basePrice !== null && item.basePrice !== "" ? item.basePrice : undefined;
             const rawSellingPrice = item.sellingPrice !== undefined && item.sellingPrice !== null && item.sellingPrice !== "" ? item.sellingPrice : undefined;
             const rawMrp = item.maximumRetailPrice !== undefined && item.maximumRetailPrice !== null && item.maximumRetailPrice !== "" ? item.maximumRetailPrice : undefined;
@@ -2324,7 +2853,10 @@ exports.bulkUpdateProductPrice = async (req, res) => {
                         { ...(basePrice !== undefined && { basePrice }) }
                     ).lean();
 
-                    await logAudit("PRODUCT_PRICE_UPDATE", `Product ${rawSku} base price updated in bulk.`, { itemName: findProduct?.itemName, sku: rawSku, basePrice }, req?.user?.id);
+                    await logAudit("PRODUCT_PRICE_UPDATE", `Product ${rawSku} base price updated in bulk.`, {
+                        configId, profileId, sku: rawSku, resourceType: "product", resourceId: rawSku,
+                        previousValue: auditValues(findProduct, ["basePrice"]), newValue: { basePrice },
+                    }, req?.user?.id);
 
                     successList.push({ sku: rawSku });
                 } catch (dbErr) {
@@ -2380,11 +2912,9 @@ exports.bulkUpdateProductPrice = async (req, res) => {
                     ).lean();
 
                     await logAudit("PRODUCT_PRICE_UPDATE", `Product ${rawSku} price updated in bulk.`, {
-                        itemName: findProduct?.itemName,
-                        sku: rawSku,
-                        basePrice,
-                        sellingPrice,
-                        maximumRetailPrice
+                        configId, profileId, sku: rawSku, resourceType: "product", resourceId: rawSku,
+                        previousValue: auditValues(findProduct, productPriceFields.filter(field => ({ basePrice, sellingPrice, maximumRetailPrice })[field] !== undefined)),
+                        newValue: auditValues({ basePrice, sellingPrice, maximumRetailPrice }, productPriceFields),
                     }, req?.user?.id);
 
                     successList.push({ sku: rawSku });
@@ -2455,6 +2985,7 @@ exports.toggleProductFavorite = async (req, res) => {
 }
 
 exports.getSPProduct = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getSPProduct(req, res);
     const configId = req.body.configId || req.query.configId || req?.config?.configId || req?.headers?.["x-config-id"];
     try {
         let {
@@ -2488,15 +3019,56 @@ exports.getSPProduct = async (req, res) => {
                 .send({ isSuccess: false, message: "Profile id required." });
         }
 
+        const isVendor = (profile?.type || "").toLowerCase() === "vendor";
+        const configObjectId = configId && mongoose.Types.ObjectId.isValid(configId)
+            ? new mongoose.Types.ObjectId(configId)
+            : configId;
+
+        let activeVendorCfg = null;
+        if (isVendor) {
+            activeVendorCfg = await vendorConfigSchema.findOne(
+                {
+                    ...(configObjectId && { configId: configObjectId }),
+                    profileId: Number(profileId),
+                    isActive: true,
+                },
+                { vendorId: 1, allowedBrands: 1 }
+            ).sort({ updatedAt: -1 }).lean();
+
+            if (!activeVendorCfg || profile?.isVendorSyncEnabled === false) {
+                return res.status(200).send({
+                    isSuccess: true,
+                    accountType: "VENDOR",
+                    syncInProgress: false,
+                    products: [],
+                    currentPageNo: pageNo,
+                    totalRecords: 0,
+                    totalPages: 0,
+                });
+            }
+        }
+
+        const effectiveAllowedBrands = [
+            ...(Array.isArray(profile?.allowedBrands) ? profile.allowedBrands : []),
+            ...(Array.isArray(activeVendorCfg?.allowedBrands) ? activeVendorCfg.allowedBrands : []),
+        ].map((b) => String(b || "").trim()).filter(Boolean);
+
         const andConditions = [
-            { configId },
-            { profileId }
+            ...(configObjectId ? [{ configId: configObjectId }] : []),
+            { profileId: Number(profileId) },
+            isVendor
+                ? {
+                    accountType: "VENDOR",
+                    ...(activeVendorCfg?.vendorId && { vendorId: activeVendorCfg.vendorId }),
+                    ...(effectiveAllowedBrands.length > 0 && { brandName: { $in: effectiveAllowedBrands } }),
+                }
+                : { $or: [{ accountType: "SELLER" }, { accountType: { $exists: false } }, { accountType: null }] }
         ];
 
         if (searchName && String(searchName).trim()) {
             const raw = String(searchName).trim();
             const escapeReg = (s) => s.replace(/[+?^${}()|[\]\\]/g, "\\$&");
-            
+
             // Flexible pattern:
             // - Treats * and x/X interchangeably for dimensions (e.g. 8*5 <=> 8x5)
             // - Treats common typo variations like pouch / pounch / pourch flexibly
@@ -2563,7 +3135,7 @@ exports.getSPProduct = async (req, res) => {
             const priceFilter = {};
             if (minPrice) priceFilter.$gte = Number(minPrice);
             if (maxPrice) priceFilter.$lte = Number(maxPrice);
-            andConditions.push({ sellingPrice: priceFilter });
+            andConditions.push({ [isVendor ? "costPrice" : "sellingPrice"]: priceFilter });
         }
 
         // Date Range Filter
@@ -2665,7 +3237,14 @@ exports.getSPProduct = async (req, res) => {
                     reviewRequestEnable: { $ifNull: ["$reviewRequestEnable", false] },
                     productType: 1,
                     classificationRank: 1,
+                    classificationTitle: 1,
+                    classificationLink: 1,
                     displayGroupRanks: 1,
+                    displayGroupRank: { $ifNull: ["$displayGroupRank", "$displayGroupRanks"] },
+                    displayGroupTitle: 1,
+                    displayGroupLink: 1,
+                    classificationRanks: 1,
+                    displayGroupRanksList: 1,
                     notifyMeOnOrder: 1,
                     performanceMail: 1,
                     isFavorite: { $ifNull: ["$isFavorite", false] },
@@ -2678,6 +3257,11 @@ exports.getSPProduct = async (req, res) => {
                     aPlusContentStatus: 1,
                     contentReferenceKey: 1,
                     aPlusContentData: 1,
+                    accountType: { $ifNull: ["$accountType", "SELLER"] },
+                    vendorDetails: 1,
+                    dimensions: 1,
+                    costPrice: 1,
+                    costCurrency: 1,
                 }
             }
         ];
@@ -2827,8 +3411,113 @@ exports.getSPProduct = async (req, res) => {
             }
         }
 
+        // Non-blocking background Vendor catalog sync when no Vendor products exist yet in DB
+        let syncInProgress = false;
+        const hasActiveFilters = Boolean(
+            (searchName && String(searchName).trim()) ||
+            status ||
+            notifyMeOnOrder ||
+            isFavorite === "true" ||
+            isFavorite === true ||
+            minPrice ||
+            maxPrice ||
+            startDate ||
+            endDate
+        );
+        if (isVendor && totalRecords === 0 && pageNumber === 1 && !hasActiveFilters) {
+            const activeVendorCfg = await vendorConfigSchema.exists({
+                ...(configObjectId && { configId: configObjectId }),
+                profileId: Number(profileId),
+                isActive: true,
+            });
+            if (activeVendorCfg) {
+                syncInProgress = true;
+                if (!isVendorSyncInFlight(profile.configId, profile.profileId)) {
+                    syncVendorProductsForProfile({ profile }).catch((err) => {
+                        write_logs({
+                            message: `[getSPProduct Background Vendor Sync Error] profile=${profile.profileId}: ${err?.message || err}`,
+                            log_type: "warn",
+                        });
+                    });
+                }
+            }
+        }
+
+        // Live-enrich missing best seller ranks + links for current page items and persist to DB
+        if (productResult.length > 0 && pageSize <= 100) {
+            const missingAsins = [
+                ...new Set(
+                    productResult
+                        .filter(
+                            (row) =>
+                                row?.asin &&
+                                ((!row.classificationLink && !row.displayGroupLink) ||
+                                    !Array.isArray(row.classificationRanks) ||
+                                    row.classificationRanks.length === 0)
+                        )
+                        .map((row) => row.asin)
+                ),
+            ];
+
+            if (missingAsins.length > 0) {
+                const { fetchSalesRanksForAsins } = require("./productAds.controller");
+                const fetchedRanks = await fetchSalesRanksForAsins({
+                    configId,
+                    profileId: Number(profileId),
+                    asins: missingAsins,
+                });
+
+                if (fetchedRanks.size > 0) {
+                    const listingBulkOps = [];
+                    const adBulkOps = [];
+
+                    for (const row of productResult) {
+                        const rankData = row?.asin ? fetchedRanks.get(row.asin) : null;
+                        if (!rankData) continue;
+
+                        row.classificationRank = rankData.classificationRank ?? row.classificationRank ?? 0;
+                        row.classificationTitle = rankData.classificationTitle ?? row.classificationTitle ?? null;
+                        row.classificationLink = rankData.classificationLink ?? row.classificationLink ?? null;
+                        row.displayGroupRanks = rankData.displayGroupRank ?? row.displayGroupRanks ?? 0;
+                        row.displayGroupRank = rankData.displayGroupRank ?? row.displayGroupRank ?? 0;
+                        row.displayGroupTitle = rankData.displayGroupTitle ?? row.displayGroupTitle ?? null;
+                        row.displayGroupLink = rankData.displayGroupLink ?? row.displayGroupLink ?? null;
+                        row.classificationRanks = rankData.classificationRanks ?? row.classificationRanks ?? [];
+                        row.displayGroupRanksList = rankData.displayGroupRanksList ?? row.displayGroupRanksList ?? [];
+                    }
+
+                    for (const [asin, rankData] of fetchedRanks.entries()) {
+                        listingBulkOps.push({
+                            updateMany: {
+                                filter: { configId, profileId: Number(profileId), asin },
+                                update: {
+                                    $set: {
+                                        ...rankData,
+                                        classificationRank: rankData.classificationRank || 0,
+                                        displayGroupRanks: rankData.displayGroupRank || 0,
+                                        displayGroupRank: rankData.displayGroupRank || 0,
+                                    },
+                                },
+                            },
+                        });
+                    }
+
+                    if (listingBulkOps.length) {
+                        productListingSchema.bulkWrite(listingBulkOps, { ordered: false }).catch((err) => {
+                            write_logs({
+                                message: `[getSPProduct Rank Persist Error] ${err?.message || err}`,
+                                log_type: "warn",
+                            });
+                        });
+                    }
+                }
+            }
+        }
+
         return res.status(200).send({
             isSuccess: true,
+            accountType: isVendor ? "VENDOR" : "SELLER",
+            syncInProgress,
             products: productResult,
             currentPageNo: pageNo,
             totalRecords: totalRecords,
@@ -2901,13 +3590,17 @@ exports.cronRequestReview = async () => {
                 log_type: "info",
             });
         }
-        const getProfileId = await getActivePlanProfiles();
-        getProfileId.map((profile) => limit(async () => {
+        const getProfileId = await getActivePlanProfiles("ALL", "sp");
+        const profileResults = await Promise.allSettled(getProfileId.map((profile) => limit(async () => {
 
             const start = moment().tz(profile.timezone).startOf("day").toDate();
             const end = moment().tz(profile.timezone).add(1, "day").startOf("day").toDate();
 
-            const checkConfigSP = await getSPAccessToken(profile.configId, profile.profileId);
+            const checkConfigSP = await getSPAccessToken(profile.configId, profile.profileId).catch(error => {
+                if (error.status !== 404 || !error.message?.startsWith("Credentials or refresh token missing/inactive")) throw error;
+                cron_logs({ message: `[Review Request] Skipping profile ${profile.profileId}: Seller Central credentials are inactive or missing.`, log_type: "warn" });
+                return null;
+            });
             if (
                 checkConfigSP &&
                 checkConfigSP.spAccessToken
@@ -2975,7 +3668,7 @@ exports.cronRequestReview = async () => {
                 ];
 
                 let orderList = await orderSchema.aggregate(pipeline);
-                orderList.map(async (order) => {
+                const orderResults = await Promise.allSettled(orderList.map(async (order) => {
 
                     const marketPlaceSetting = await marketPlaceConfigSchema.findOne({ marketPlaceId: order.marketplaceId }).lean();
 
@@ -3040,7 +3733,11 @@ exports.cronRequestReview = async () => {
 
                     }
 
-                });
+                }));
+                const failedOrders = orderResults.filter(result => result.status === "rejected");
+                if (failedOrders.length) {
+                    throw new Error(`Profile ${profile.profileId}: ${failedOrders.length} review request(s) failed. ${failedOrders[0].reason?.message || failedOrders[0].reason}`);
+                }
 
                 const createCronHistory = new cronJobHistorySchema({
                     configId: profile.configId,
@@ -3051,12 +3748,17 @@ exports.cronRequestReview = async () => {
                 });
                 await createCronHistory.save();
             }
-        }));
+        })));
+        const failures = profileResults.filter(result => result.status === "rejected");
+        if (failures.length) {
+            throw new Error(`${failures.length} profile(s) failed Review Request. ${failures[0].reason?.message || failures[0].reason}`);
+        }
     } catch (error) {
-        return cron_logs({
+        cron_logs({
             message: `Something went wrong. Error: ${error}`,
             log_type: "error",
         });
+        throw error;
     }
 }
 
@@ -3065,40 +3767,29 @@ exports.getProductTypes = async (req, res) => {
 
         let { profileId } = req.body;
         const configId = req.body.configId || req.query.configId || req?.config?.configId || req?.headers?.["x-config-id"];
-        const profile = await profileSchema.findOne({ profileId: Number(profileId), ...(configId && { configId }) }).lean();
+        const listingAuth = await resolveListingAuth(configId, profileId);
 
-        if (!profileId || !profile) {
+        if (!profileId || !listingAuth?.profile) {
             return res
                 .status(203)
                 .send({ isSuccess: false, message: "Profile id required." });
         }
 
-        const checkConfigSP = await getSPAccessToken(profile.configId, profileId);
-        if (checkConfigSP && checkConfigSP.spAccessToken) {
-
-            // Get unique product types currently in the profile's inventory
-            const servingCategories = await productListingSchema.distinct("productType", { profileId: Number(profileId) });
-
+        const profile = listingAuth.profile;
+        if (listingAuth.accessToken) {
             const marketplaceConfig = await marketPlaceConfigSchema.findOne({ countryCode: profile.countryCode }).lean();
 
             let url = `${marketplaceConfig?.endPoint}/definitions/2020-09-01/productTypes?marketplaceIds=${marketplaceConfig?.marketPlaceId}`;
             let config = {
                 method: 'get',
                 url: url,
-                headers: { 'x-amz-access-token': checkConfigSP.spAccessToken },
-                meta: { configId: profile.configId, tokenKey: "spAccessToken", sp: true, profileId: Number(profileId) }
+                headers: { 'x-amz-access-token': listingAuth.accessToken },
+                meta: listingAuth.metaFlags
             };
 
             const response = await retryWithBackoff(() => amazonAxios(config));
             if (response && response.status == 200) {
                 let types = response.data.productTypes;
-
-                // Filter Amazon product types to only show those that exist in the profile's inventory
-                // if (servingCategories && servingCategories.length > 0) {
-                //     types = types.filter(t => servingCategories.includes(t.name));
-                // } else {
-                //     types = []; // No products found for this profile
-                // }
 
                 return res.status(200).send({
                     isSuccess: true,
@@ -3115,11 +3806,11 @@ exports.getProductTypes = async (req, res) => {
 
     } catch (error) {
         write_logs({ message: `[getProductTypes Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
-        
+
         if (error.isRateLimit) {
             return res.status(429).json({ isSuccess: false, message: error.message });
         }
-        
+
         return res.status(203).send({
             message: "Something went wrong, please try again!",
             isSuccess: false,
@@ -3133,16 +3824,16 @@ exports.getProductDefinition = async (req, res) => {
 
         let { profileId, productType } = req.body;
         const configId = req.body.configId || req.query.configId || req?.config?.configId || req?.headers?.["x-config-id"];
-        const profile = await profileSchema.findOne({ profileId: Number(profileId), ...(configId && { configId }) }).lean();
+        const listingAuth = await resolveListingAuth(configId, profileId);
 
-        if (!profileId || !profile) {
+        if (!profileId || !listingAuth?.profile) {
             return res
                 .status(203)
                 .send({ isSuccess: false, message: "Profile id required." });
         }
 
-        const checkConfigSP = await getSPAccessToken(profile.configId, profileId);
-        if (checkConfigSP && checkConfigSP.spAccessToken) {
+        const profile = listingAuth.profile;
+        if (listingAuth.accessToken) {
 
             const marketplaceConfig = await marketPlaceConfigSchema.findOne({ countryCode: profile.countryCode }).lean();
 
@@ -3151,13 +3842,13 @@ exports.getProductDefinition = async (req, res) => {
                 method: 'get',
                 url: url,
                 headers: {
-                    'x-amz-access-token': checkConfigSP.spAccessToken
+                    'x-amz-access-token': listingAuth.accessToken
                 }
             };
 
             const response = await amazonAxios({
                 ...config,
-                meta: { configId: profile.configId, profileId, sp: true }
+                meta: listingAuth.metaFlags
             });
             if (response && response.status == 200) {
 
@@ -3197,20 +3888,21 @@ exports.getProductDefinition = async (req, res) => {
 }
 
 exports.checkASIN = async (req, res) => {
+    if (req.user?.isMockUser || req.isMockTestingUser) return require("../services/mockTestingData.service").checkASIN(req, res);
     try {
 
         let { profileId, asin } = req.body;
         const configId = req.body.configId || req.query.configId || req?.config?.configId || req?.headers?.["x-config-id"];
-        const profile = await profileSchema.findOne({ profileId: Number(profileId), ...(configId && { configId }) }).lean();
+        const listingAuth = await resolveListingAuth(configId, profileId);
 
-        if (!profileId || !profile) {
+        if (!profileId || !listingAuth?.profile) {
             return res
                 .status(203)
                 .send({ isSuccess: false, message: "Profile id required." });
         }
 
-        const checkConfigSP = await getSPAccessToken(profile.configId, profileId);
-        if (checkConfigSP && checkConfigSP.spAccessToken) {
+        const profile = listingAuth.profile;
+        if (listingAuth.accessToken) {
 
             const marketplaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: profile.marketplaceStringId }).lean();
             let url = `${marketplaceConfig?.endPoint}/catalog/2020-12-01/items/${asin}?marketplaceIds=${marketplaceConfig?.marketPlaceId}&includedData=attributes,summaries,productTypes`;
@@ -3218,13 +3910,13 @@ exports.checkASIN = async (req, res) => {
                 method: 'get',
                 url: url,
                 headers: {
-                    'x-amz-access-token': checkConfigSP.spAccessToken
+                    'x-amz-access-token': listingAuth.accessToken
                 }
             };
 
             const response = await amazonAxios({
                 ...config,
-                meta: { configId: profile.configId, profileId, sp: true }
+                meta: listingAuth.metaFlags
             });
             if (response && response.status == 200) {
                 return res.status(200).send({
@@ -3257,6 +3949,7 @@ exports.checkASIN = async (req, res) => {
 }
 
 exports.checkASINFromDB = async (req, res) => {
+    if (req.user?.isMockUser || req.isMockTestingUser) return require("../services/mockTestingData.service").checkASINFromDB(req, res);
     try {
         const { asins, profileId, search } = req.body;
 
@@ -3362,6 +4055,7 @@ exports.checkASINFromDB = async (req, res) => {
 };
 
 exports.productSearchOnAmazon = async (req, res) => {
+    if (req.user?.isMockUser || req.isMockTestingUser) return require("../services/mockTestingData.service").productSearchOnAmazon(req, res);
     try {
 
         let { profileId, keyword, brand } = req.body;
@@ -3477,98 +4171,134 @@ exports.cronBestSellerRank = async () => {
         log_type: "info",
     });
     try {
+        // Previously hard-coded to a single profile; now every SP-enabled, active-plan profile.
+        const profiles = await getActivePlanProfiles("ALL", "sp");
+        const BATCH_SIZE = 20; // searchCatalogItems accepts up to 20 identifiers per request
 
-        const getProfileId = await profileSchema.find({ isActive: true, profileId: 1451708219889308 }).lean();
-        const listPromises = getProfileId.map((profile) => limit(async () => {
-            const currentDate = moment.tz(profile.timezone).format("YYYY-MM-DD");
+        const listPromises = profiles.map((profile) => limit(async () => {
+            const currentDate = moment.tz(profile.timezone || "UTC").format("YYYY-MM-DD");
+            let updated = 0;
+            let failedBatches = 0;
+            try {
+                const marketPlaceSettings = await marketPlaceConfigSchema.findOne(
+                    profile.marketplaceStringId ? { marketPlaceId: profile.marketplaceStringId } : { countryCode: profile.countryCode }
+                ).lean();
+                if (!marketPlaceSettings?.endPoint) throw new Error("Marketplace configuration not found");
 
-            const marketPlaceSettings = await marketPlaceConfigSchema.findOne({
-                countryCode: profile.countryCode
-            }).lean();
-
-            const products = await productListingSchema.find({
-                configId: profile.configId,
-                profileId: profile.profileId
-            }).lean()
-
-            const BATCH_SIZE = 5;
-            const total = products.length;
-            let count = 0;
-
-            for (let i = 0; i < total; i += BATCH_SIZE) {
-
-                const batch = products.slice(i, i + BATCH_SIZE);
                 const checkConfigSP = await getSPAccessToken(profile.configId, profile.profileId);
+                if (!checkConfigSP?.spAccessToken) throw new Error("Seller Central account is not connected");
 
-                for (let j = 0; j < batch.length; j++) {
+                const products = await productListingSchema
+                    .find({ configId: profile.configId, profileId: profile.profileId, asin: { $nin: [null, ""] } })
+                    .select("_id asin")
+                    .lean();
+                const idsByAsin = new Map();
+                for (const p of products) {
+                    if (!idsByAsin.has(p.asin)) idsByAsin.set(p.asin, []);
+                    idsByAsin.get(p.asin).push(p._id);
+                }
+                const asins = [...idsByAsin.keys()];
 
-                    const p = batch[j];
-                    const url = `${marketPlaceSettings.endPoint}/catalog/2022-04-01/items/${p.asin}?marketplaceIds=${marketPlaceSettings.marketPlaceId}&includedData=salesRanks`;
-
+                for (let i = 0; i < asins.length; i += BATCH_SIZE) {
+                    const batch = asins.slice(i, i + BATCH_SIZE);
                     const config = {
-                        method: 'GET',
-                        url,
+                        method: "GET",
+                        url: `${marketPlaceSettings.endPoint}/catalog/2022-04-01/items?marketplaceIds=${marketPlaceSettings.marketPlaceId}&identifiers=${batch.join(",")}&identifiersType=ASIN&includedData=salesRanks&pageSize=${BATCH_SIZE}`,
                         timeout: 20000,
                         headers: {
-                            'x-amz-access-token': checkConfigSP.spAccessToken,
-                            'Content-Type': 'application/json'
+                            "x-amz-access-token": checkConfigSP.spAccessToken,
+                            "Content-Type": "application/json",
                         },
-                        meta: {
-                            configId: profile.configId,
-                            tokenKey: "spAccessToken",
-                            sp: true,
-                            profileId: profile?.profileId,
-                        }
+                        meta: { configId: profile.configId, tokenKey: "spAccessToken", sp: true, profileId: profile?.profileId },
                     };
-
-                    count++;
                     let response;
                     try {
                         response = await retryWithBackoff(() => amazonAxios(config));
                     } catch (error) {
-                        cron_logs({
-                            message: `CronBestSellerRank, Asin: ${p.asin}, Error: ${error}`,
-                            log_type: "info",
-                        });
+                        failedBatches++;
+                        cron_logs({ message: `CronBestSellerRank profile ${profile.profileId}, ASINs ${batch.join(",")}: ${error}`, log_type: "warn" });
                         continue;
                     }
-                    if (response?.status === 200) {
-
-                        cron_logs({
-                            message: `Fetched from index ${count}/${total}, Asin: ${p.asin}`,
-                            log_type: "info",
-                        });
-
-                        const sellerRank = response.data.salesRanks;
-                        if (sellerRank?.length) {
-                            await productListingSchema.findByIdAndUpdate(
-                                p._id,
-                                {
-                                    $set: {
-                                        classificationRank: sellerRank[0]?.classificationRanks?.[0]?.rank || 0,
-                                        displayGroupRanks: sellerRank[0]?.displayGroupRanks?.[0]?.rank || 0
-                                    }
-                                }
-                            );
+                    const ops = [];
+                    for (const item of response?.data?.items || []) {
+                        const rankSet = (item.salesRanks || []).find((s) => s.marketplaceId === marketPlaceSettings.marketPlaceId) || item.salesRanks?.[0];
+                        if (!rankSet) continue;
+                        const classificationList = Array.isArray(rankSet.classificationRanks)
+                            ? rankSet.classificationRanks.map((c) => ({
+                                classificationId: c.classificationId ?? null,
+                                title: c.title ?? null,
+                                link: c.link ?? null,
+                                rank: c.rank ?? null,
+                            }))
+                            : [];
+                        const displayGroupList = Array.isArray(rankSet.displayGroupRanks)
+                            ? rankSet.displayGroupRanks.map((d) => ({
+                                websiteDisplayGroup: d.websiteDisplayGroup ?? null,
+                                title: d.title ?? null,
+                                link: d.link ?? null,
+                                rank: d.rank ?? null,
+                            }))
+                            : [];
+                        const classification = classificationList[0] || null;
+                        const displayGroup = displayGroupList[0] || null;
+                        const rankPayload = {
+                            classificationRank: classification?.rank ?? null,
+                            classificationTitle: classification?.title ?? null,
+                            classificationLink: classification?.link ?? null,
+                            displayGroupRank: displayGroup?.rank ?? null,
+                            displayGroupTitle: displayGroup?.title ?? null,
+                            displayGroupLink: displayGroup?.link ?? null,
+                            classificationRanks: classificationList,
+                            displayGroupRanksList: displayGroupList,
+                        };
+                        for (const _id of idsByAsin.get(item.asin) || []) {
+                            ops.push({
+                                updateOne: {
+                                    filter: { _id },
+                                    update: {
+                                        $set: {
+                                            ...rankPayload,
+                                            classificationRank: classification?.rank || 0,
+                                            displayGroupRanks: displayGroup?.rank || 0,
+                                            displayGroupRank: displayGroup?.rank || 0,
+                                        },
+                                    },
+                                },
+                            });
                         }
+                    }
+                    if (ops.length) {
+                        await productListingSchema.bulkWrite(ops, { ordered: false });
+                        updated += ops.length;
                     }
                 }
 
+                const allFailed = asins.length > 0 && failedBatches === Math.ceil(asins.length / BATCH_SIZE);
+                await new cronJobHistorySchema({
+                    configId: profile.configId,
+                    profileId: profile.profileId,
+                    cronName: "Best Seller Rank",
+                    status: allFailed ? "FAILED" : "COMPLETED",
+                    ...(allFailed && { error: `All ${failedBatches} catalog request(s) failed; see cron logs.` }),
+                    recordsCount: updated,
+                    historyDate: currentDate,
+                }).save();
+            } catch (err) {
+                cron_logs({ message: `CronBestSellerRank profile ${profile.profileId}: ${err.message}`, log_type: "error" });
+                await new cronJobHistorySchema({
+                    configId: profile.configId,
+                    profileId: profile.profileId,
+                    cronName: "Best Seller Rank",
+                    status: "FAILED",
+                    error: err.message,
+                    historyDate: currentDate,
+                }).save().catch(() => { });
             }
-
-            const createCronHistory = new cronJobHistorySchema({
-                configId: profile.configId,
-                profileId: profile.profileId,
-                cronName: "Best Seller Rank",
-                status: "COMPLETED",
-                historyDate: currentDate,
-            });
-            await createCronHistory.save();
         }));
         await Promise.all(listPromises);
 
         return cron_logs({
-            message: "Product rank fetched successfully.",
+            message: `Product rank fetched for ${profiles.length} profile(s).`,
             log_type: "info",
         });
 
@@ -3717,17 +4447,21 @@ exports.getOrderMatrix = async (fronDate, toDate, profileId, timezone) => {
 exports.analyzeListingWithAI = async (req, res) => {
     try {
         const configId = req?.config?.configId;
-        const { profileId, sku, forceRefresh, analyzeContent = true, analyzeImage = false } = req.body;
+        const { profileId, sku, asin, forceRefresh, analyzeContent = true, analyzeImage = false } = req.body;
 
-        if (!profileId || !sku) {
-            return res.status(200).json({ isSuccess: false, message: "profileId and sku are required" });
+        if (!profileId || (!sku && !asin)) {
+            return res.status(200).json({ isSuccess: false, message: "profileId and sku or asin are required" });
         }
 
         if (analyzeContent === false && analyzeImage === false) {
             return res.status(200).json({ isSuccess: false, message: "Please select at least one option to analyze (Content or Image)." });
         }
 
-        const product = await productListingSchema.findOne({ configId, profileId, sku }).lean();
+        const product = await productListingSchema.findOne({
+            configId,
+            profileId,
+            ...(sku ? { sku } : { asin }),
+        }).lean();
         if (!product) {
             return res.status(200).json({ isSuccess: false, message: "Product not found" });
         }
@@ -3773,46 +4507,53 @@ exports.analyzeListingWithAI = async (req, res) => {
         if (forceRefresh || !liveAttrs || !liveAttrs.bullet_point || liveAttrAge > LIVE_ATTR_TTL_MS) {
             try {
                 const getAccount = await getProfile(configId, profileId);
-                const checkConfigSP = await getSPAccessToken(configId, profileId);
+                const listingAuth = await resolveListingAuth(
+                    configId,
+                    profileId,
+                    product?.vendorDetails?.manufacturerCode
+                );
                 const marketPlace = await marketPlaceConfigSchema.findOne({ countryCode: getAccount.countryCode }).lean();
                 const marketplaceId = getAccount?.marketplaceStringId;
                 const endpoint = marketPlace?.endPoint;
+                const targetSku = resolveAmazonItemSku(product, sku);
 
-                const spCatalogUrl = `${endpoint}/catalog/2022-04-01/items/${product.asin}?includedData=attributes&marketplaceIds=${marketplaceId}`;
-                const spListingsUrl = `${endpoint}/listings/2021-08-01/items/${checkConfigSP?.sellerId}/${encodeURIComponent(sku)}?includedData=attributes&marketplaceIds=${marketplaceId}`;
-
-                // Fetch both in parallel
-                const [spCatalogRes, spListingsRes] = await Promise.allSettled([
-                    retryWithBackoff(() => amazonAxios({
+                if (listingAuth?.accessToken && endpoint && marketplaceId) {
+                    const spCatalogUrl = `${endpoint}/catalog/2022-04-01/items/${product.asin}?includedData=attributes&marketplaceIds=${marketplaceId}`;
+                    const catalogPromise = retryWithBackoff(() => amazonAxios({
                         method: "GET",
                         url: spCatalogUrl,
-                        headers: { "x-amz-access-token": checkConfigSP?.spAccessToken },
-                        meta: { configId, tokenKey: "spAccessToken", sp: true, profileId }
-                    })),
-                    retryWithBackoff(() => amazonAxios({
-                        method: "GET",
-                        url: spListingsUrl,
-                        headers: { "x-amz-access-token": checkConfigSP?.spAccessToken },
-                        meta: { configId, tokenKey: "spAccessToken", sp: true, profileId }
-                    }))
-                ]);
+                        headers: { "x-amz-access-token": listingAuth.accessToken },
+                        meta: listingAuth.metaFlags
+                    }));
 
-                if (spCatalogRes.status === 'fulfilled' && spCatalogRes.value?.data?.attributes) {
-                    liveAttrs = spCatalogRes.value.data.attributes;
+                    const listingsPromise = (listingAuth.merchantOrVendorId && targetSku)
+                        ? retryWithBackoff(() => amazonAxios({
+                            method: "GET",
+                            url: `${endpoint}/listings/2021-08-01/items/${encodeURIComponent(listingAuth.merchantOrVendorId)}/${encodeURIComponent(targetSku)}?includedData=attributes&marketplaceIds=${marketplaceId}`,
+                            headers: { "x-amz-access-token": listingAuth.accessToken },
+                            meta: listingAuth.metaFlags
+                        }))
+                        : Promise.resolve(null);
 
-                    // Safely merge hidden backend keywords from the Listings API if available
-                    if (spListingsRes.status === 'fulfilled' && spListingsRes.value?.data?.attributes?.generic_keyword) {
-                        liveAttrs.generic_keyword = spListingsRes.value.data.attributes.generic_keyword;
+                    const [spCatalogRes, spListingsRes] = await Promise.allSettled([catalogPromise, listingsPromise]);
+
+                    if (spCatalogRes.status === 'fulfilled' && spCatalogRes.value?.data?.attributes) {
+                        liveAttrs = spCatalogRes.value.data.attributes;
+
+                        // Safely merge hidden backend keywords from the Listings API if available
+                        if (spListingsRes.status === 'fulfilled' && spListingsRes.value?.data?.attributes?.generic_keyword) {
+                            liveAttrs.generic_keyword = spListingsRes.value.data.attributes.generic_keyword;
+                        }
+
+                        // Persist in DB with 24h TTL
+                        await productListingSchema.findByIdAndUpdate(product._id, {
+                            liveAttributes: liveAttrs,
+                            liveAttributesFetchedAt: new Date(),
+                        });
+                        write_logs({ message: `analyzeListingWithAI: Fetched live attributes for SKU ${sku} [body] ${JSON.stringify(req?.body)}`, log_type: "info" });
+                    } else {
+                        write_logs({ message: `analyzeListingWithAI: Catalog API returned no attributes for SKU ${sku} [body] ${JSON.stringify(req?.body)}`, log_type: "warn" });
                     }
-
-                    // Persist in DB with 24h TTL
-                    await productListingSchema.findByIdAndUpdate(product._id, {
-                        liveAttributes: liveAttrs,
-                        liveAttributesFetchedAt: new Date(),
-                    });
-                    write_logs({ message: `analyzeListingWithAI: Fetched live attributes for SKU ${sku} [body] ${JSON.stringify(req?.body)}`, log_type: "info" });
-                } else {
-                    write_logs({ message: `analyzeListingWithAI: Catalog API returned no attributes for SKU ${sku} [body] ${JSON.stringify(req?.body)}`, log_type: "warn" });
                 }
             } catch (spErr) {
                 write_logs({ message: `analyzeListingWithAI: Could not fetch live attributes for SKU ${sku}: ${spErr.message} [body] ${JSON.stringify(req?.body)}`, log_type: "warn" });
@@ -3912,6 +4653,18 @@ exports.analyzeListingWithAI = async (req, res) => {
             categoryName,
         };
 
+        // ── AI credits: hold credits before the model calls (cached results above are free) ──
+        if (req.aiMeter) {
+            try {
+                await req.aiMeter.reserve();
+            } catch (creditErr) {
+                const { AiCreditsError } = require("../services/aiCredits/aiCredit.service");
+                if (!(creditErr instanceof AiCreditsError)) throw creditErr;
+                const { creditErrorBody } = require("../services/aiCredits/withAiCredits");
+                return res.status(200).json(creditErrorBody(creditErr));
+            }
+        }
+
         // ── Call AI (Gemini text + GPT-4o-mini image) ──────────
         const aiResult = await analyzeExistingListingWithGPT(productData, { analyzeContent, analyzeImage });
 
@@ -3950,6 +4703,7 @@ exports.analyzeListingWithAI = async (req, res) => {
 
 
     } catch (error) {
+        if (sendAiAccessError(res, error)) return; // own API key refused / missing, or no credits
         write_logs({ message: `analyzeListingWithAI: Error: ${error.message} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
 
         let errorMessage = "AI analysis failed. Please try again later.";
@@ -3973,19 +4727,30 @@ exports.analyzeListingWithAI = async (req, res) => {
 exports.applyListingOptimization = async (req, res) => {
     try {
         const configId = req?.config?.configId;
-        const { profileId, sku, title, bulletPoints, description, backendKeywords, applyToAllSkus } = req.body;
+        const { profileId, sku, asin, title, bulletPoints, description, backendKeywords, applyToAllSkus } = req.body;
 
-        if (!profileId || !sku) {
-            return res.status(200).json({ isSuccess: false, message: "profileId and sku are required" });
+        if (!profileId || (!sku && !asin)) {
+            return res.status(200).json({ isSuccess: false, message: "profileId and sku or asin are required" });
         }
 
-        const product = await productListingSchema.findOne({ configId, profileId, sku }).lean();
+        const product = await productListingSchema.findOne({
+            configId,
+            profileId,
+            ...(sku ? { sku } : { asin }),
+        }).lean();
         if (!product) {
             return res.status(200).json({ isSuccess: false, message: "Product not found" });
         }
 
         const getAccount = await getProfile(configId, profileId);
-        const checkConfigSP = await getSPAccessToken(configId, profileId);
+        const listingAuth = await resolveListingAuth(
+            configId,
+            profileId,
+            product?.vendorDetails?.manufacturerCode
+        );
+        if (!listingAuth?.accessToken || !listingAuth?.merchantOrVendorId) {
+            return res.status(200).json({ isSuccess: false, message: "Account or Vendor Code not configured" });
+        }
         const marketPlace = await marketPlaceConfigSchema.findOne({ countryCode: getAccount.countryCode }).lean();
         const marketplaceId = getAccount?.marketplaceStringId;
         const endpoint = marketPlace?.endPoint;
@@ -4028,14 +4793,20 @@ exports.applyListingOptimization = async (req, res) => {
         let successCount = 0;
 
         for (const targetProduct of targetProducts) {
-            const url = `${endpoint}/listings/2021-08-01/items/${checkConfigSP?.sellerId}/${targetProduct.sku}?includedData=issues&marketplaceIds=${marketplaceId}`;
+            const targetSku = resolveAmazonItemSku(targetProduct);
+            if (!targetSku) {
+                results.push({ sku: null, status: 'FAILED', error: "Missing SKU / Model Number" });
+                continue;
+            }
+            const url = `${endpoint}/listings/2021-08-01/items/${encodeURIComponent(listingAuth.merchantOrVendorId)}/${encodeURIComponent(targetSku)}?includedData=issues&marketplaceIds=${marketplaceId}`;
 
             try {
                 const response = await amazonAxios({
                     method: "PATCH",
                     url,
                     data: patchBody,
-                    meta: { configId: checkConfigSP?.configId, profileId: product?.profileId, sp: true }
+                    headers: { "x-amz-access-token": listingAuth.accessToken },
+                    meta: listingAuth.metaFlags
                 });
 
                 if (response.status === 200) {
@@ -4044,13 +4815,13 @@ exports.applyListingOptimization = async (req, res) => {
                     await productListingSchema.findByIdAndUpdate(targetProduct._id, dbUpdate);
 
                     successCount++;
-                    results.push({ sku: targetProduct.sku, status: 'ACCEPTED', data: response.data });
+                    results.push({ sku: targetSku, status: 'ACCEPTED', data: response.data });
                 } else {
-                    results.push({ sku: targetProduct.sku, status: 'FAILED', error: "API returned non-200" });
+                    results.push({ sku: targetSku, status: 'FAILED', error: "API returned non-200" });
                 }
             } catch (err) {
                 write_logs({ message: `[applyListingOptimization Error] ${err?.message || err} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
-                results.push({ sku: targetProduct.sku, status: 'ERROR', error: err.message });
+                results.push({ sku: targetSku, status: 'ERROR', error: err.response?.data?.errors?.[0]?.message || err.message });
             }
         }
 
@@ -4064,6 +4835,77 @@ exports.applyListingOptimization = async (req, res) => {
     } catch (error) {
         write_logs({ message: `applyListingOptimization: Error: ${error.message} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
         return res.status(203).json({ isSuccess: false, message: "An internal server error occurred" || "Failed to apply optimization" });
+    }
+};
+
+exports.deleteProduct = async (req, res) => {
+    try {
+        const configId = req?.config?.configId || req.body?.configId || req.headers?.["x-config-id"];
+        const { profileId, productId, sku, asin } = req.body || {};
+
+        if (!profileId || (!productId && !sku && !asin)) {
+            return res.status(200).json({ isSuccess: false, message: "profileId and productId, sku, or asin are required" });
+        }
+
+        const product = productId
+            ? await productListingSchema.findById(productId).lean()
+            : await productListingSchema.findOne({ configId, profileId: Number(profileId), ...(sku ? { sku } : { asin }) }).lean();
+
+        if (!product) {
+            return res.status(200).json({ isSuccess: false, message: "Product not found" });
+        }
+
+        const getAccount = await getProfile(product.configId || configId, profileId);
+        const listingAuth = await resolveListingAuth(
+            product.configId || configId,
+            profileId,
+            product?.vendorDetails?.manufacturerCode
+        );
+        if (!listingAuth?.accessToken || !listingAuth?.merchantOrVendorId) {
+            return res.status(200).json({ isSuccess: false, message: "Account or Vendor Code not configured" });
+        }
+
+        const targetSku = resolveAmazonItemSku(product, sku);
+        if (!targetSku) {
+            return res.status(200).json({ isSuccess: false, message: "SKU / Model Number not found for this listing" });
+        }
+
+        const marketPlace = await marketPlaceConfigSchema.findOne({ countryCode: getAccount.countryCode }).lean();
+        const marketplaceId = getAccount?.marketplaceStringId || marketPlace?.marketPlaceId;
+        const endpoint = marketPlace?.endPoint;
+
+        const url = `${endpoint}/listings/2021-08-01/items/${encodeURIComponent(listingAuth.merchantOrVendorId)}/${encodeURIComponent(targetSku)}?marketplaceIds=${marketplaceId}`;
+        const response = await amazonAxios({
+            method: "DELETE",
+            url,
+            headers: { "x-amz-access-token": listingAuth.accessToken },
+            meta: listingAuth.metaFlags,
+        });
+
+        if (response.status === 200 || response.status === 204) {
+            await productListingSchema.findByIdAndDelete(product._id);
+            await logAudit("PRODUCT_DELETION", `Product ${targetSku} deleted successfully.`, {
+                configId: product.configId, profileId, asin: product.asin, sku: targetSku,
+                resourceType: "product", resourceId: targetSku, marketplace_id: marketplaceId,
+            }, req?.user?.id);
+            return res.status(200).json({
+                isSuccess: true,
+                message: "Listing deleted successfully",
+                data: response.data,
+            });
+        }
+
+        return res.status(200).json({
+            isSuccess: false,
+            message: "Amazon API returned an error",
+            data: response.data,
+        });
+    } catch (error) {
+        write_logs({ message: `[deleteProduct Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+        return res.status(203).json({
+            isSuccess: false,
+            message: error.response?.data?.errors?.[0]?.message || error.message || "Failed to delete listing",
+        });
     }
 };
 
@@ -4346,7 +5188,7 @@ exports.cronGenerateOrderListing = async (customStartDate = null, customEndDate 
             if (cronjobid) {
                 await cronJobHistorySchema.findByIdAndUpdate(
                     cronjobid,
-                    { status: "FAILED" },
+                    { status: "FAILED", error: syncNotCompletedReason("ORDERS_AND_FINANCE", "seller") },
                     { new: true }
                 );
             }
@@ -4362,6 +5204,7 @@ exports.cronGenerateOrderListing = async (customStartDate = null, customEndDate 
                     if (global.updateTaskProgress) global.updateTaskProgress("OrderListing");
                     const checkSPConfig = await getSPAccessToken(profile.configId, profile.profileId);
                     if (!checkSPConfig) {
+                        if (pastSyncObj?.reportPhase) await saveHistoricalSellerHistory(cronJobHistorySchema, cronjobid, ["ERROR"]);
                         return cron_logs({
                             message: `Account disconnected in order listing ${profile.configId}`,
                             log_type: "info",
@@ -4377,9 +5220,14 @@ exports.cronGenerateOrderListing = async (customStartDate = null, customEndDate 
                         endDate,
                         checkSPConfig,
                         recurring,
-                        "GET_FLAT_FILE_ALL_ORDERS_DATA_BY_LAST_UPDATE_GENERAL"
+                        "GET_FLAT_FILE_ALL_ORDERS_DATA_BY_LAST_UPDATE_GENERAL",
+                        pastSyncObj?.reportPhase
                     );
 
+                    if (pastSyncObj?.reportPhase) {
+                        await saveHistoricalSellerHistory(cronJobHistorySchema, cronjobid, [reportSpResponse]);
+                        return;
+                    }
                     if (recurring && reportSpResponse != "ERROR") {
                         const now = moment().tz(profile.timezone);
                         const currentDate = now.format("YYYY-MM-DD");
@@ -4412,6 +5260,7 @@ exports.cronGenerateOrderListing = async (customStartDate = null, customEndDate 
                         log_type: "info",
                     });
                 } catch (profileErr) {
+                    if (pastSyncObj?.reportPhase) await saveHistoricalSellerHistory(cronJobHistorySchema, cronjobid, ["ERROR"]);
                     cron_logs({
                         message: `Error syncing order listing for profile ${profile.profileId} (config: ${profile.configId}): ${profileErr.stack || profileErr.message}`,
                         log_type: "error",
@@ -4427,6 +5276,7 @@ exports.cronGenerateOrderListing = async (customStartDate = null, customEndDate 
             log_type: "info",
         });
     } catch (error) {
+        if (customStartDate?.reportPhase && customStartDate.cronjobid) await saveHistoricalSellerHistory(cronJobHistorySchema, customStartDate.cronjobid, ["ERROR"]);
         return cron_logs({
             message: `Order listing err: ${error}`,
             log_type: "error",
@@ -4689,6 +5539,7 @@ const expandFulfillmentFilter = (fulfilledByInput) => {
 };
 
 exports.getAllOrders = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getAllOrders(req, res);
     const configId = req?.config?.configId;
 
     try {
@@ -4717,11 +5568,75 @@ exports.getAllOrders = async (req, res) => {
             return res.status(200).send({ isSuccess: false, message: "Profile not found or not active!" });
         }
 
+        const isVendor = (profile?.type || "").toLowerCase() === "vendor";
+        const configObjectId = configId && mongoose.Types.ObjectId.isValid(configId)
+            ? new mongoose.Types.ObjectId(configId)
+            : configId;
+
+        let activeVendorCfg = null;
+        if (isVendor) {
+            activeVendorCfg = await vendorConfigSchema.findOne(
+                {
+                    ...(configObjectId && { configId: configObjectId }),
+                    profileId: Number(profileId),
+                    isActive: true,
+                },
+                { vendorId: 1, allowedBrands: 1 }
+            ).sort({ updatedAt: -1 }).lean();
+
+            if (!activeVendorCfg || profile?.isVendorSyncEnabled === false) {
+                return res.status(200).send({
+                    isSuccess: true,
+                    accountType: "VENDOR",
+                    syncInProgress: false,
+                    data: [],
+                    currentPageNo: pageNo,
+                    totalRecords: 0,
+                    totalPages: 0,
+                });
+            }
+
+            // Check if initial sync is needed (0 orders exist in DB for this vendorId and no active search filter)
+            const existingCount = await orderDetailsModel.countDocuments({
+                ...(configObjectId ? { configId: configObjectId } : {}),
+                profileId: Number(profileId),
+                accountType: "VENDOR",
+                ...(activeVendorCfg?.vendorId ? { vendorId: activeVendorCfg.vendorId } : {}),
+            });
+
+            if (existingCount === 0 && !search && (!orderStatus || orderStatus.length === 0)) {
+                if (!isVendorOrderSyncInFlight(profile.configId, profile.profileId)) {
+                    syncVendorOrdersForProfile({ profile }).catch((err) => {
+                        write_logs({
+                            message: `[getAllOrders Background Vendor Sync Error] profile=${profile.profileId}: ${err?.message || err}`,
+                            log_type: "warn",
+                        });
+                    });
+                }
+                return res.status(200).send({
+                    isSuccess: true,
+                    accountType: "VENDOR",
+                    syncInProgress: true,
+                    data: [],
+                    currentPageNo: pageNo,
+                    totalRecords: 0,
+                    totalPages: 0,
+                });
+            }
+        }
+
         const statusQuery = expandStatusFilter(orderStatus);
         const fulfillmentQuery = expandFulfillmentFilter(fulfilledBy);
 
         const filterConditions = [
-            { configId, profileId: Number(profileId) },
+            ...(configObjectId ? [{ configId: configObjectId }] : []),
+            { profileId: Number(profileId) },
+            isVendor
+                ? {
+                    accountType: "VENDOR",
+                    ...(activeVendorCfg?.vendorId ? { vendorId: activeVendorCfg.vendorId } : {}),
+                }
+                : { accountType: { $ne: "VENDOR" } },
             ...(fromDate && toDate ? [{
                 orderCreatedTime: {
                     $gte: moment.tz(fromDate, profile?.timezone).startOf("day").toDate(),
@@ -4762,8 +5677,10 @@ exports.getAllOrders = async (req, res) => {
                                         { $eq: ["$profileId", "$$profileId"] },
                                         { $eq: ["$configId", "$$configId"] },
                                         { $in: ["$asin", { $map: { input: "$$orderItems", as: "item", in: "$$item.product.asin" } }] },
-                                        { $in: ["$sku", { $map: { input: "$$orderItems", as: "item", in: "$$item.product.sellerSku" } }] }
-                                    ]
+                                        ...(!isVendor
+                                            ? [{ $in: ["$sku", { $map: { input: "$$orderItems", as: "item", in: "$$item.product.sellerSku" } }] }]
+                                            : [])
+                                      ]
                                 }
                             }
                         },
@@ -4788,7 +5705,9 @@ exports.getAllOrders = async (req, res) => {
                                                     $filter: {
                                                         input: "$productListingData",
                                                         as: "product",
-                                                        cond: { $and: [{ $eq: ["$$product.asin", "$$item.product.asin"] }, { $eq: ["$$product.sku", "$$item.product.sellerSku"] }] }
+                                                        cond: isVendor
+                                                            ? { $eq: ["$$product.asin", "$$item.product.asin"] }
+                                                            : { $and: [{ $eq: ["$$product.asin", "$$item.product.asin"] }, { $eq: ["$$product.sku", "$$item.product.sellerSku"] }] }
                                                     }
                                                 },
                                                 0
@@ -4842,6 +5761,16 @@ exports.getAllOrders = async (req, res) => {
                     isRefunded: 1,
                     refundData: 1,
 
+                    purchaseOrderNumber: 1,
+                    purchaseOrderState: 1,
+                    sellingParty: 1,
+                    shipToParty: 1,
+                    billToParty: 1,
+                    shipWindow: 1,
+                    deliveryWindow: 1,
+                    vendorDetails: 1,
+                    accountType: 1,
+
                     createdAt: 1,
                     updatedAt: 1
                 }
@@ -4863,10 +5792,16 @@ exports.getAllOrders = async (req, res) => {
         const totalRecords = result?.[0]?.metadata?.[0]?.total || 0;
         const data = result?.[0]?.data || [];
 
-        const orderStatusList = await orderDetailsModel.distinct("orderStatus", { configId, profileId: Number(profileId) });
+        const orderStatusList = await orderDetailsModel.distinct("orderStatus", {
+            configId,
+            profileId: Number(profileId),
+            ...(isVendor ? { accountType: "VENDOR" } : { accountType: { $ne: "VENDOR" } }),
+        });
 
         return res.status(200).send({
             isSuccess: true,
+            accountType: isVendor ? "VENDOR" : "SELLER",
+            syncInProgress: isVendor && isVendorOrderSyncInFlight(profile.configId, profile.profileId),
             data,
             orderStatusList,
             currentPageNo: pageNo,
@@ -4884,7 +5819,45 @@ exports.getAllOrders = async (req, res) => {
     }
 };
 
+/**
+ * Trigger manual/on-demand sync for an Amazon Vendor profile's purchase orders.
+ */
+exports.syncVendorOrders = async (req, res) => {
+    try {
+        const configId = req?.config?.configId || req.body?.configId;
+        const { profileId, fromDate, toDate } = req.body;
+
+        if (!profileId) {
+            return res.status(200).json({ isSuccess: false, message: "profileId is required" });
+        }
+
+        const profile = await getProfile(configId, Number(profileId));
+        if (!profile) {
+            return res.status(200).json({ isSuccess: false, message: "Profile not found or not active" });
+        }
+
+        if ((profile.type || "").toLowerCase() !== "vendor") {
+            return res.status(200).json({ isSuccess: false, message: "Selected profile is not a Vendor profile" });
+        }
+
+        const result = await syncVendorOrdersForProfile({ profile, fromDate, toDate });
+
+        return res.status(200).json({
+            isSuccess: result?.isSuccess || false,
+            message: result?.isSuccess
+                ? `Vendor Purchase Orders synced successfully (${result.count || 0} orders)`
+                : (result?.message || "Sync failed"),
+            count: result?.count || 0,
+        });
+    } catch (err) {
+        write_logs({ message: `[syncVendorOrders Error] ${err?.message || err}`, log_type: "error" });
+        return res.status(500).json({ isSuccess: false, message: err?.message || "Internal server error" });
+    }
+};
+
 exports.getOrderReport = async (req, res) => {
+    const isMock = Boolean(req.user?.isMockUser || req.isMockTestingUser || String(req.body?.profileId) === "99999901");
+    if (isMock) return require("../services/mockTestingData.service").getOrderReport(req, res);
     const configId = req?.config?.configId;
 
     try {
@@ -4913,11 +5886,75 @@ exports.getOrderReport = async (req, res) => {
             return res.status(200).send({ isSuccess: false, message: "Profile not found or not active!" });
         }
 
+        const isVendor = (profile?.type || "").toLowerCase() === "vendor";
+        const configObjectId = configId && mongoose.Types.ObjectId.isValid(configId)
+            ? new mongoose.Types.ObjectId(configId)
+            : configId;
+
+        let activeVendorCfg = null;
+        if (isVendor) {
+            activeVendorCfg = await vendorConfigSchema.findOne(
+                {
+                    ...(configObjectId && { configId: configObjectId }),
+                    profileId: Number(profileId),
+                    isActive: true,
+                },
+                { vendorId: 1, allowedBrands: 1 }
+            ).sort({ updatedAt: -1 }).lean();
+
+            if (!activeVendorCfg || profile?.isVendorSyncEnabled === false) {
+                return res.status(200).send({
+                    isSuccess: true,
+                    accountType: "VENDOR",
+                    syncInProgress: false,
+                    data: [],
+                    currentPageNo: pageNo,
+                    totalRecords: 0,
+                    totalPages: 0,
+                });
+            }
+
+            // Check if initial sync is needed (0 orders exist in DB for this vendorId and no active search filter)
+            const existingCount = await orderDetailsModel.countDocuments({
+                ...(configObjectId ? { configId: configObjectId } : {}),
+                profileId: Number(profileId),
+                accountType: "VENDOR",
+                ...(activeVendorCfg?.vendorId ? { vendorId: activeVendorCfg.vendorId } : {}),
+            });
+
+            if (existingCount === 0 && !search && (!orderStatus || orderStatus.length === 0)) {
+                if (!isVendorOrderSyncInFlight(profile.configId, profile.profileId)) {
+                    syncVendorOrdersForProfile({ profile }).catch((err) => {
+                        write_logs({
+                            message: `[getAllOrders Background Vendor Sync Error] profile=${profile.profileId}: ${err?.message || err}`,
+                            log_type: "warn",
+                        });
+                    });
+                }
+                return res.status(200).send({
+                    isSuccess: true,
+                    accountType: "VENDOR",
+                    syncInProgress: true,
+                    data: [],
+                    currentPageNo: pageNo,
+                    totalRecords: 0,
+                    totalPages: 0,
+                });
+            }
+        }
+
         const statusQuery = expandStatusFilter(orderStatus);
         const fulfillmentQuery = expandFulfillmentFilter(fulfilledBy);
 
         const filterConditions = [
-            { configId, profileId: Number(profileId) },
+            ...(configObjectId ? [{ configId: configObjectId }] : []),
+            { profileId: Number(profileId) },
+            isVendor
+                ? {
+                    accountType: "VENDOR",
+                    ...(activeVendorCfg?.vendorId ? { vendorId: activeVendorCfg.vendorId } : {}),
+                }
+                : { accountType: { $ne: "VENDOR" } },
             ...(fromDate && toDate ? [{
                 orderCreatedTime: {
                     $gte: moment.tz(fromDate, profile?.timezone).startOf("day").toDate(),
@@ -4947,10 +5984,13 @@ exports.getOrderReport = async (req, res) => {
             ] : []),
             {
                 $group: {
-                    _id: "$orderItems.product.sellerSku",
+                    _id: isVendor ? "$orderItems.product.asin" : "$orderItems.product.sellerSku",
+                    sku: { $first: "$orderItems.product.sellerSku" },
                     asin: { $first: "$orderItems.product.asin" },
                     title: { $first: "$orderItems.product.title" },
                     totalQty: { $sum: "$orderItems.quantityOrdered" },
+                    totalPoAmount: { $sum: "$orderItems.proceeds.proceedsTotal" },
+                    avgUnitPrice: { $avg: "$orderItems.product.price" },
                     ordersCount: { $addToSet: "$orderId" },
                     ordersList: {
                         $push: {
@@ -4969,10 +6009,12 @@ exports.getOrderReport = async (req, res) => {
             {
                 $project: {
                     _id: 0,
-                    sku: "$_id",
+                    sku: 1,
                     asin: 1,
                     title: 1,
                     totalQty: 1,
+                    totalPoAmount: 1,
+                    avgUnitPrice: 1,
                     ordersCount: { $size: "$ordersCount" },
                     ordersList: 1
                 }
@@ -4993,53 +6035,68 @@ exports.getOrderReport = async (req, res) => {
         const totalRecords = result?.[0]?.metadata?.[0]?.total || 0;
         const products = result?.[0]?.data || [];
 
-        // Collect all unique SKUs in the returned products
+        // Collect all unique SKUs (or ASINs for Vendor) in the returned products
         const skusArray = products.map(p => p.sku).filter(Boolean);
+        const asinsArray = products.map(p => p.asin).filter(Boolean);
 
-        // Fetch basePrice, sellingPrice, and imageURL from productlistings for these SKUs
-        const listings = await productListingSchema.find({
-            configId,
-            profileId: Number(profileId),
-            sku: { $in: skusArray }
-        }).select("sku basePrice sellingPrice imageURL");
+        // Fetch basePrice, sellingPrice, and imageURL from productlistings
+        const listings = await productListingSchema.find(
+            isVendor
+                ? {
+                    configId,
+                    profileId: Number(profileId),
+                    asin: { $in: asinsArray },
+                    ...(activeVendorCfg?.vendorId ? { vendorId: activeVendorCfg.vendorId } : {}),
+                }
+                : {
+                    configId,
+                    profileId: Number(profileId),
+                    sku: { $in: skusArray }
+                }
+        ).select("sku asin basePrice sellingPrice costPrice mrpPrice imageURL itemName").lean();
 
         const listingsMap = {};
         listings.forEach(listing => {
-            listingsMap[listing.sku] = {
-                basePrice: listing.basePrice || 0,
-                sellingPrice: listing.sellingPrice || 0,
-                imageURL: listing.imageURL || null
+            const key = isVendor ? listing.asin : listing.sku;
+            if (!key) return;
+            listingsMap[key] = {
+                basePrice: listing.basePrice || listing.costPrice || 0,
+                sellingPrice: listing.sellingPrice || listing.mrpPrice || 0,
+                imageURL: listing.imageURL || null,
+                itemName: listing.itemName || null,
             };
         });
 
         // Fetch ad spent and ad orders for the products from SP, SD, and SB product ads
         const adSpendMap = {};
         const adOrdersMap = {};
-        skusArray.forEach(sku => {
-            adSpendMap[sku] = 0;
-            adOrdersMap[sku] = 0;
+        const adKeysArray = isVendor ? asinsArray : skusArray;
+        const adMatchField = isVendor ? "asin" : "sku";
+        adKeysArray.forEach(k => {
+            adSpendMap[k] = 0;
+            adOrdersMap[k] = 0;
         });
 
-        if (skusArray.length > 0) {
+        if (adKeysArray.length > 0) {
             const matchQuery = {
                 configId,
                 profileId: Number(profileId),
-                sku: { $in: skusArray },
+                [adMatchField]: { $in: adKeysArray },
                 ...(fromDate && toDate && { reportDate: { $gte: fromDate, $lte: toDate } })
             };
 
             const [spSpend, sdSpend, sbSpend] = await Promise.all([
                 productAdsSchema.aggregate([
                     { $match: matchQuery },
-                    { $group: { _id: "$sku", totalSpend: { $sum: "$spend" }, totalOrders: { $sum: "$orders" } } }
+                    { $group: { _id: `$${adMatchField}`, totalSpend: { $sum: "$spend" }, totalOrders: { $sum: "$orders" } } }
                 ]),
                 sdProductAdsSchema.aggregate([
                     { $match: matchQuery },
-                    { $group: { _id: "$sku", totalSpend: { $sum: "$spend" }, totalOrders: { $sum: "$orders" } } }
+                    { $group: { _id: `$${adMatchField}`, totalSpend: { $sum: "$spend" }, totalOrders: { $sum: "$orders" } } }
                 ]),
                 sbProductAdsSchema.aggregate([
                     { $match: matchQuery },
-                    { $group: { _id: "$sku", totalSpend: { $sum: "$spend" }, totalOrders: { $sum: "$orders" } } }
+                    { $group: { _id: `$${adMatchField}`, totalSpend: { $sum: "$spend" }, totalOrders: { $sum: "$orders" } } }
                 ])
             ]);
 
@@ -5065,19 +6122,24 @@ exports.getOrderReport = async (req, res) => {
 
         // Enrich the products list
         const enrichedProducts = products.map(product => {
-            const sku = product.sku;
-            const listingInfo = listingsMap[sku] || { basePrice: 0, sellingPrice: 0, imageURL: null };
+            const lookupKey = isVendor ? product.asin : product.sku;
+            const listingInfo = listingsMap[lookupKey] || { basePrice: 0, sellingPrice: 0, imageURL: null, itemName: null };
 
-            const basePrice = listingInfo.basePrice;
-            const sellingPrice = listingInfo.sellingPrice;
+            const basePrice = listingInfo.basePrice || (isVendor ? (product.avgUnitPrice || 0) : 0);
+            const sellingPrice = listingInfo.sellingPrice || (isVendor ? (product.avgUnitPrice || 0) : 0);
 
-            const productCost = product.totalQty * basePrice;
-            const totalSalesValue = product.totalQty * sellingPrice;
-            const adSpent = adSpendMap[sku] || 0;
-            const adOrders = adOrdersMap[sku] || 0;
+            const productCost = isVendor && product.totalPoAmount > 0 && !listingInfo.basePrice
+                ? product.totalPoAmount
+                : product.totalQty * basePrice;
+            const totalSalesValue = isVendor && product.totalPoAmount > 0 && !listingInfo.sellingPrice
+                ? product.totalPoAmount
+                : product.totalQty * sellingPrice;
+            const adSpent = adSpendMap[lookupKey] || 0;
+            const adOrders = adOrdersMap[lookupKey] || 0;
 
             return {
                 ...product,
+                title: listingInfo.itemName || product.title,
                 basePrice,
                 productCost,
                 sellingPrice,
@@ -5126,43 +6188,58 @@ exports.getOrderReport = async (req, res) => {
             ] : []),
             {
                 $group: {
-                    _id: "$orderItems.product.sellerSku",
-                    totalQty: { $sum: "$orderItems.quantityOrdered" }
+                    _id: isVendor ? "$orderItems.product.asin" : "$orderItems.product.sellerSku",
+                    totalQty: { $sum: "$orderItems.quantityOrdered" },
+                    totalPoAmount: { $sum: "$orderItems.proceeds.proceedsTotal" },
+                    avgUnitPrice: { $avg: "$orderItems.product.price" },
                 }
             }
         ];
-        const allGroupedSKUs = await orderDetailsModel.aggregate(summaryPipeline);
-        const allSkusArray = allGroupedSKUs.map(g => g._id).filter(Boolean);
+        const allGroupedKeys = await orderDetailsModel.aggregate(summaryPipeline);
+        const allKeysArray = allGroupedKeys.map(g => g._id).filter(Boolean);
 
-        const allListings = await productListingSchema.find({
-            configId,
-            profileId: Number(profileId),
-            sku: { $in: allSkusArray }
-        }).select("sku basePrice sellingPrice");
+        const allListings = await productListingSchema.find(
+            isVendor
+                ? {
+                    configId,
+                    profileId: Number(profileId),
+                    asin: { $in: allKeysArray },
+                    ...(activeVendorCfg?.vendorId ? { vendorId: activeVendorCfg.vendorId } : {}),
+                }
+                : {
+                    configId,
+                    profileId: Number(profileId),
+                    sku: { $in: allKeysArray }
+                }
+        ).select("sku asin basePrice sellingPrice costPrice mrpPrice").lean();
 
         const allListingsMap = {};
         allListings.forEach(listing => {
-            allListingsMap[listing.sku] = {
-                basePrice: listing.basePrice || 0,
-                sellingPrice: listing.sellingPrice || 0
+            const key = isVendor ? listing.asin : listing.sku;
+            if (!key) return;
+            allListingsMap[key] = {
+                basePrice: listing.basePrice || listing.costPrice || 0,
+                sellingPrice: listing.sellingPrice || listing.mrpPrice || 0
             };
         });
 
         let globalCost = 0;
         let globalSales = 0;
-        allGroupedSKUs.forEach(g => {
+        allGroupedKeys.forEach(g => {
             const pricing = allListingsMap[g._id] || { basePrice: 0, sellingPrice: 0 };
-            globalCost += g.totalQty * pricing.basePrice;
-            globalSales += g.totalQty * pricing.sellingPrice;
+            const bp = pricing.basePrice || (isVendor ? (g.avgUnitPrice || 0) : 0);
+            const sp = pricing.sellingPrice || (isVendor ? (g.avgUnitPrice || 0) : 0);
+            globalCost += (isVendor && g.totalPoAmount > 0 && !pricing.basePrice) ? g.totalPoAmount : (g.totalQty * bp);
+            globalSales += (isVendor && g.totalPoAmount > 0 && !pricing.sellingPrice) ? g.totalPoAmount : (g.totalQty * sp);
         });
 
         let globalAdSpent = 0;
         let globalAdOrders = 0;
-        if (allSkusArray.length > 0) {
+        if (allKeysArray.length > 0) {
             const globalMatchQuery = {
                 configId,
                 profileId: Number(profileId),
-                sku: { $in: allSkusArray },
+                [adMatchField]: { $in: allKeysArray },
                 ...(fromDate && toDate && { reportDate: { $gte: fromDate, $lte: toDate } })
             };
 
@@ -5217,6 +6294,8 @@ exports.getOrderReport = async (req, res) => {
 };
 
 exports.getStateWiseOrderCount = async (req, res) => {
+    const isMock = Boolean(req.user?.isMockUser || req.isMockTestingUser || String(req.body?.profileId) === "99999901");
+    if (isMock) return require("../services/mockTestingData.service").getStateWiseOrderCount(req, res);
     const configId = req?.config?.configId;
 
     try {

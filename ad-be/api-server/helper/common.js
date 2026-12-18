@@ -3,6 +3,7 @@ const axios = require("axios");
 const mongoose = require("mongoose");
 const { ObjectId } = mongoose.Types;
 const moment = require("moment-timezone");
+const { getRollingReportDates } = require("./rollingReportDates");
 const fs = require("fs");
 const zlib = require("node:zlib");
 const { parse } = require("csv-parse/sync");
@@ -39,6 +40,7 @@ const userSchema = require("../models/user.model");
 const configSchema = require("../models/config.model");
 const asanaConfigSchema = require("../models/asanaConfig.model");
 const sellerConfigSchema = require("../models/sellerConfig.model");
+const vendorConfigSchema = require("../models/vendorConfig.model");
 const cronJobSchedularSchema = require("../models/cronJobSchedular.model");
 const permissionSchema = require("../models/superAdmin/permission.model");
 const profileSchema = require("../models/profiles.model");
@@ -99,6 +101,81 @@ const getSPAccessToken = async (configId, profileId) => {
   };
 };
 
+const getVendorAccessToken = async (configId, profileId, options = {}) => {
+  const forceRefresh = Boolean(options.forceRefresh);
+  const cacheKey = `vendorAccessToken_${configId}_${profileId}`;
+  const cached = forceRefresh ? null : await getCacheWithLog(cacheKey);
+  if (!forceRefresh && cached) {
+    const parsed = safeJsonParse(cached);
+    if (parsed) {
+      const isExpiring = parsed.vendorTokenExpiresAt && (new Date(parsed.vendorTokenExpiresAt).getTime() - Date.now() < 5 * 60 * 1000);
+      if (!isExpiring && parsed.vendorAccessToken) {
+        parsed.vendorClientId = parsed.vendorClientId || process.env.AMAZON_VENDOR_CLIENT_ID || process.env.AMAZON_SP_CLIENT_ID;
+        return parsed;
+      }
+    }
+  }
+
+  const tokenDoc = await vendorConfigSchema.findOne({ configId, profileId, isActive: true }).sort({ updatedAt: -1 });
+  if (!tokenDoc) return null;
+
+  const clientId = tokenDoc.vendorClientId || process.env.AMAZON_VENDOR_CLIENT_ID || process.env.AMAZON_SP_CLIENT_ID;
+  const clientSecret = tokenDoc.vendorClientSecret || process.env.AMAZON_VENDOR_CLIENT_SECRET || process.env.AMAZON_SP_CLIENT_SECRET;
+  const refreshToken = tokenDoc.vendorRefreshToken;
+
+  const isExpired = forceRefresh ||
+    !tokenDoc.vendorAccessToken ||
+    !tokenDoc.vendorTokenExpiresAt ||
+    (new Date(tokenDoc.vendorTokenExpiresAt).getTime() - Date.now() < 5 * 60 * 1000);
+
+  if (isExpired && (!refreshToken || !clientId || !clientSecret) && forceRefresh) {
+    throw new Error(`Vendor token refresh credentials are incomplete for profile ${profileId}.`);
+  }
+
+  if (isExpired && refreshToken && clientId && clientSecret) {
+    try {
+      const axios = require("axios");
+      const refreshRes = await axios.post("https://api.amazon.com/auth/o2/token", new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: refreshToken,
+        client_id: clientId,
+        client_secret: clientSecret,
+      }), {
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        timeout: 15000,
+      });
+
+      if (refreshRes?.data?.access_token) {
+        const newAccessToken = refreshRes.data.access_token;
+        const expiresIn = refreshRes.data.expires_in || 3600;
+        const expiresAt = new Date(Date.now() + (expiresIn - 120) * 1000);
+
+        tokenDoc.vendorAccessToken = newAccessToken;
+        tokenDoc.vendorTokenExpiresAt = expiresAt;
+        tokenDoc.tokenExpire = expiresAt;
+        await tokenDoc.save();
+      }
+    } catch (refErr) {
+      write_logs({
+        message: `Failed to refresh vendor token for profile ${profileId}: ${refErr?.response?.data?.error_description || refErr.message}`,
+        log_type: "error",
+      });
+      if (forceRefresh) {
+        throw new Error(`Failed to refresh vendor token for profile ${profileId}: ${refErr?.response?.data?.error_description || refErr.message}`);
+      }
+    }
+  }
+
+  if (forceRefresh && !tokenDoc.vendorAccessToken) {
+    throw new Error(`Vendor token refresh returned no access token for profile ${profileId}.`);
+  }
+
+  const tokenObj = tokenDoc.toObject();
+  tokenObj.vendorClientId = clientId;
+  await setCacheWithLog(cacheKey, JSON.stringify(tokenObj));
+  return tokenObj;
+};
+
 const getASANAToken = async () => {
   return await asanaConfigSchema.findOne().lean();
 };
@@ -143,6 +220,8 @@ const getActivePlanProfiles = async (profileId, syncType, configId = null) => {
     matchFilter.isAdsSyncEnabled = true;
   } else if (syncType === "sp") {
     matchFilter.isSpSyncEnabled = true;
+  } else if (syncType === "vendor") {
+    matchFilter.isVendorSyncEnabled = true;
   }
 
   const pipeline = [
@@ -186,6 +265,31 @@ const getActivePlanProfiles = async (profileId, syncType, configId = null) => {
             },
           },
           { $unwind: "$spConfigDoc" },
+        ]
+      : []),
+    ...(syncType === "vendor"
+      ? [
+          {
+            $lookup: {
+              from: "vendorconfigs",
+              let: { configId: "$configId", profileId: "$profileId" },
+              pipeline: [
+                {
+                  $match: {
+                    $expr: {
+                      $and: [
+                        { $eq: ["$configId", "$$configId"] },
+                        { $eq: ["$profileId", "$$profileId"] },
+                        { $eq: ["$isActive", true] },
+                      ],
+                    },
+                  },
+                },
+              ],
+              as: "vendorConfigDoc",
+            },
+          },
+          { $unwind: "$vendorConfigDoc" },
         ]
       : []),
     {
@@ -273,6 +377,9 @@ const getOrganizationUserPagePermission = async (organizationId, id) => {
         _id: _id,
         pages: pages.map((page) => ({
           pageName: page.pageName,
+          pageSlug: page.pageSlug,
+          userType: page.userType || "both",
+          isActive: page.isActive !== false,
           allocatedActions: (page.actions || []).map((action) => ({ actionType: action.actionType, status: true })),
         })),
       };
@@ -280,7 +387,7 @@ const getOrganizationUserPagePermission = async (organizationId, id) => {
       const orgOwnerPopulate = {
         path: "planId",
         populate: [
-          { path: "pages.pageId", select: "pageName pageSlug displayName order isActive" },
+          { path: "pages.pageId", select: "pageName pageSlug displayName order isActive userType" },
           { path: "pages.allocatedActions.actionId", select: "actionType" },
         ],
       }
@@ -296,6 +403,9 @@ const getOrganizationUserPagePermission = async (organizationId, id) => {
             .sort((a, b) => (a.pageId.order || 0) - (b.pageId.order || 0))
             .map((page) => ({
               pageName: page.pageId.pageName,
+              pageSlug: page.pageId.pageSlug,
+              userType: page.pageId.userType || "both",
+              isActive: page.pageId.isActive !== false,
               allocatedActions: (page.allocatedActions || []).filter((action) => action?.actionId).map((action) => ({ actionType: action.actionId.actionType, status: action.status })),
             })),
         };
@@ -305,7 +415,7 @@ const getOrganizationUserPagePermission = async (organizationId, id) => {
         if (orgUser && orgUser.roleId) {
           const getUserPermission = await permissionSchema
             .findOne({ roleId: orgUser.roleId })
-            .populate("pages.pageId", { pageName: 1, pageSlug: 1, displayName: 1, order: 1 })
+            .populate("pages.pageId", { pageName: 1, pageSlug: 1, displayName: 1, order: 1, userType: 1, isActive: 1 })
             .populate("pages.allocatedActions.actionId", { actionType: 1 })
             .lean();
 
@@ -338,12 +448,15 @@ const getOrganizationUserPagePermission = async (organizationId, id) => {
             userId: getUserPermission.userId || id,
             _id: getUserPermission._id,
             pages: (getUserPermission.pages || [])
-              .filter((page) => page?.pageId && planAllowedMap.has(page.pageId.pageName))
+              .filter((page) => page?.pageId && page?.pageId?.isActive !== false && planAllowedMap.has(page.pageId.pageName))
               .sort((a, b) => (a.pageId.order || 0) - (b.pageId.order || 0))
               .map((page) => {
                 const planActions = planAllowedMap.get(page.pageId.pageName);
                 return {
                   pageName: page.pageId.pageName,
+                  pageSlug: page.pageId.pageSlug,
+                  userType: page.pageId.userType || "both",
+                  isActive: page.pageId.isActive !== false,
                   allocatedActions: (page.allocatedActions || [])
                     .filter((action) => action?.actionId && planActions.has(action.actionId.actionType))
                     .map((action) => ({ actionType: action.actionId.actionType, status: action.status })),
@@ -552,7 +665,8 @@ function getNextTime(times, afterTime) {
 }
 
 const getRuleDate = (timezone, dateFilter, yearToDate) => {
-
+  const rollingDates = getRollingReportDates(moment().tz(timezone), dateFilter);
+  if (rollingDates) return rollingDates;
   let fromDate = moment().tz(timezone).format("YYYY-MM-DD");
   let toDate = moment().tz(timezone).format("YYYY-MM-DD");
 
@@ -560,16 +674,6 @@ const getRuleDate = (timezone, dateFilter, yearToDate) => {
     case "YESTERDAY":
       fromDate = moment().tz(timezone).subtract(1, "day").format('YYYY-MM-DD');
       toDate = moment().tz(timezone).format('YYYY-MM-DD');
-      break;
-
-    case "LAST_7_DAYS":
-      fromDate = moment().tz(timezone).subtract(7, "day").format('YYYY-MM-DD');
-      toDate = moment().tz(timezone).format('YYYY-MM-DD');
-      break;
-
-    case "LAST_7_DAYS_1":
-      fromDate = moment().tz(timezone).subtract(8, "day").format('YYYY-MM-DD');
-      toDate = moment().tz(timezone).subtract(1, "day").format('YYYY-MM-DD');
       break;
 
     case "THIS_WEEK":
@@ -580,11 +684,6 @@ const getRuleDate = (timezone, dateFilter, yearToDate) => {
     case "LAST_WEEK":
       fromDate = moment().tz(timezone).startOf('week').add(1, 'day').subtract(7, 'days').format('YYYY-MM-DD');
       toDate = moment().tz(timezone).endOf('week').add(1, 'day').subtract(7, 'days').format('YYYY-MM-DD');
-      break;
-
-    case "LAST_30_DAYS":
-      fromDate = moment().tz(timezone).subtract(30, "days").startOf("day").format("YYYY-MM-DD");
-      toDate = moment().tz(timezone).endOf("day").format("YYYY-MM-DD");
       break;
 
     case "THIS_MONTH":
@@ -602,11 +701,6 @@ const getRuleDate = (timezone, dateFilter, yearToDate) => {
       toDate = moment().tz(timezone).format("YYYY-MM-DD");
       break;
 
-
-    case "LAST_65_DAYS":
-      fromDate = moment().tz(timezone).subtract(65, "days").startOf("day").format("YYYY-MM-DD");
-      toDate = moment().tz(timezone).endOf("day").format("YYYY-MM-DD");
-      break;
 
     case "YEAR_TO_DATE":
       fromDate = moment().tz(timezone).startOf("year").format("YYYY-MM-DD");
@@ -1181,72 +1275,13 @@ const getDatesBetween = (startDate, endDate) => {
 
   while (current <= end) {
     dates.push(current.toISOString().split("T")[0]); // YYYY-MM-DD
-    current.setDate(current.getDate() + 1);
+    current.setUTCDate(current.getUTCDate() + 1);
   }
 
   return dates;
 }
 
-const parallelBulkWrite = async (model, ops, BULK_BATCH = Number(process.env.BATCH) || 1000) => {
-  if (!ops || ops.length === 0) return { insertedCount: 0, modifiedCount: 0, upsertedCount: 0 };
-
-  const chunks = [];
-  while (ops.length) {
-    chunks.push(ops.splice(0, BULK_BATCH));
-  }
-
-  const CONCURRENCY = 5;
-  for (let i = 0; i < chunks.length; i += CONCURRENCY) {
-    const chunkGroup = chunks.slice(i, i + CONCURRENCY);
-    await Promise.all(
-      chunkGroup.map(async (chunk) => {
-        try {
-          return await model.bulkWrite(chunk, { ordered: false });
-        } catch (err) {
-          const modelName = model?.modelName || model?.collection?.collectionName || 'UnknownModel';
-
-          // Extract specific write errors from MongoBulkWriteError
-          const writeErrors = err.writeErrors || [];
-          const nonDuplicateErrors = writeErrors.filter(e => e.code !== 11000);
-
-          if (nonDuplicateErrors.length > 0 || (writeErrors.length === 0 && err.code !== 11000)) {
-            // Detailed diagnostic logging for non-duplicate errors (e.g. code 121 validation, type mismatch, disk/network)
-            const errorDetails = nonDuplicateErrors.slice(0, 5).map(e => ({
-              code: e.code,
-              message: e.errmsg || e.message,
-              opFilter: e.op?.filter || e.op?.q || (e.op?.insertOne ? e.op.document?._id : undefined)
-            }));
-
-            write_logs({
-              message: `[BulkWrite Error] ${modelName} failed with ${nonDuplicateErrors.length} write errors. Sample errors: ${JSON.stringify(errorDetails)}. Underlying: ${err.message}`,
-              log_type: "error"
-            });
-
-            // STRICT: Propagate failure so report importer knows writes failed!
-            throw err;
-          }
-
-          // If every write error is strictly a duplicate key (11000), log warning and continue
-          if (writeErrors.length > 0 && nonDuplicateErrors.length === 0) {
-            write_logs({
-              message: `[BulkWrite DuplicateKey Notice] ${modelName} encountered ${writeErrors.length} duplicate keys (E11000) during unordered bulk write. Skipping duplicates.`,
-              log_type: "warn"
-            });
-            return err.result;
-          }
-
-          // Any other error (network down, pool exhausted, authentication, validation) must throw!
-          write_logs({
-            message: `[BulkWrite Critical Failure] ${modelName} failed: ${err.message}`,
-            log_type: "error"
-          });
-          throw err;
-        }
-      })
-    );
-  }
-};
-
+const { parallelBulkWrite } = require("./parallelBulkWrite");
 
 const parseStrictMetric = (rawValue, fieldName, context = "") => {
   if (rawValue === undefined || rawValue === null) {
@@ -1694,6 +1729,7 @@ module.exports = {
   clearActivePlanProfilesCache,
   getAccessToken,
   getSPAccessToken,
+  getVendorAccessToken,
   getASANAToken,
   getProfile,
   getActivePlanProfiles,

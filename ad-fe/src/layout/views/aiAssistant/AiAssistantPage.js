@@ -1,5 +1,6 @@
 import React, { useContext, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import AiCreditBadge from "../../../helper/aiCredits/AiCreditBadge";
 import {
   MessageSquare,
   Bot,
@@ -14,8 +15,6 @@ import {
   Check,
   X,
   TrendingUp,
-  Clock,
-  ChevronDown,
   ArrowDown,
   Loader2,
   Square
@@ -27,14 +26,12 @@ import {
   ApiGetChatSessions,
   ApiSaveChatSession,
   ApiDeleteChatSession,
-  ApiClearChatSessions,
   ApiRenameChatSession,
   ApiMigrateChatSessions
 } from "../../../api-wrapper/customer/ApiCustomer";
 import AssistantMessage from "./AssistantMessage";
 import Toast from "../../../common/helper/toast/Toast";
-import { PermissionCheck } from "../../../helper/permission/PermissionCheck";
-import { SYSTEM_PAGES, PAGE_ACTIONS } from "../../../common/constants/permissions";
+import { PAGE_ACTIONS } from "../../../common/constants/permissions";
 import { ROLES } from "../../../common/constants/roles";
 import { createReportContext, profileNameMap } from "../../../helper/chatbot/reporting/reportDisplay";
 import {
@@ -47,12 +44,12 @@ import useConversationHistory from "./useConversationHistory";
 import { createChatSessionId, mergeChatSessions } from "./chatSessionHistory";
 
 const PROMPT_SUGGESTIONS = [
-  { label: "Give me yesterday ACOS", desc: "Single KPI card & yesterday totals" },
+  { label: "Give me yesterday's ACOS", desc: "Single KPI card & yesterday totals" },
   { label: "How did yesterday go?", desc: "Full performance summary across all KPIs" },
   { label: "Why did ACOS increase yesterday?", desc: "Root-cause mover analysis by campaign" },
-  { label: "When do my ads work best?", desc: "24x7 dayparting performance heatmap" },
-  { label: "Where am I wasting ad spend?", desc: "Identify non-converting search terms & keywords" },
-  { label: "Find growth search terms", desc: "Harvest converting customer search queries" }
+  { label: "When do my ads work best in the last 7 days?", desc: "24x7 dayparting heatmap · last 7 days" },
+  { label: "Where am I wasting ad spend in the last 14 days?", desc: "Non-converting search terms & keywords · last 14 days" },
+  { label: "Find growth search terms from the last 30 days", desc: "Converting customer search queries · last 30 days" }
 ];
 
 export default function AiAssistantPage() {
@@ -256,6 +253,7 @@ export default function AiAssistantPage() {
 
   // Streaming refs
   const chatScrollRef = useRef(null);
+  const chatInputRef = useRef(null);
   const userScrolledUpRef = useRef(false);
   const streamTimerRef = useRef(null);
   const streamCheckpointsRef = useRef([]);
@@ -1119,6 +1117,7 @@ export default function AiAssistantPage() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <AiCreditBadge id="ai-assistant-credit-badge" />
             {!canCreate && !canUpdate && (
               <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
                 View Only
@@ -1272,6 +1271,14 @@ export default function AiAssistantPage() {
               }
               handleSendMessage();
             }}
+            onMouseDown={e => {
+              // The whole bar should focus the input — not just the thin text
+              // line. Clicking the padding (or the stretched input) focuses it;
+              // clicks on the send/stop button keep their own behavior.
+              if (e.target === chatInputRef.current || e.target.closest("button")) return;
+              e.preventDefault();
+              chatInputRef.current?.focus();
+            }}
             className={`ai-input-form max-w-4xl mx-auto relative flex items-center gap-2 border rounded-2xl p-1.5 pl-3.5 shadow-md dark:shadow-xl transition-all ${
               !canSendInCurrentState ? "opacity-75" : ""
             } ${
@@ -1281,6 +1288,7 @@ export default function AiAssistantPage() {
             }`}
           >
             <input
+              ref={chatInputRef}
               type="text"
               value={inputText}
               onChange={e => setInputText(e.target.value)}
@@ -1301,7 +1309,7 @@ export default function AiAssistantPage() {
                 background: "transparent",
                 backgroundColor: "transparent"
               }}
-              className="flex-1 bg-transparent border-none border-0 outline-none ring-0 shadow-none focus:outline-none focus:ring-0 focus:border-none text-xs sm:text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 disabled:opacity-50 disabled:cursor-not-allowed"
+              className="flex-1 self-stretch min-w-0 px-1 bg-transparent border-none border-0 outline-none ring-0 shadow-none focus:outline-none focus:ring-0 focus:border-none text-xs sm:text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 disabled:opacity-50 disabled:cursor-not-allowed"
             />
 
             {isTyping ? (

@@ -1,3 +1,5 @@
+import { getCurrentProfileType } from "../helper/permission/PermissionCheck";
+
 /**
  * TourRegistry manages all tour configurations dynamically.
  * Tours can be registered at boot time or lazily loaded.
@@ -33,7 +35,25 @@ class TourRegistry {
      * @returns {Object|undefined}
      */
     getTour(id) {
-        return this.tours.get(id);
+        const config = this.tours.get(id);
+        if (!config) return undefined;
+
+        const isVendor = getCurrentProfileType() === "vendor";
+        const steps = Array.isArray(config.steps)
+            ? config.steps
+                .filter((step) => (isVendor ? !step.sellerOnly : !step.vendorOnly))
+                .map((step) => ({
+                    ...step,
+                    title: (isVendor && step.vendorTitle) || step.title,
+                    content: (isVendor && step.vendorContent) || step.content,
+                }))
+            : [];
+
+        return {
+            ...config,
+            title: (isVendor && config.vendorTitle) || config.title,
+            steps,
+        };
     }
 
     /**

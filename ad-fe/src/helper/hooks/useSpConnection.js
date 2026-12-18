@@ -13,9 +13,11 @@ import { ProfileContext } from "../usecontext/useContext";
  * }}
  */
 export const useSpConnection = () => {
-    const { selectedConfig, profileData, profileId } = useContext(ProfileContext);
+    const { selectedConfig, profileData, profileId, loginUser } = useContext(ProfileContext);
 
     const result = useMemo(() => {
+        const isMockUser = Boolean(loginUser?.isMockUser || localStorage.getItem("isMockUser") === "true");
+
         // 1. Context selectedConfig profile
         const contextProfile = selectedConfig?.profile;
 
@@ -27,7 +29,7 @@ export const useSpConnection = () => {
                 const parsed = JSON.parse(raw);
                 storedProfile = parsed?.profile || null;
             }
-        } catch (e) {}
+        } catch (e) { }
 
         // 3. Match from profileData list if available
         const currentProfileId = profileId?.value || contextProfile?.profileId || storedProfile?.profileId;
@@ -36,16 +38,25 @@ export const useSpConnection = () => {
         );
 
         const activeProfile = listMatch || contextProfile || storedProfile;
-        const isLoaded = Boolean(activeProfile && currentProfileId);
-        const isConnected = Boolean(activeProfile?.isSpSyncEnabled === true);
+        const isLoaded = Boolean(isMockUser || activeProfile && currentProfileId);
+        const isVendor = String(activeProfile?.type || "").toLowerCase() === "vendor";
+        const isConnected = Boolean(isMockUser ||
+            activeProfile?.isSpSyncEnabled === true ||
+            (isVendor && (
+                activeProfile?.isVendorSyncEnabled === true ||
+                activeProfile?.isVendorActive === true ||
+                activeProfile?.vendorConfig?.isActive === true
+            ))
+        );
 
         return {
             isConnected,
             isLoaded,
+            isVendor,
             profile: activeProfile,
-            profileId: currentProfileId || null,
+            profileId: currentProfileId || (isMockUser ? 99999901 : null),
         };
-    }, [selectedConfig, profileData, profileId]);
+    }, [selectedConfig, profileData, profileId, loginUser]);
 
     return result;
 };

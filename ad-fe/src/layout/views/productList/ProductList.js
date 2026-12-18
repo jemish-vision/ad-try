@@ -5,8 +5,8 @@ import Filter from "../../../helper/filter/Filter";
 import AgTable from "../../../common/grid/AgTable";
 import useSpConnection from "../../../helper/hooks/useSpConnection";
 import SpAccountNotConnected from "../../../common/components/SpAccountNotConnected";
-import { ApiGetSPProduct, ApiChangeProductSetting, ApiUpdateProductPrice, ApiToggleProductFavorite } from "../../../api-wrapper/productList/ApiProductList";
-import { Star, Heart, Plus, Upload, Filter as FilterIcon, FilterX, ChevronDown } from "lucide-react";
+import { ApiGetSPProduct, ApiChangeProductSetting, ApiUpdateProductPrice, ApiToggleProductFavorite, ApiDeleteProduct } from "../../../api-wrapper/productList/ApiProductList";
+import { Star, Heart, Plus, Upload, Filter as FilterIcon, FilterX, ChevronDown, Trash2 } from "lucide-react";
 import { ProfileContext } from "../../../helper/usecontext/useContext";
 import { useDispatch } from "react-redux";
 import { handleLoader } from "../../../common/redux/action";
@@ -29,6 +29,7 @@ import InlineEditPopup from "../../../helper/modal/InlineEditPopup";
 import CurrencyCode from "../../../helper/currencyCode/CurrencyCode";
 import { Skeleton } from "../../../components/ui/skeleton";
 import { Sheet, SheetContent } from "../../../components/ui/sheet";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "../../../components/ui/dialog";
 
 import TableSkeleton from "../../../common/skeleton/TableSkeleton";
 import { ShadcnDateRangePicker as DateRangePicker } from "../../../components/ui/date-range-picker";
@@ -47,7 +48,11 @@ function ProductList() {
   const { t } = useTranslation();
 
   let { profileId, selectedAdType, currencyCode } = useContext(ProfileContext);
-  const { isConnected: isSpConnected, isLoaded: isSpLoaded } = useSpConnection();
+  const { isConnected: isSpConnected, isLoaded: isSpLoaded, isVendor: isVendorFromConnection } = useSpConnection();
+  const isVendorProfile = Boolean(
+    isVendorFromConnection ||
+    (profileId?.type || "").toLowerCase() === "vendor"
+  );
   const dispatch = useDispatch();
   const navigate = useNavigate();
   const location = useLocation();
@@ -57,7 +62,7 @@ function ProductList() {
   const [debouncedSearch, setDebouncedSearch] = useState("");
 
   useEffect(() => {
-    const handler = setTimeout(() => {
+    const handler = setTimeout(() => {  
       setDebouncedSearch(search);
     }, 350);
     return () => clearTimeout(handler);
@@ -74,6 +79,8 @@ function ProductList() {
   const [showProductTypeModal, setShowProductTypeModal] = useState(false);
   const [showBulkPriceModal, setShowBulkPriceModal] = useState(false);
   const [showAIModal, setShowAIModal] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [isDeletingProduct, setIsDeletingProduct] = useState(false);
 
   const [rowsPerPage, setRowsPerPage] = useState(firstPageRows);
   const [totalRecords, setTotalRecords] = useState(0);
@@ -288,10 +295,25 @@ function ProductList() {
                 <div className="mr-3 mb-1">
                   <strong className="text-dark">{t("asins")}:</strong> {row?.asin || "-"}
                 </div>
-                <div className="mr-3 mb-1">
-                  <strong className="text-dark">{t("SKU")}:</strong> {row?.sku || "-"}
-                </div>
-                <div className="mt-1 flex items-center gap-2">
+                {row?.accountType === "VENDOR" || isVendorProfile ? (
+                  <>
+                    {row?.vendorDetails?.brandCode && (
+                      <div className="mr-3 mb-1">
+                        <strong className="text-dark">{t("Brand Code")}:</strong> {row.vendorDetails.brandCode}
+                      </div>
+                    )}
+                    {row?.vendorDetails?.manufacturerCode && (
+                      <div className="mr-3 mb-1">
+                        <strong className="text-dark">{t("Manufacturer Code")}:</strong> {row.vendorDetails.manufacturerCode}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="mr-3 mb-1">
+                    <strong className="text-dark">{t("SKU")}:</strong> {row?.sku || "-"}
+                  </div>
+                )}
+                <div className="mt-1 flex flex-wrap items-center gap-2">
                   {PermissionCheck(SYSTEM_PAGES.PRODUCT_LIST, PAGE_ACTIONS.UPDATE) && (
                     <Button
                       variant="outline"
@@ -322,6 +344,23 @@ function ProductList() {
                     <i className="fas fa-users" style={{ fontSize: "10px" }}></i>
                     {t("View Competitors")}
                   </Button>
+
+                  {/* Competitor Comparison is an Enterprise page: only show the shortcut when the plan/role includes it */}
+                  {PermissionCheck(SYSTEM_PAGES.COMPETITOR_COMPARISON, PAGE_ACTIONS.VIEW_ONLY) && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      id={"product-list-compare-offers-" + params.node.rowIndex}
+                      className="sku-btn-competitors"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        navigate(`/competitor-comparison?asin=${row?.asin}`);
+                      }}
+                    >
+                      <i className="fas fa-balance-scale" style={{ fontSize: "10px" }}></i>
+                      {t("Compare Offers")}
+                    </Button>
+                  )}
 
                   {PermissionCheck(SYSTEM_PAGES.PRODUCT_LIST, PAGE_ACTIONS.UPDATE) && (() => {
                     const batchJob = pendingAPlusJobs.get(row?.asin);
@@ -382,6 +421,22 @@ function ProductList() {
                       ></i>
                     </div>
                   </AppTooltip>
+
+                  {PermissionCheck(SYSTEM_PAGES.PRODUCT_LIST, PAGE_ACTIONS.DELETE) && (
+                    <AppTooltip text={t("Delete Listing")}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="sku-btn-competitors text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:text-rose-400"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDeleteTarget(row);
+                        }}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </AppTooltip>
+                  )}
                 </div>
               </div>
             </div>
@@ -390,32 +445,86 @@ function ProductList() {
       },
     },
     {
-      headerName: t("Rank"),
+      headerName: t("Best Seller Rank"),
       field: "classificationRank",
       title: "Rank",
-      width: 250,
+      width: 280,
+      minWidth: 260,
       sortable: true,
       resizable: true,
       wrapText: true,
       autoHeight: true,
+      exportFormatter: (val, row) => {
+        const classList =
+          Array.isArray(row?.classificationRanks) && row.classificationRanks.length
+            ? row.classificationRanks
+            : row?.classificationRank
+              ? [{ rank: row.classificationRank, title: row.classificationTitle, link: row.classificationLink }]
+              : [];
+        const groupList =
+          Array.isArray(row?.displayGroupRanksList) && row.displayGroupRanksList.length
+            ? row.displayGroupRanksList
+            : (row?.displayGroupRank || row?.displayGroupRanks)
+              ? [{ rank: row.displayGroupRank || row.displayGroupRanks, title: row.displayGroupTitle, link: row.displayGroupLink }]
+              : [];
+        const parts = [...classList, ...groupList]
+          .filter((item) => item?.rank)
+          .map(
+            (item) =>
+              `#${item.rank}${item.title ? ` in ${item.title}` : ""}${item.link ? ` (${item.link})` : ""}`
+          );
+        return parts.length ? parts.join(" | ") : "—";
+      },
       cellRenderer: (params) => {
         const row = params.data;
         if (!row) return null;
+
+        const classList =
+          Array.isArray(row.classificationRanks) && row.classificationRanks.length
+            ? row.classificationRanks.filter((item) => item?.rank)
+            : row.classificationRank
+              ? [{ rank: row.classificationRank, title: row.classificationTitle, link: row.classificationLink }]
+              : [];
+
+        const groupList =
+          Array.isArray(row.displayGroupRanksList) && row.displayGroupRanksList.length
+            ? row.displayGroupRanksList.filter((item) => item?.rank)
+            : (row.displayGroupRank || row.displayGroupRanks)
+              ? [{ rank: row.displayGroupRank || row.displayGroupRanks, title: row.displayGroupTitle, link: row.displayGroupLink }]
+              : [];
+
+        const allRanks = [...classList, ...groupList];
+        if (!allRanks.length) return <span>—</span>;
+
         return (
-          <div className="flex flex-col gap-1">
-            <div>
-              <span className="fw-bolder">{t("classification")}:</span>{" "}
-              <span>{row?.classificationRank ? CurrencyFormat(row?.classificationRank) : "-"}</span>
-            </div>
-            <div>
-              <span className="fw-bolder">{t("displayGroup")}:</span>{" "}
-              <span>{row?.displayGroupRanks ? CurrencyFormat(row?.displayGroupRanks) : "-"}</span>
-            </div>
+          <div className="flex flex-col gap-1 my-1.5" style={{ lineHeight: "1.35" }}>
+            {allRanks.map((item, idx) => (
+              <div key={`${item.rank}-${item.title || idx}`} className="flex flex-wrap items-center gap-1 text-xs">
+                <span className="font-semibold">
+                  #{CurrencyFormat(item.rank)}
+                </span>
+                {item.title && (
+                  <span className="text-gray-500">in {item.title}</span>
+                )}
+                {item.link && (
+                  <a
+                    href={item.link}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    className="text-blue-600 dark:text-blue-400 underline font-medium ml-1"
+                    title={`View Best Sellers in ${item.title || "this category"} on Amazon`}
+                  >
+                    View Rank ↗
+                  </a>
+                )}
+              </div>
+            ))}
           </div>
         );
       },
     },
-    {
+    ...(!isVendorProfile ? [{
       headerName: t("performanceLast30Days"),
       field: "performanceMail",
       title: "Performance Last 30 Days",
@@ -479,7 +588,25 @@ function ProductList() {
           />
         );
       },
-    },
+    }] : [{
+      headerName: t("Cost Price"),
+      field: "costPrice",
+      title: "Cost Price",
+      sortable: true,
+      resizable: true,
+      wrapText: true,
+      autoHeight: true,
+      cellRenderer: (params) => {
+        const row = params.data;
+        if (!row) return null;
+        const cost = Number(row?.costPrice ?? 0);
+        return (
+          <span className="text-sm font-medium text-slate-700 dark:text-slate-200">
+            {cost > 0 ? CurrencyCode(cost) : "--"}
+          </span>
+        );
+      },
+    }]),
     {
       headerName: t("Maximum Retail Price (MRP)"),
       field: "maximumRetailPrice",
@@ -498,16 +625,20 @@ function ProductList() {
             title={t("Maximum Retail Price (MRP)")}
             currency={currencyCode}
             onSave={async (newPrice) => await updatePriceHandler(row, "maximumRetailPrice", newPrice)}
-            disabled={!PermissionCheck(SYSTEM_PAGES.PRODUCT_LIST, PAGE_ACTIONS.UPDATE)}
+            disabled={isVendorProfile || !PermissionCheck(SYSTEM_PAGES.PRODUCT_LIST, PAGE_ACTIONS.UPDATE)}
             min={1}
           />
         );
       },
     },
-  ], [isMobile, t, currencyCode, pendingAPlusJobs]);
+  ], [isMobile, t, currencyCode, pendingAPlusJobs, isVendorProfile]);
 
 
   const lastFetchParamsRef = useRef("");
+  const activeProfileIdRef = useRef(profileId?.value);
+  activeProfileIdRef.current = profileId?.value;
+  const syncPollTimerRef = useRef(null);
+  const syncPollCountRef = useRef(0);
 
   const ApiListing = async (page, perPage, searchApi, sortColumnApi, sortOrderApi, isReload = false) => {
     if (profileId?.value && selectedAdType) {
@@ -518,6 +649,7 @@ function ProductList() {
         return [];
       }
 
+      const requestProfileId = profileId.value;
       const pageNoVal = page || currentPage;
       const perPageVal = perPage || rowsPerPage;
       const searchNameVal = searchApi ?? debouncedSearch;
@@ -525,7 +657,7 @@ function ProductList() {
       const sortOrderVal = sortOrderApi ?? sortOrder;
 
       const requestSignature = JSON.stringify({
-        profileId: profileId.value,
+        profileId: requestProfileId,
         selectedAdType,
         pageNo: pageNoVal,
         perPage: perPageVal,
@@ -551,7 +683,7 @@ function ProductList() {
       const data = {
         pageNo: pageNoVal,
         perPage: perPageVal,
-        profileId: profileId.value,
+        profileId: requestProfileId,
         searchName: searchNameVal,
         status: status,
         notifyMeOnOrder: notify,
@@ -566,14 +698,35 @@ function ProductList() {
       };
       try {
         const e = await ApiGetSPProduct(data);
+        if (String(activeProfileIdRef.current) !== String(requestProfileId)) {
+          return [];
+        }
         if (e?.isSuccess) {
           setTableData(e?.products || []);
-          setTotalRecords(e?.totalRecords);
+          setTotalRecords(e?.totalRecords ?? 0);
           setcurrentPage(e?.currentPageNo || 1);
+          if (e?.syncInProgress && (!e?.products || e.products.length === 0) && syncPollCountRef.current < 6) {
+            syncPollCountRef.current += 1;
+            if (syncPollTimerRef.current) clearTimeout(syncPollTimerRef.current);
+            syncPollTimerRef.current = setTimeout(() => {
+              if (String(activeProfileIdRef.current) === String(requestProfileId)) {
+                ApiListing(pageNoVal, perPageVal, searchNameVal, sortColumnVal, sortOrderVal, true);
+              }
+            }, 5000);
+          } else {
+            syncPollCountRef.current = 0;
+          }
           return e?.products || [];
         }
+        setTableData([]);
+        setTotalRecords(0);
+        return [];
       } catch (e) {
         lastFetchParamsRef.current = "";
+        if (String(activeProfileIdRef.current) === String(requestProfileId)) {
+          setTableData([]);
+          setTotalRecords(0);
+        }
         setIsTableLoading(false);
         Toast.error(t("Something went wrong"));
       } finally {
@@ -584,7 +737,24 @@ function ProductList() {
   };
 
   useEffect(() => {
+    activeProfileIdRef.current = profileId?.value;
     lastFetchParamsRef.current = "";
+    syncPollCountRef.current = 0;
+    if (syncPollTimerRef.current) {
+      clearTimeout(syncPollTimerRef.current);
+      syncPollTimerRef.current = null;
+    }
+    setTableData([]);
+    setTotalRecords(0);
+    setcurrentPage(1);
+    setIsRightSideBar(null);
+    setRightSideData(null);
+    return () => {
+      if (syncPollTimerRef.current) {
+        clearTimeout(syncPollTimerRef.current);
+        syncPollTimerRef.current = null;
+      }
+    };
   }, [profileId?.value]);
 
   // Debounced effect for range filters and search to avoid too many API calls
@@ -865,312 +1035,312 @@ function ProductList() {
           <SpAccountNotConnected feature={t("SP Products")} />
         ) : (
           <div className="data_content data_content_btn" style={{ width: "100%", marginTop: 0, border: "none", background: "transparent", boxShadow: "none" }}>
-          <div
-            id="product-list-filters"
-            className={`glass-sticky-header dash-filter-bar ${!isMobile ? "sticky-top" : ""}`}
-            style={{
-              display: "flex",
-              flexDirection: "row",
-              alignItems: "center",
-              flexWrap: "wrap",
-              columnGap: 12,
-              rowGap: 10,
-              padding: isMobile ? "10px 16px" : "10px 24px",
-              zIndex: 90,
-              top: 0,
-              marginLeft: 0,
-              marginRight: 0,
-              marginTop: "-10px",
-              marginBottom: "20px",
-            }}
-          >
-            {/* ROW 1: Filters */}
-            <div className="flex" style={{ gap: 12, width: isMobile ? "100%" : "auto" }}>
-              <div style={{ flex: isMobile ? 1 : "initial" }}>
-                <Select
-                  value={notify === "" || notify === undefined ? "__all_notify" : String(notify)}
-                  onValueChange={(val) => setNotify(val === "__all_notify" ? "" : val)}
-                >
-                  <SelectTrigger className="h-10 text-[13px] font-medium bg-white dark:bg-transparent border-slate-300 dark:border-slate-700 rounded-md shadow-sm w-full min-w-[160px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__all_notify">{t("All (Notify)")}</SelectItem>
-                    <SelectItem value="true">{t("Notify on Orders")}</SelectItem>
-                    <SelectItem value="false">{t("Don't Notify")}</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div style={{ flex: isMobile ? 1 : "initial" }}>
-                <Select
-                  value={status === "" || status === undefined ? "__all_status" : String(status)}
-                  onValueChange={(val) => setStatus(val === "__all_status" ? "" : val)}
-                >
-                  <SelectTrigger className="h-10 text-[13px] font-medium bg-white dark:bg-transparent border-slate-300 dark:border-slate-700 rounded-md shadow-sm w-full min-w-[140px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__all_status">{t("All Status")}</SelectItem>
-                    <SelectItem value="true">{t("Enabled")}</SelectItem>
-                    <SelectItem value="false">{t("Disabled")}</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-
-            {/* ROW 2: Additional Actions */}
-            <div className="flex" style={{ gap: 10, width: isMobile ? "100%" : "auto" }}>
-              <div style={{ flex: isMobile ? 1 : "initial" }}>
-                <Button
-                  variant="outline"
-                  onClick={() => setShowAdvanceFilters(!showAdvanceFilters)}
-                  className="h-10 bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 dark:bg-transparent dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 px-4 font-medium rounded-md shadow-sm w-full flex items-center justify-center gap-[6px]"
-                >
-                  {showAdvanceFilters ? <FilterX className="h-4 w-4" /> : <FilterIcon className="h-4 w-4" />}
-                  <span>{t("Filters")}</span>
-                </Button>
-              </div>
-            </div>
-          </div>
-
-          {showAdvanceFilters && (
             <div
-              className="advanced-filters-row flex flex-wrap items-center justify-between gap-3 mb-3"
-              style={{
-                padding: "12px 20px",
-                borderRadius: "12px",
-                background: "var(--glass-bg, rgba(255,255,255,0.85))",
-                border: "var(--glass-border, 1px solid rgba(203,213,225,0.3))",
-                backdropFilter: "blur(12px)",
-                boxShadow: "var(--glass-shadow, 0 2px 12px rgba(0,0,0,0.04))",
-              }}
-            >
-              <div className="flex items-center gap-3 flex-wrap">
-                {/* Price Range */}
-                <div className="flex items-center gap-2">
-                  <span style={{ fontSize: "11px", fontWeight: 600, letterSpacing: "0.06em", color: "var(--text-secondary)", textTransform: "uppercase" }}>{t("Price")}</span>
-                  <div className="pl-adv-input-wrap">
-                    <span className="pl-adv-input-prefix">{currencyCode || '$'}</span>
-                    <Input
-                      type="number"
-                      className="pl-adv-input h-8 border-0 shadow-none focus-visible:ring-0 px-0 bg-transparent"
-                      placeholder={t("Min")}
-                      value={minPrice}
-                      onChange={(e) => setMinPrice(e.target.value)}
-                    />
-                  </div>
-                  <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>—</span>
-                  <div className="pl-adv-input-wrap">
-                    <span className="pl-adv-input-prefix">{currencyCode || '$'}</span>
-                    <Input
-                      type="number"
-                      className="pl-adv-input h-8 border-0 shadow-none focus-visible:ring-0 px-0 bg-transparent"
-                      placeholder={t("Max")}
-                      value={maxPrice}
-                      onChange={(e) => setMaxPrice(e.target.value)}
-                    />
-                  </div>
-                </div>
-
-                <div className="vr hidden md:block" style={{ height: "22px", opacity: 0.2 }}></div>
-
-                {/* Listing Date */}
-                <div className="flex items-center gap-2">
-                  <span style={{ fontSize: "11px", fontWeight: 600, letterSpacing: "0.06em", color: "var(--text-secondary)", textTransform: "uppercase" }}>{t("Listing Date")}</span>
-                  <DateRangePicker
-                    className="w-full sm:w-[260px]"
-                    ranges={predefinedRanges}
-                    format="yyyy-MM-dd"
-                    placeholder={t("Select Date Range")}
-                    cleanable={true}
-                    value={startDate && endDate ? [new Date(startDate), new Date(endDate)] : null}
-                    onChange={(val) => {
-                      if (val && val.length === 2) {
-                        setStartDate(moment(val[0]).format("YYYY-MM-DD"));
-                        setEndDate(moment(val[1]).format("YYYY-MM-DD"));
-                      } else {
-                        setStartDate("");
-                        setEndDate("");
-                      }
-                    }}
-                    placement="bottomEnd"
-                  />
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                {/* Sort */}
-                <span style={{ fontSize: "11px", fontWeight: 600, letterSpacing: "0.06em", color: "var(--text-secondary)", textTransform: "uppercase" }}>{t("SortBy")}</span>
-                <Select
-                  value={advancedSort || ""}
-                  onValueChange={(val) => setAdvancedSort(val === "__default" ? "" : val)}
-                >
-                  <SelectTrigger className="h-[36px] min-w-[160px] text-[13px] font-medium bg-white dark:bg-[#1e293b] border-slate-200 dark:border-slate-700 rounded-lg shadow-sm">
-                    <SelectValue placeholder={t("Select")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__default">{t("Standard")}</SelectItem>
-                    <SelectItem value="bestSellers">{t("Top Selling (Total Orders)")}</SelectItem>
-                    <SelectItem value="newestArrivals">{t("Newest Arrivals")}</SelectItem>
-                    <SelectItem value="highestDiscount">{t("Highest Discount")}</SelectItem>
-                    <SelectItem value="stockLowToHigh">{t("Stock: Low to High")}</SelectItem>
-                    <SelectItem value="stockHighToLow">{t("Stock: High to Low")}</SelectItem>
-                  </SelectContent>
-                </Select>
-
-                <div style={{ width: "1px", height: "22px", background: "var(--glass-border-color, rgba(0,0,0,0.1))" }}></div>
-
-                {/* Clear All */}
-                <Button
-                  variant="outline"
-                  className="btn flex items-center gap-1 hover:bg-red-500/10"
-                  style={{ height: "36px", borderRadius: "8px", border: "1px solid rgba(239,68,68,0.5)", background: "transparent", color: "#ef4444", fontSize: "13px", fontWeight: "600", padding: "0 14px", transition: "all 0.2s" }}
-                  onClick={() => {
-                    setMinPrice(""); setMaxPrice("");
-                    setStartDate(""); setEndDate(""); setAdvancedSort(""); setSearch("");
-                    setDebouncedSearch("");
-                    setStatus(""); setNotify(""); setShowFavoritesOnly(false);
-                    setcurrentPage(1);
-                    ApiListing(1, rowsPerPage, "", undefined, undefined, true);
-                  }}
-                >
-                  <FilterX className="h-4 w-4" />
-                  {t("ClearAll")}
-                </Button>
-              </div>
-            </div>
-          )}
-          <div className="glass-grid-container overflow-hidden">
-            <div
-              className="data_model_btn camapgin_btn"
+              id="product-list-filters"
+              className={`glass-sticky-header dash-filter-bar ${!isMobile ? "sticky-top" : ""}`}
               style={{
                 display: "flex",
                 flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "flex-start",
                 flexWrap: "wrap",
-                overflowX: "auto",
-                gap: 10,
-                padding: isMobile ? "10px 14px" : "12px 24px",
+                columnGap: 12,
+                rowGap: 10,
+                padding: isMobile ? "10px 16px" : "10px 24px",
+                zIndex: 90,
+                top: 0,
+                marginLeft: 0,
+                marginRight: 0,
+                marginTop: "-10px",
+                marginBottom: "20px",
               }}
             >
-              <div style={{ flex: "0 0 auto" }}>
-                <h5 className="m-0 font-bold whitespace-nowrap">{t("productList")}</h5>
-              </div>
-
-              {/* Right-aligned filters group */}
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginLeft: "auto", justifyContent: "flex-end", flex: "1 1 auto", width: isNarrow ? "100%" : undefined }}>
-                {/* Favourites Toggle */}
-                <Button
-                  id="product-list-favorites"
-                  variant="outline"
-                  onClick={() => setShowFavoritesOnly(!showFavoritesOnly)}
-                  className="customize-button h-[36px] !bg-white !border !border-slate-300 !text-slate-700 hover:!bg-slate-50 dark:!bg-transparent dark:!border-slate-700 dark:!text-slate-300 dark:hover:!bg-slate-800 px-4 font-medium rounded-md shadow-sm flex items-center justify-center gap-1.5"
-                  style={{ flexGrow: isMobile ? 1 : 0 }}
-                >
-                  {showFavoritesOnly ? <Star className="h-4 w-4 text-amber-500 fill-amber-500" /> : <Star className="h-4 w-4" />}
-                  {t("Favourites")}
-                </Button>
-
-                {/* Search */}
-                <div id="product-list-search" className="search_option m-0 flex items-center" style={{ position: "relative", flex: "1 1 auto", minWidth: 200, maxWidth: isNarrow ? "100%" : 320, width: isNarrow ? "100%" : undefined, height: "36px" }}>
-                  <Input
-                    type="text"
-                    placeholder={t("searchHere")}
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        setDebouncedSearch(search);
-                        setcurrentPage(1);
-                        ApiListing(1, rowsPerPage, search, undefined, undefined, true);
-                      }
-                    }}
-                    className="flex-grow w-full h-[36px] border-0 focus-visible:ring-0 focus-visible:ring-offset-0 bg-transparent shadow-none px-0"
-                    style={{ paddingRight: search ? "30px" : "10px" }}
-                  />
-                  {search && (
-                    <MdOutlineClose
-                      onClick={() => {
-                        setSearch("");
-                        setDebouncedSearch("");
-                        setcurrentPage(1);
-                        ApiListing(1, rowsPerPage, "", undefined, undefined, true);
-                      }}
-                      style={{
-                        position: "absolute",
-                        right: "10px",
-                        cursor: "pointer",
-                        color: "var(--text-secondary)",
-                        fontSize: "18px",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        opacity: 0.7,
-                        transition: "opacity 0.2s"
-                      }}
-                      onMouseEnter={(e) => e.target.style.opacity = 1}
-                      onMouseLeave={(e) => e.target.style.opacity = 0.7}
-                    />
-                  )}
+              {/* ROW 1: Filters */}
+              <div className="flex" style={{ gap: 12, width: isMobile ? "100%" : "auto" }}>
+                <div style={{ flex: isMobile ? 1 : "initial" }}>
+                  <Select
+                    value={notify === "" || notify === undefined ? "__all_notify" : String(notify)}
+                    onValueChange={(val) => setNotify(val === "__all_notify" ? "" : val)}
+                  >
+                    <SelectTrigger className="h-10 text-[13px] font-medium bg-white dark:bg-transparent border-slate-300 dark:border-slate-700 rounded-md shadow-sm w-full min-w-[160px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__all_notify">{t("All (Notify)")}</SelectItem>
+                      <SelectItem value="true">{t("Notify on Purchases")}</SelectItem>
+                      <SelectItem value="false">{t("Don't Notify")}</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </div>
 
-                {/* Bulk Price Upload */}
-                {PermissionCheck(SYSTEM_PAGES.PRODUCT_LIST, PAGE_ACTIONS.UPDATE) && (
-                  <Button
-                    id="product-list-bulk-price-upload"
-                    onClick={() => setShowBulkPriceModal(true)}
-                    className="customize-button clicked m-0 gap-0 btn-campaign-primary"
-                    style={{ flexGrow: isMobile ? 1 : 0, whiteSpace: "nowrap" }}
+                <div style={{ flex: isMobile ? 1 : "initial" }}>
+                  <Select
+                    value={status === "" || status === undefined ? "__all_status" : String(status)}
+                    onValueChange={(val) => setStatus(val === "__all_status" ? "" : val)}
                   >
-                    <Upload style={{ fontSize: 16, marginRight: 4 }} className="h-4 w-4" />
-                    {t("Bulk Price Update")}
-                  </Button>
-                )}
+                    <SelectTrigger className="h-10 text-[13px] font-medium bg-white dark:bg-transparent border-slate-300 dark:border-slate-700 rounded-md shadow-sm w-full min-w-[140px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__all_status">{t("All Status")}</SelectItem>
+                      <SelectItem value="true">{t("Enabled")}</SelectItem>
+                      <SelectItem value="false">{t("Disabled")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
 
-                {/* Add Product */}
-                {PermissionCheck(SYSTEM_PAGES.PRODUCT_LIST, PAGE_ACTIONS.CREATE) && (
+              {/* ROW 2: Additional Actions */}
+              <div className="flex" style={{ gap: 10, width: isMobile ? "100%" : "auto" }}>
+                <div style={{ flex: isMobile ? 1 : "initial" }}>
                   <Button
-                    id="product-list-add-product"
-                    onClick={() => setShowProductTypeModal(true)}
-                    className="customize-button clicked m-0 gap-0 btn-campaign-primary"
-                    style={{ flexGrow: isMobile ? 1 : 0, whiteSpace: "nowrap" }}
+                    variant="outline"
+                    onClick={() => setShowAdvanceFilters(!showAdvanceFilters)}
+                    className="h-10 bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 dark:bg-transparent dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 px-4 font-medium rounded-md shadow-sm w-full flex items-center justify-center gap-[6px]"
                   >
-                    <Plus style={{ fontSize: 16, marginRight: 4 }} className="h-4 w-4" />
-                    {t("addProduct")}
+                    {showAdvanceFilters ? <FilterX className="h-4 w-4" /> : <FilterIcon className="h-4 w-4" />}
+                    <span>{t("Filters")}</span>
                   </Button>
-                )}
+                </div>
               </div>
             </div>
 
-            {PermissionCheck(SYSTEM_PAGES.PRODUCT_LIST, PAGE_ACTIONS.VIEW_ONLY) && (
-              <div id="product-list-main-table" className="data_table position-relative w-full max-w-full">
-                <AgTable
-                  ref={gridRef}
-                  tableId="productList-main-table"
-                  height={"70vh"}
-                  rowHeight={120}
-                  loading={!isFilterReady || isTableLoading}
-                  onRefresh={() => ApiListing(currentPage, rowsPerPage, undefined, undefined, undefined, true)}
-                  rowData={tableData}
-                  columnDefs={columns}
-                  totalRecords={totalRecords ?? 0}
-                  perPage={rowsPerPage}
-                  currentPage={currentPage}
-                  onPageChange={handlePageChange}
-                  onPerPageChange={handlePerRowsChange}
-                  onSortChanged={handleSortChanged}
-                  suppressRowTransform={true}
-                  paginationOptions={paginationRowsPerPageOptions}
-                  isCustomSaveColumns={true}
-                  customSaveColumnName={"Product List"}
-                  handleSaveColumns={undefined}
-                />
+            {showAdvanceFilters && (
+              <div
+                className="advanced-filters-row flex flex-wrap items-center justify-between gap-3 mb-3"
+                style={{
+                  padding: "12px 20px",
+                  borderRadius: "12px",
+                  background: "var(--glass-bg, rgba(255,255,255,0.85))",
+                  border: "var(--glass-border, 1px solid rgba(203,213,225,0.3))",
+                  backdropFilter: "blur(12px)",
+                  boxShadow: "var(--glass-shadow, 0 2px 12px rgba(0,0,0,0.04))",
+                }}
+              >
+                <div className="flex items-center gap-3 flex-wrap">
+                  {/* Price Range */}
+                  <div className="flex items-center gap-2">
+                    <span style={{ fontSize: "11px", fontWeight: 600, letterSpacing: "0.06em", color: "var(--text-secondary)", textTransform: "uppercase" }}>{t("Price")}</span>
+                    <div className="pl-adv-input-wrap">
+                      <span className="pl-adv-input-prefix">{currencyCode || '$'}</span>
+                      <Input
+                        type="number"
+                        className="pl-adv-input h-8 border-0 shadow-none focus-visible:ring-0 px-0 bg-transparent"
+                        placeholder={t("Min")}
+                        value={minPrice}
+                        onChange={(e) => setMinPrice(e.target.value)}
+                      />
+                    </div>
+                    <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>—</span>
+                    <div className="pl-adv-input-wrap">
+                      <span className="pl-adv-input-prefix">{currencyCode || '$'}</span>
+                      <Input
+                        type="number"
+                        className="pl-adv-input h-8 border-0 shadow-none focus-visible:ring-0 px-0 bg-transparent"
+                        placeholder={t("Max")}
+                        value={maxPrice}
+                        onChange={(e) => setMaxPrice(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="vr hidden md:block" style={{ height: "22px", opacity: 0.2 }}></div>
+
+                  {/* Listing Date */}
+                  <div className="flex items-center gap-2">
+                    <span style={{ fontSize: "11px", fontWeight: 600, letterSpacing: "0.06em", color: "var(--text-secondary)", textTransform: "uppercase" }}>{t("Listing Date")}</span>
+                    <DateRangePicker
+                      className="w-full sm:w-[260px]"
+                      ranges={predefinedRanges}
+                      format="yyyy-MM-dd"
+                      placeholder={t("Select Date Range")}
+                      cleanable={true}
+                      value={startDate && endDate ? [new Date(startDate), new Date(endDate)] : null}
+                      onChange={(val) => {
+                        if (val && val.length === 2) {
+                          setStartDate(moment(val[0]).format("YYYY-MM-DD"));
+                          setEndDate(moment(val[1]).format("YYYY-MM-DD"));
+                        } else {
+                          setStartDate("");
+                          setEndDate("");
+                        }
+                      }}
+                      placement="bottomEnd"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {/* Sort */}
+                  <span style={{ fontSize: "11px", fontWeight: 600, letterSpacing: "0.06em", color: "var(--text-secondary)", textTransform: "uppercase" }}>{t("SortBy")}</span>
+                  <Select
+                    value={advancedSort || ""}
+                    onValueChange={(val) => setAdvancedSort(val === "__default" ? "" : val)}
+                  >
+                    <SelectTrigger className="h-[36px] min-w-[160px] text-[13px] font-medium bg-white dark:bg-[#1e293b] border-slate-200 dark:border-slate-700 rounded-lg shadow-sm">
+                      <SelectValue placeholder={t("Select")} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__default">{t("Standard")}</SelectItem>
+                      <SelectItem value="bestSellers">{t("Top Selling (Total Purchases)")}</SelectItem>
+                      <SelectItem value="newestArrivals">{t("Newest Arrivals")}</SelectItem>
+                      <SelectItem value="highestDiscount">{t("Highest Discount")}</SelectItem>
+                      <SelectItem value="stockLowToHigh">{t("Stock: Low to High")}</SelectItem>
+                      <SelectItem value="stockHighToLow">{t("Stock: High to Low")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+
+                  <div style={{ width: "1px", height: "22px", background: "var(--glass-border-color, rgba(0,0,0,0.1))" }}></div>
+
+                  {/* Clear All */}
+                  <Button
+                    variant="outline"
+                    className="btn flex items-center gap-1 hover:bg-red-500/10"
+                    style={{ height: "36px", borderRadius: "8px", border: "1px solid rgba(239,68,68,0.5)", background: "transparent", color: "#ef4444", fontSize: "13px", fontWeight: "600", padding: "0 14px", transition: "all 0.2s" }}
+                    onClick={() => {
+                      setMinPrice(""); setMaxPrice("");
+                      setStartDate(""); setEndDate(""); setAdvancedSort(""); setSearch("");
+                      setDebouncedSearch("");
+                      setStatus(""); setNotify(""); setShowFavoritesOnly(false);
+                      setcurrentPage(1);
+                      ApiListing(1, rowsPerPage, "", undefined, undefined, true);
+                    }}
+                  >
+                    <FilterX className="h-4 w-4" />
+                    {t("ClearAll")}
+                  </Button>
+                </div>
               </div>
             )}
+            <div className="glass-grid-container overflow-hidden">
+              <div
+                className="data_model_btn camapgin_btn"
+                style={{
+                  display: "flex",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "flex-start",
+                  flexWrap: "wrap",
+                  overflowX: "auto",
+                  gap: 10,
+                  padding: isMobile ? "10px 14px" : "12px 24px",
+                }}
+              >
+                <div style={{ flex: "0 0 auto" }}>
+                  <h5 className="m-0 font-bold whitespace-nowrap">{t("productList")}</h5>
+                </div>
+
+                {/* Right-aligned filters group */}
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginLeft: "auto", justifyContent: "flex-end", flex: "1 1 auto", width: isNarrow ? "100%" : undefined }}>
+                  {/* Favourites Toggle */}
+                  <Button
+                    id="product-list-favorites"
+                    variant="outline"
+                    onClick={() => setShowFavoritesOnly(!showFavoritesOnly)}
+                    className="customize-button h-[36px] !bg-white !border !border-slate-300 !text-slate-700 hover:!bg-slate-50 dark:!bg-transparent dark:!border-slate-700 dark:!text-slate-300 dark:hover:!bg-slate-800 px-4 font-medium rounded-md shadow-sm flex items-center justify-center gap-1.5"
+                    style={{ flexGrow: isMobile ? 1 : 0 }}
+                  >
+                    {showFavoritesOnly ? <Star className="h-4 w-4 text-amber-500 fill-amber-500" /> : <Star className="h-4 w-4" />}
+                    {t("Favourites")}
+                  </Button>
+
+                  {/* Search */}
+                  <div id="product-list-search" className="search_option m-0 flex items-center" style={{ position: "relative", flex: "1 1 auto", minWidth: 200, maxWidth: isNarrow ? "100%" : 320, width: isNarrow ? "100%" : undefined, height: "36px" }}>
+                    <Input
+                      type="text"
+                      placeholder={t("searchHere")}
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          setDebouncedSearch(search);
+                          setcurrentPage(1);
+                          ApiListing(1, rowsPerPage, search, undefined, undefined, true);
+                        }
+                      }}
+                      className="flex-grow w-full h-[36px] border-0 focus-visible:ring-0 focus-visible:ring-offset-0 bg-transparent shadow-none px-0"
+                      style={{ paddingRight: search ? "30px" : "10px" }}
+                    />
+                    {search && (
+                      <MdOutlineClose
+                        onClick={() => {
+                          setSearch("");
+                          setDebouncedSearch("");
+                          setcurrentPage(1);
+                          ApiListing(1, rowsPerPage, "", undefined, undefined, true);
+                        }}
+                        style={{
+                          position: "absolute",
+                          right: "10px",
+                          cursor: "pointer",
+                          color: "var(--text-secondary)",
+                          fontSize: "18px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          opacity: 0.7,
+                          transition: "opacity 0.2s"
+                        }}
+                        onMouseEnter={(e) => e.target.style.opacity = 1}
+                        onMouseLeave={(e) => e.target.style.opacity = 0.7}
+                      />
+                    )}
+                  </div>
+
+                  {/* Bulk Price Upload (Seller only) */}
+                  {!isVendorProfile && PermissionCheck(SYSTEM_PAGES.PRODUCT_LIST, PAGE_ACTIONS.UPDATE) && (
+                    <Button
+                      id="product-list-bulk-price-upload"
+                      onClick={() => setShowBulkPriceModal(true)}
+                      className="customize-button clicked m-0 gap-0 btn-campaign-primary"
+                      style={{ flexGrow: isMobile ? 1 : 0, whiteSpace: "nowrap" }}
+                    >
+                      <Upload style={{ fontSize: 16, marginRight: 4 }} className="h-4 w-4" />
+                      {t("Bulk Price Update")}
+                    </Button>
+                  )}
+
+                  {/* Add Product (Seller & Vendor) */}
+                  {PermissionCheck(SYSTEM_PAGES.PRODUCT_LIST, PAGE_ACTIONS.CREATE) && (
+                    <Button
+                      id="product-list-add-product"
+                      onClick={() => setShowProductTypeModal(true)}
+                      className="customize-button clicked m-0 gap-0 btn-campaign-primary"
+                      style={{ flexGrow: isMobile ? 1 : 0, whiteSpace: "nowrap" }}
+                    >
+                      <Plus style={{ fontSize: 16, marginRight: 4 }} className="h-4 w-4" />
+                      {t("addProduct")}
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {PermissionCheck(SYSTEM_PAGES.PRODUCT_LIST, PAGE_ACTIONS.VIEW_ONLY) && (
+                <div id="product-list-main-table" className="data_table position-relative w-full max-w-full">
+                  <AgTable
+                    ref={gridRef}
+                    tableId="productList-main-table"
+                    height={"70vh"}
+                    rowHeight={120}
+                    loading={!isFilterReady || isTableLoading}
+                    onRefresh={() => ApiListing(currentPage, rowsPerPage, undefined, undefined, undefined, true)}
+                    rowData={tableData}
+                    columnDefs={columns}
+                    totalRecords={totalRecords ?? 0}
+                    perPage={rowsPerPage}
+                    currentPage={currentPage}
+                    onPageChange={handlePageChange}
+                    onPerPageChange={handlePerRowsChange}
+                    onSortChanged={handleSortChanged}
+                    suppressRowTransform={true}
+                    paginationOptions={paginationRowsPerPageOptions}
+                    isCustomSaveColumns={true}
+                    customSaveColumnName={"Product List"}
+                    handleSaveColumns={undefined}
+                  />
+                </div>
+              )}
+            </div>
           </div>
-        </div>
         )}
         <Sheet open={Boolean(isRightSideBar)} onOpenChange={(open) => { if (!open) setIsRightSideBar(null); }}>
           <SheetContent hideCloseButton={true} className="w-full sm:max-w-[450px] p-0 h-full border-l border-slate-200 dark:border-slate-850 shadow-2xl bg-[#f8fafc] dark:bg-slate-950 flex flex-col">
@@ -1225,9 +1395,14 @@ function ProductList() {
                         </span>
                       </div>
                       <div className="bg-white dark:bg-slate-900/30 p-3 rounded-xl border border-slate-200 dark:border-white/5">
-                        <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400 block mb-0.5">{t("SKU")}</span>
-                        <span className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate block" title={rightSideData?.sku}>
-                          {rightSideData?.sku || "-"}
+                        <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400 block mb-0.5">
+                          {isVendorProfile ? t("Brand Code") : t("SKU")}
+                        </span>
+                        <span
+                          className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate block"
+                          title={isVendorProfile ? rightSideData?.vendorDetails?.brandCode : rightSideData?.sku}
+                        >
+                          {isVendorProfile ? (rightSideData?.vendorDetails?.brandCode || "-") : (rightSideData?.sku || "-")}
                         </span>
                       </div>
                       <div className="col-span-2 bg-white dark:bg-slate-900/30 p-3 rounded-xl border border-slate-200 dark:border-white/5">
@@ -1236,6 +1411,49 @@ function ProductList() {
                           {rightSideData?.productType || "-"}
                         </span>
                       </div>
+                      {(() => {
+                        const classList =
+                          Array.isArray(rightSideData?.classificationRanks) && rightSideData.classificationRanks.length
+                            ? rightSideData.classificationRanks.filter((item) => item?.rank)
+                            : rightSideData?.classificationRank
+                              ? [{ rank: rightSideData.classificationRank, title: rightSideData.classificationTitle, link: rightSideData.classificationLink }]
+                              : [];
+                        const groupList =
+                          Array.isArray(rightSideData?.displayGroupRanksList) && rightSideData.displayGroupRanksList.length
+                            ? rightSideData.displayGroupRanksList.filter((item) => item?.rank)
+                            : (rightSideData?.displayGroupRank || rightSideData?.displayGroupRanks)
+                              ? [{ rank: rightSideData.displayGroupRank || rightSideData.displayGroupRanks, title: rightSideData.displayGroupTitle, link: rightSideData.displayGroupLink }]
+                              : [];
+                        const allRanks = [...classList, ...groupList];
+                        if (!allRanks.length) return null;
+                        return (
+                          <div className="col-span-2 bg-white dark:bg-slate-900/30 p-3 rounded-xl border border-slate-200 dark:border-white/5">
+                            <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400 block mb-1">{t("Best Seller Rank")}</span>
+                            <div className="flex flex-col gap-1">
+                              {allRanks.map((item, idx) => (
+                                <div key={`${item.rank}-${item.title || idx}`} className="flex flex-wrap items-center gap-1 text-xs">
+                                  <span className="font-bold text-slate-800 dark:text-slate-200">
+                                    #{CurrencyFormat(item.rank)}
+                                  </span>
+                                  {item.title && (
+                                    <span className="text-slate-500">in {item.title}</span>
+                                  )}
+                                  {item.link && (
+                                    <a
+                                      href={item.link}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="text-blue-600 dark:text-blue-400 underline font-medium ml-1"
+                                    >
+                                      View Rank ↗
+                                    </a>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {/* Settings Control Block */}
@@ -1373,6 +1591,61 @@ function ProductList() {
           onPublishBatchJob={PublishBatchAPlusContent}
           onRegenerateReview={(product) => setAPlusModal({ open: true, mode: "create", product })}
         />
+
+        <Dialog open={Boolean(deleteTarget)} onOpenChange={(open) => !open && !isDeletingProduct && setDeleteTarget(null)}>
+          <DialogContent className="max-w-[420px] bg-white dark:bg-[#0f172a] border-slate-200 dark:border-white/10">
+            <DialogHeader>
+              <DialogTitle className="text-slate-900 dark:text-white">{t("Delete Listing")}</DialogTitle>
+            </DialogHeader>
+            <div className="text-sm text-slate-600 dark:text-slate-300 py-2">
+              {t("Are you sure you want to delete this listing from Amazon?")}
+              <div className="mt-2 font-semibold text-slate-800 dark:text-slate-100 break-words">
+                {deleteTarget?.itemName || deleteTarget?.asin}
+              </div>
+              <div className="text-xs text-slate-500 mt-1">
+                ASIN: {deleteTarget?.asin || "-"} {deleteTarget?.sku ? `| SKU: ${deleteTarget.sku}` : ""}
+              </div>
+            </div>
+            <DialogFooter className="gap-2">
+              <Button
+                variant="outline"
+                disabled={isDeletingProduct}
+                onClick={() => setDeleteTarget(null)}
+              >
+                {t("Cancel")}
+              </Button>
+              <Button
+                variant="destructive"
+                disabled={isDeletingProduct}
+                onClick={async () => {
+                  if (!deleteTarget || isDeletingProduct) return;
+                  setIsDeletingProduct(true);
+                  try {
+                    const res = await ApiDeleteProduct({
+                      profileId: profileId?.value,
+                      productId: deleteTarget?._id,
+                      sku: deleteTarget?.sku,
+                      asin: deleteTarget?.asin,
+                    });
+                    if (res?.isSuccess) {
+                      Toast.success(res?.message || t("Listing deleted successfully"));
+                      setDeleteTarget(null);
+                      ApiListing(currentPage, rowsPerPage, search, undefined, undefined, true);
+                    } else {
+                      Toast.error(res?.message || t("Failed to delete listing"));
+                    }
+                  } catch (err) {
+                    Toast.error(t("Something went wrong"));
+                  } finally {
+                    setIsDeletingProduct(false);
+                  }
+                }}
+              >
+                {isDeletingProduct ? t("Deleting...") : t("Delete")}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </div>
     </div>
   );

@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { getCurrentProfileType } from "../../../helper/permission/PermissionCheck";
 import { Receipt, Wallet } from "lucide-react";
 import Reconciliation from "./reconciliation/Reconciliation";
 import Reimbursement from "./reimbursement/Reimbursement";
@@ -7,6 +8,7 @@ import { Button } from "../../../components/ui/button";
 
 function ReconciliationReimbursement() {
     const { t } = useTranslation();
+    const isVendor = getCurrentProfileType() === "vendor";
     const [activeTab, setActiveTab] = useState(0);
     const [hoveredIndex, setHoveredIndex] = useState(null);
     const [isDark, setIsDark] = useState(document.documentElement.getAttribute("data-theme") === "dark");
@@ -20,17 +22,19 @@ function ReconciliationReimbursement() {
 
     const TABS = [
         {
-            label: "Reconciliation",
+            label: isVendor ? "PO Shortage Reconciliation" : "Reconciliation",
             icon: <Receipt className="h-4 w-4" />,
-            description:
-                "Track shipment mismatches, missing units, damaged inventory and Amazon reconciliation reports.",
+            description: isVendor
+                ? "Compare ordered/shipped PO quantities against Amazon Net Received quantities to highlight receiving shortages."
+                : "Track shipment mismatches, missing units, damaged inventory and Amazon reconciliation reports.",
             component: <Reconciliation isDark={isDark} />,
         },
         {
-            label: "Reimbursement",
+            label: isVendor ? "Deductions & Remittance" : "Reimbursement",
             icon: <Wallet className="h-4 w-4" />,
-            description:
-                "Monitor reimbursement claims, recovered amounts and pending recovery opportunities.",
+            description: isVendor
+                ? "Track Vendor invoice deductions, chargebacks, and remittance claims. (Seller FBA lost/damaged & inbound claims are not available for Vendor.)"
+                : "Monitor reimbursement claims, recovered amounts and pending recovery opportunities.",
             component: <Reimbursement isDark={isDark} />,
         },
     ];

@@ -2,10 +2,14 @@ const { QueueEvents } = require("bullmq");
 const os = require("os");
 const { QUEUES } = require("../queues/queueNames");
 const { getEventsConnection, getBullMQPrefix } = require("../config/bullmq.config");
+const { cron_logs } = require("../../winston/cronAutomation/logger");
 
 let rulesEvents = null;
 let syncEvents = null;
 let spApiEvents = null;
+let snapshotEvents = null;
+let outOfStockAdsEvents = null;
+let fcInventoryLedgerEvents = null;
 let eventsConnection = null;
 
 function setupQueueEventListeners(eventsInstance, queueName) {
@@ -22,11 +26,17 @@ function setupQueueEventListeners(eventsInstance, queueName) {
   });
 
   eventsInstance.on("failed", ({ jobId, failedReason, prev }) => {
-    console.error(`[QueueEvents][${queueName}] Job failed: ${jobId}, reason: ${failedReason}`);
+    cron_logs({
+      message: `[QueueEvents][${queueName}] Job failed: ${jobId}, reason: ${failedReason} (prev: ${prev})`,
+      log_type: "error",
+    });
   });
 
   eventsInstance.on("stalled", ({ jobId }) => {
-    console.warn(`[QueueEvents][${queueName}] Job stalled: ${jobId}`);
+    cron_logs({
+      message: `[QueueEvents][${queueName}] Job stalled: ${jobId} (Lock expired or worker lost; BullMQ will re-queue)`,
+      log_type: "warn",
+    });
   });
 
   eventsInstance.on("progress", ({ jobId, data }) => {
@@ -34,13 +44,16 @@ function setupQueueEventListeners(eventsInstance, queueName) {
   });
 
   eventsInstance.on("error", (err) => {
-    console.error(`[QueueEvents][${queueName}] Error:`, err);
+    cron_logs({
+      message: `[QueueEvents][${queueName}] Queue error: ${err?.stack || err?.message || err}`,
+      log_type: "error",
+    });
   });
 }
 
 function startQueueEventsObserver() {
-  if (rulesEvents && syncEvents && spApiEvents) {
-    return { rulesEvents, syncEvents, spApiEvents };
+  if (rulesEvents && syncEvents && spApiEvents && snapshotEvents && outOfStockAdsEvents && fcInventoryLedgerEvents) {
+    return { rulesEvents, syncEvents, spApiEvents, snapshotEvents, outOfStockAdsEvents, fcInventoryLedgerEvents };
   }
 
   eventsConnection = getEventsConnection();
@@ -59,14 +72,29 @@ function startQueueEventsObserver() {
     connection: eventsConnection,
     prefix: getBullMQPrefix(),
   });
+  snapshotEvents = new QueueEvents(QUEUES.ASIN_SNAPSHOT, {
+    connection: eventsConnection,
+    prefix: getBullMQPrefix(),
+  });
+  outOfStockAdsEvents = new QueueEvents(QUEUES.OUT_OF_STOCK_ADS, {
+    connection: eventsConnection,
+    prefix: getBullMQPrefix(),
+  });
+  fcInventoryLedgerEvents = new QueueEvents(QUEUES.FC_INVENTORY_LEDGER, {
+    connection: eventsConnection,
+    prefix: getBullMQPrefix(),
+  });
 
   setupQueueEventListeners(rulesEvents, QUEUES.RULES);
   setupQueueEventListeners(syncEvents, QUEUES.HOURLY_SYNC);
   setupQueueEventListeners(spApiEvents, QUEUES.SP_API);
+  setupQueueEventListeners(snapshotEvents, QUEUES.ASIN_SNAPSHOT);
+  setupQueueEventListeners(outOfStockAdsEvents, QUEUES.OUT_OF_STOCK_ADS);
+  setupQueueEventListeners(fcInventoryLedgerEvents, QUEUES.FC_INVENTORY_LEDGER);
 
   console.log(`[QueueEvents] Started observer on ${os.hostname()} (pid: ${process.pid})`);
 
-  return { rulesEvents, syncEvents, spApiEvents };
+  return { rulesEvents, syncEvents, spApiEvents, snapshotEvents, outOfStockAdsEvents, fcInventoryLedgerEvents };
 }
 
 async function closeQueueEventsObserver() {
@@ -82,6 +110,18 @@ async function closeQueueEventsObserver() {
   if (spApiEvents) {
     promises.push(spApiEvents.close());
     spApiEvents = null;
+  }
+  if (snapshotEvents) {
+    promises.push(snapshotEvents.close());
+    snapshotEvents = null;
+  }
+  if (outOfStockAdsEvents) {
+    promises.push(outOfStockAdsEvents.close());
+    outOfStockAdsEvents = null;
+  }
+  if (fcInventoryLedgerEvents) {
+    promises.push(fcInventoryLedgerEvents.close());
+    fcInventoryLedgerEvents = null;
   }
   await Promise.allSettled(promises);
 

@@ -9,7 +9,7 @@ export const fbaPlanningTourConfig = {
     steps: [
         { target: "#fba-date-picker", icon: Calendar, title: "Date Filter", content: "Filter your FBA planning data by a specific date range.", blockTargetInteraction: true },
         { target: "#fba-search", icon: MagnifyingGlass, title: "Search Products", content: "Quickly locate products by SKU or ASIN.", blockTargetInteraction: true },
-        { target: "#fba-cards", icon: Cards, title: "Summary Cards", content: "Get an overview of your total restocking needs, FBA stock, and inbound shipments.", blockTargetInteraction: true },
+        { target: "#fba-cards", icon: Cards, title: "Summary Cards", content: "Get an overview of your total restocking needs, FBA stock, and inbound shipments.", vendorContent: "Get an overview of your Vendor restocking needs, Sellable On-Hand stock, and PO-based FC allocation.", blockTargetInteraction: true },
         { target: "#fba-sales-trend-chart", icon: ChartBar, title: "Sales Trend", content: "Visualize your sales trend to understand your daily units sold.", blockTargetInteraction: true },
         { target: "#fba-inventory-forecast-chart", icon: ChartBar, title: "Inventory Forecast", content: "View projected stock levels to prevent stockouts.", blockTargetInteraction: true },
         { target: "#status-dropdown", icon: CheckCircle, title: "Status Filter", content: "Filter products by their current status (e.g. URGENT, HEALTHY).", blockTargetInteraction: true },

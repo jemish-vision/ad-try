@@ -1,5 +1,5 @@
+import { switchTheme } from "../../../helper/theme/switchTheme";
 import React, { useEffect, useState, forwardRef } from "react";
-import { flushSync } from "react-dom";
 import logo from "../../../common/logo/logo.png";
 import fullLogo from "../../../common/logo/full-logo.png";
 import fullLogoDark from "../../../common/logo/full-logo-dark.png";
@@ -51,7 +51,8 @@ import ChatbotWidget from "../../../helper/chatbot/ChatbotWidget";
 import { ApiGetTotalRecommendationCount } from "../../../api-wrapper/recommendation/ApiRecommendation";
 import { useTour } from "../../../tour";
 import { PAGE_ACTIONS, ROLES, SYSTEM_PAGES } from "src/common/constants";
-import { PermissionCheck } from "src/helper/permission/PermissionCheck";
+import { PermissionCheck, getCurrentProfileType, isPageAllowedForUserType } from "src/helper/permission/PermissionCheck";
+import { SHORTCUTS_BY_PATH } from "../../../utility/shortcuts/shortcutRegistry";
 
 function Sidebar({ open, setOpen }) {
   const { t } = useTranslation();
@@ -61,7 +62,7 @@ function Sidebar({ open, setOpen }) {
   const [collapsedMenus, setCollapsedMenus] = useState({});
 
 
-  const { profileId, selectedAdType, refreshSideBar } = useContext(ProfileContext)
+  const { profileId, selectedAdType, refreshSideBar, recommendationBadge, setRecommendationBadge } = useContext(ProfileContext)
 
   const [activeCategory, setActiveCategory] = useState("optimize");
   const [showSubPanel, setShowSubPanel] = useState(() => window.innerWidth >= 1024);
@@ -78,7 +79,7 @@ function Sidebar({ open, setOpen }) {
       name: "Operations",
       icon: <Package size={22} weight="regular" />,
       items: [
-        "Profit Analysis", "Orders", "Order Report", "Product List", "Product Ads", "Product Performance", "Promotions", "Coupons", "Deals",
+        "Profit Analysis", "Orders", "Order Report", "Product List", "Product Ads", "Product Performance", "Competitor Comparison", "Promotions", "Coupons", "Deals",
         "Inventory", "Warehouse Inventory", "Warehouse Details", "FBA Planning", "MFN to FBA", "Reconciliation & Reimbursement", "Returns & Refunds"
       ]
     },
@@ -100,53 +101,7 @@ function Sidebar({ open, setOpen }) {
   };
 
   const [theme, setTheme] = useState(getActiveTheme());
-  const toggleTheme = (e) => {
-    const nextTheme = theme === "light" ? "dark" : "light";
-
-    const x = e && e.clientX !== undefined ? `${e.clientX}px` : "50%";
-    const y = e && e.clientY !== undefined ? `${e.clientY}px` : "50%";
-    document.documentElement.style.setProperty("--vt-x", x);
-    document.documentElement.style.setProperty("--vt-y", y);
-
-    // Amazon Ads click ripple & spark effect
-    const origin = document.createElement("div");
-    origin.className = "ad-click-origin";
-    origin.style.setProperty("--vt-x", x);
-    origin.style.setProperty("--vt-y", y);
-
-    for (let i = 0; i < 3; i++) {
-      const ring = document.createElement("div");
-      ring.className = "ad-click-ring";
-      origin.appendChild(ring);
-    }
-
-    const spark = document.createElement("div");
-    spark.className = "ad-click-spark";
-    origin.appendChild(spark);
-
-    const smile = document.createElement("div");
-    smile.className = "ad-smile-arc";
-    origin.appendChild(smile);
-
-    document.body.appendChild(origin);
-    setTimeout(() => origin.remove(), 1000);
-
-    const updateTheme = () => {
-      setTheme(nextTheme);
-      localStorage.setItem("theme", nextTheme);
-      document.documentElement.setAttribute("data-theme", nextTheme);
-      window.dispatchEvent(new Event("themeChanged"));
-    };
-
-    if (!document.startViewTransition) {
-      updateTheme();
-      return;
-    }
-
-    document.startViewTransition(() => {
-      updateTheme();
-    });
-  };
+  const toggleTheme = (e) => switchTheme(e, setTheme);
 
   useEffect(() => {
     const handleThemeChange = () => {
@@ -222,7 +177,8 @@ function Sidebar({ open, setOpen }) {
   const [anchorEl, setAnchorEl] = useState(null);
   const [showPlanModal, setShowPlanModal] = useState(false);
   const [popUpRemainingDays, setPopUpRemainingDays] = useState(0);
-  const [totalNewRecommendations, setTotalNewRecommendations] = useState(0);
+  const totalNewRecommendations = recommendationBadge?.profileId === String(profileId?.value) &&
+    recommendationBadge?.adType === selectedAdType ? recommendationBadge.count : 0;
 
   const [role] = useState(localStorage.getItem('role'));
 
@@ -440,13 +396,19 @@ function Sidebar({ open, setOpen }) {
     if (profileId?.value && selectedAdType) getGoogleSheetLink();
   }, [profileId?.value, selectedAdType]);
 
+  const isRecommendationPage = location.pathname.replace(/\/+$/, "") === "/recommandation";
   useEffect(() => {
+    if (isRecommendationPage || !profileId?.value) return;
+    let active = true;
     const fetchRecommendationCount = async () => {
-      if (!profileId?.value) return;
       try {
         const res = await ApiGetTotalRecommendationCount({ profileId: profileId?.value });
-        if (res?.isSuccess) {
-          setTotalNewRecommendations(res?.rulesWithNew || 0);
+        if (active && res?.isSuccess) {
+          setRecommendationBadge?.({
+            profileId: String(profileId.value),
+            adType: selectedAdType,
+            count: res.rulesWithNew || 0,
+          });
         }
       } catch (error) {
         console.log("Recommendation count error:", error);
@@ -454,7 +416,8 @@ function Sidebar({ open, setOpen }) {
     };
 
     fetchRecommendationCount();
-  }, [profileId?.value, selectedAdType, refreshSideBar]);
+    return () => { active = false; };
+  }, [profileId?.value, selectedAdType, refreshSideBar, isRecommendationPage, setRecommendationBadge]);
 
   useEffect(() => {
     const wrapper = document.getElementById("wrapper");
@@ -595,8 +558,24 @@ function Sidebar({ open, setOpen }) {
     );
   }
 
+  const [profileTypeVersion, setProfileTypeVersion] = useState(0);
+
   useEffect(() => {
-    const alwaysAllow = [/*"User Guide",*/ "Profile", "Product Performance", "Warehouse Inventory", "Warehouse Details", "MFN to FBA"];
+    const handleProfileChange = () => {
+      setProfileTypeVersion((prev) => prev + 1);
+    };
+    window.addEventListener("profileChanged", handleProfileChange);
+    return () => window.removeEventListener("profileChanged", handleProfileChange);
+  }, []);
+
+  useEffect(() => {
+    const currentProfileType = getCurrentProfileType();
+    const isAllowedPage = (p) => p.isActive !== false && isPageAllowedForUserType(p.userType, currentProfileType);
+    const alwaysAllow = ["Profile", "Product Performance", "Warehouse Inventory", "Warehouse Details", "MFN to FBA"]
+      .filter(name => {
+        const permission = pagePermission?.find(page => page.pageName === name);
+        return role === ROLES.SUPER_ADMIN || !permission || isAllowedPage(permission);
+      });
     if (role === ROLES.SUPER_ADMIN) alwaysAllow.push("Dashboard");
 
     const hasUsedTrialFromStorage = localStorage.getItem("hasUsedTrial") === "true";
@@ -614,13 +593,8 @@ function Sidebar({ open, setOpen }) {
       }).filter(item => !(item.children && item.children.length === 0));
       setNavRoutes(allowedFiltered);
     } else {
-      const pages = pagePermission?.map((el) => el.pageName) || [];
-      // pages.push("User Guide");
-      pages.push("Profile");
-      pages.push("Warehouse Inventory");
-      pages.push("Warehouse Details");
-      pages.push("Product Performance");
-      pages.push("MFN to FBA");
+      const allowedPermPages = (pagePermission || []).filter(isAllowedPage);
+      const pages = [...new Set([...allowedPermPages.map(el => el.pageName), ...alwaysAllow])];
       if (role === ROLES.SUPER_ADMIN) pages.push("Dashboard");
       setPermissionPages(pages);
 
@@ -641,13 +615,24 @@ function Sidebar({ open, setOpen }) {
       }).filter(item => !(item.children && item.children.length === 0));
       setNavRoutes(filtered);
     }
-  }, [localStorage.getItem("connection"), pagePermission, isPlanActive]);
+  }, [localStorage.getItem("connection"), pagePermission, isPlanActive, profileId, profileTypeVersion]);
 
-  const handleMenuClick = (menuName, hasChildren) => {
+  const isMenuOpen = (menu) => {
+    if (!menu) return false;
+    const name = typeof menu === "string" ? menu : menu.name;
+    if (collapsedMenus[name] !== undefined) {
+      return Boolean(collapsedMenus[name]);
+    }
+    const route = typeof menu === "object" && menu.children ? menu : navRoutes?.find(r => r.name === name);
+    return Boolean(route?.children && route.children.some(c => isPathActive(c.path)));
+  };
+
+  const handleMenuClick = (menuItem, hasChildren) => {
+    const menuName = typeof menuItem === "string" ? menuItem : menuItem?.name;
     if (hasChildren) {
       setCollapsedMenus((prev) => ({
         ...prev,
-        [menuName]: !prev[menuName],
+        [menuName]: !isMenuOpen(menuItem),
       }));
     }
 
@@ -708,11 +693,11 @@ function Sidebar({ open, setOpen }) {
       }
     }
 
-    // Ensure parent group is open (not collapsed) on active route change
+    // Ensure parent group is open on active route change
     if (parentName) {
       setCollapsedMenus((prev) => ({
         ...prev,
-        [parentName]: false,
+        [parentName]: true,
       }));
     }
 
@@ -727,7 +712,7 @@ function Sidebar({ open, setOpen }) {
     }
   }, [location.pathname, navRoutes]);
 
-  const activeCatConfig = CATEGORIES[activeCategory];
+  const activeCatConfig = CATEGORIES[activeCategory] || CATEGORIES.optimize;
   const activeRoutes = navRoutes?.filter((route) => {
     if (activeCatConfig?.items.includes(route.name)) return true;
     if (route.children && route.children.some(child => activeCatConfig?.items.includes(child.name))) return true;
@@ -786,6 +771,9 @@ function Sidebar({ open, setOpen }) {
             <div
               className="sidebar-dock-logo"
               onClick={() => {
+                if (!activeCategory) {
+                  setActiveCategory("optimize");
+                }
                 if (window.innerWidth < 1024) {
                   setOpen(!showSubPanel);
                   setShowSubPanel(!showSubPanel);
@@ -826,7 +814,7 @@ function Sidebar({ open, setOpen }) {
                 </AppTooltip>
               );
             })}
-          
+
             {/* AI Assistant Dedicated Dock Button (governed by plan permissions) */}
             {Boolean(
               role !== ROLES.SUPER_ADMIN &&
@@ -836,28 +824,28 @@ function Sidebar({ open, setOpen }) {
                   (!p.allocatedActions?.length || p.allocatedActions.some((a) => a.actionType === PAGE_ACTIONS.VIEW_ONLY && a.status === true))
               )
             ) && (
-              <AppTooltip text={t("AI Assistant")} placement="right">
-                <button
-                  id="sidebar-ai-assistant-btn"
-                  className={`sidebar-category-btn${location.pathname === "/ai-assistant" ? " active" : ""}`}
-                  style={location.pathname === "/ai-assistant" ? {
-                    backgroundColor: "#2563eb",
-                    color: "#ffffff",
-                    boxShadow: "0 4px 14px rgba(37, 99, 235, 0.45)",
-                  } : undefined}
-                  onClick={() => {
-                    const hasUsedTrialCheck = localStorage.getItem("hasUsedTrial") === "true";
-                    if (role !== ROLES.SUPER_ADMIN && (hasUsedTrialCheck || !isPlanActive)) return;
-                    setShowSubPanel(false);
-                    setActiveCategory(null);
-                    if (window.innerWidth < 1024) setOpen(false);
-                    navigate("/ai-assistant");
-                  }}
-                >
-                  <ChatCenteredText size={22} weight={location.pathname === "/ai-assistant" ? "fill" : "regular"} />
-                </button>
-              </AppTooltip>
-            )}
+                <AppTooltip text={t("AI Assistant")} placement="right">
+                  <button
+                    id="sidebar-ai-assistant-btn"
+                    className={`sidebar-category-btn${location.pathname === "/ai-assistant" ? " active" : ""}`}
+                    style={location.pathname === "/ai-assistant" ? {
+                      backgroundColor: "#2563eb",
+                      color: "#ffffff",
+                      boxShadow: "0 4px 14px rgba(37, 99, 235, 0.45)",
+                    } : undefined}
+                    onClick={() => {
+                      const hasUsedTrialCheck = localStorage.getItem("hasUsedTrial") === "true";
+                      if (role !== ROLES.SUPER_ADMIN && (hasUsedTrialCheck || !isPlanActive)) return;
+                      setShowSubPanel(false);
+                      setActiveCategory(null);
+                      if (window.innerWidth < 1024) setOpen(false);
+                      navigate("/ai-assistant");
+                    }}
+                  >
+                    <ChatCenteredText size={22} weight={location.pathname === "/ai-assistant" ? "fill" : "regular"} />
+                  </button>
+                </AppTooltip>
+              )}
           </div>
 
           {/* Bottom: settings, logout, notifications, chatbot, profile */}
@@ -919,18 +907,45 @@ function Sidebar({ open, setOpen }) {
                       </div>
                     </div>
 
-                    <div className="bg-white/90 dark:bg-slate-900/90 rounded-xl p-2.5 border border-gray-200/70 dark:border-slate-700/70 flex items-center justify-between gap-2 shadow-2xs">
-                      <div className="min-w-0 flex items-center gap-2">
-                        <div className="w-6 h-6 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center text-xs shrink-0">
+                    <div
+                      id="org-switcher"
+                      className={`bg-white/90 dark:bg-slate-900/90 rounded-xl p-2.5 border border-gray-200/70 dark:border-slate-700/70 flex items-center justify-between gap-2 shadow-2xs ${role !== ROLES.SUPER_ADMIN && !localStorage.getItem("superAdminToken")
+                        ? "group cursor-pointer hover:border-blue-400 dark:hover:border-blue-500 hover:bg-blue-50/40 dark:hover:bg-blue-950/20 transition-all"
+                        : ""
+                        }`}
+                      onClick={() => {
+                        if (role !== ROLES.SUPER_ADMIN && !localStorage.getItem("superAdminToken")) {
+                          window.location.href = "/select-organization?mode=switch";
+                        }
+                      }}
+                      title={role !== ROLES.SUPER_ADMIN && !localStorage.getItem("superAdminToken") ? t("Switch Organization") : undefined}
+                    >
+                      <div className="min-w-0 flex items-center gap-2 flex-1">
+                        <div className="w-6 h-6 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center text-xs shrink-0 group-hover:bg-blue-100 dark:group-hover:bg-blue-900/80 transition-colors">
                           <i className="fa fa-building" />
                         </div>
                         <span className="font-semibold text-xs text-gray-800 dark:text-gray-200 truncate" title={localStorage.getItem("organizationName") || loginUser?.organization?.organizationName || loginUser?.companyName || t("Organization")}>
                           {localStorage.getItem("organizationName") || loginUser?.organization?.organizationName || loginUser?.companyName || t("Organization")}
                         </span>
                       </div>
-                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 border border-blue-200/60 dark:border-blue-800 shrink-0 uppercase tracking-wider">
-                        {role || localStorage.getItem("role") || t("Member")}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 border border-blue-200/60 dark:border-blue-800 shrink-0 uppercase tracking-wider">
+                          {role || localStorage.getItem("role") || t("Member")}
+                        </span>
+                        {role !== ROLES.SUPER_ADMIN && !localStorage.getItem("superAdminToken") && (
+                          <button
+                            type="button"
+                            className="w-6 h-6 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 group-hover:bg-blue-600 group-hover:text-white dark:group-hover:bg-blue-600 dark:group-hover:text-white flex items-center justify-center text-[11px] transition-all border border-slate-200/80 dark:border-slate-700 shrink-0"
+                            title={t("Switch Organization")}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              window.location.href = "/select-organization?mode=switch";
+                            }}
+                          >
+                            <i className="fa fa-exchange-alt" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
 
@@ -939,6 +954,16 @@ function Sidebar({ open, setOpen }) {
                     <DropdownMenuItem className="cursor-pointer py-2 px-3 rounded-md" onClick={() => navigate("/profile")}>
                       {t("View Profile")}
                     </DropdownMenuItem>
+                    {role !== ROLES.SUPER_ADMIN && (
+                      <DropdownMenuItem id="sidebar-ai-credits-item" className="cursor-pointer py-2 px-3 rounded-md" onClick={() => navigate("/ai-credits")}>
+                        {t("AI Credits")}
+                      </DropdownMenuItem>
+                    )}
+                    {role !== ROLES.SUPER_ADMIN && (
+                      <DropdownMenuItem id="sidebar-ai-keys-item" className="cursor-pointer py-2 px-3 rounded-md" onClick={() => navigate("/ai-keys")}>
+                        {t("AI API Keys")}
+                      </DropdownMenuItem>
+                    )}
                     {role === ROLES.ADMIN && (
                       <DropdownMenuItem className="cursor-pointer py-2 px-3 rounded-md" onClick={() => navigate("/purchase-plans")}>
                         {t("Purchase Plans")}
@@ -1017,7 +1042,7 @@ function Sidebar({ open, setOpen }) {
 
             {/* Header: category title + collapse */}
             <div className="sidebar-right-header flex items-center justify-between mb-3 px-1">
-              <span className="font-bold">{t(activeCatConfig.name)}</span>
+              <span className="font-bold">{activeCatConfig?.name ? t(activeCatConfig.name) : ""}</span>
               <div
                 className="menu-toggle-arrow"
                 onClick={() => {
@@ -1045,7 +1070,9 @@ function Sidebar({ open, setOpen }) {
                   style={{ left: "9px" }}
                 />
                 <input
-                  type="text"
+                  type="search"
+                  name="sidebar-menu-search"
+                  autoComplete="off"
                   placeholder={t("Search menus...")}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
@@ -1076,12 +1103,12 @@ function Sidebar({ open, setOpen }) {
                       {el.children ? (
                         <a
                           className="sidebar_link"
-                          onClick={() => handleMenuClick(el.name, true)}
+                          onClick={() => handleMenuClick(el, true)}
                         >
                           <span className="sidebar_icon_wrapper">{el.icon}</span>
                           <span className="sidebar_link_text">{t(el.name)}</span>
                           <span className="sidebar_arrow">
-                            {!collapsedMenus[el.name] ? <CaretDown size={12} /> : <CaretRight size={12} />}
+                            {isMenuOpen(el) ? <CaretDown size={12} /> : <CaretRight size={12} />}
                           </span>
                         </a>
                       ) : (
@@ -1090,13 +1117,18 @@ function Sidebar({ open, setOpen }) {
                           className="sidebar_link"
                           onClick={() => {
                             setActivePath(el.path);
-                            handleMenuClick(el.name, false);
+                            handleMenuClick(el, false);
                           }}
                         >
                           <span className="sidebar_icon_wrapper">{el.icon}</span>
                           <span className="sidebar_link_text">{t(el.name)}</span>
+                          {SHORTCUTS_BY_PATH[el.path] && (
+                            <span className="sidebar_shortcut_badge ml-auto text-[10px] font-mono text-slate-400 dark:text-slate-500 font-semibold px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/5 border border-black/5 dark:border-white/5 shrink-0">
+                              {SHORTCUTS_BY_PATH[el.path].altDisplay}
+                            </span>
+                          )}
                           {el.name === "Recommendation" && totalNewRecommendations > 0 && (
-                            <span className="badge rounded-full bg-red-500 ml-auto px-2 py-0.5 text-xs text-white">
+                            <span className={`badge rounded-full bg-red-500 ${SHORTCUTS_BY_PATH[el.path] ? "ml-1.5" : "ml-auto"} px-2 py-0.5 text-xs text-white`}>
                               {totalNewRecommendations > 99 ? "99+" : totalNewRecommendations}
                             </span>
                           )}
@@ -1104,10 +1136,10 @@ function Sidebar({ open, setOpen }) {
                       )}
 
                       {el.children && (
-                        <ul className={`submenu${!collapsedMenus[el.name] ? " show" : ""}`}>
+                        <ul className={`submenu${isMenuOpen(el) ? " show" : ""}`}>
                           {el.children.map((child, j) =>
                             role === ROLES.SUPER_ADMIN ||
-                            pagePermission?.some((x) => x.pageName?.toLowerCase()?.includes(child.name?.toLowerCase()) || x.pageName === child.name || x.pageSlug === child.id) ||
+                              pagePermission?.some((x) => x.pageName?.toLowerCase()?.includes(child.name?.toLowerCase()) || x.pageName === child.name || x.pageSlug === child.id) ||
                               child.name === "Product Performance" ||
                               child.name === "Warehouse Inventory" ||
                               child.name === "Warehouse Details" ||
@@ -1131,6 +1163,11 @@ function Sidebar({ open, setOpen }) {
                                 >
                                   <span className="sidebar_icon_wrapper">{child.icon}</span>
                                   <span className="submenu_text">{t(child.name)}</span>
+                                  {SHORTCUTS_BY_PATH[child.path] && (
+                                    <span className="sidebar_shortcut_badge ml-auto text-[10px] font-mono text-slate-400 dark:text-slate-500 font-semibold px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/5 border border-black/5 dark:border-white/5 shrink-0">
+                                      {SHORTCUTS_BY_PATH[child.path].altDisplay}
+                                    </span>
+                                  )}
                                 </Link>
                               </li>
                             ) : null

@@ -2,7 +2,8 @@ import React, { useState, useMemo, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent } from "../../../components/ui/dialog";
 import CurrencyCode from "../../../helper/currencyCode/CurrencyCode";
-import { FiCheckCircle, FiClock, FiTrash2, FiSearch, FiAlertTriangle, FiX, FiLayers, FiArrowRight, FiArrowLeft, FiChevronLeft, FiChevronRight } from "react-icons/fi";
+import { isBelowMarketplaceBid } from "./marketplaceBidFilter.mjs";
+import { FiCheckCircle, FiInfo, FiClock, FiTrash2, FiSearch, FiAlertTriangle, FiX, FiLayers, FiArrowRight, FiArrowLeft, FiChevronLeft, FiChevronRight } from "react-icons/fi";
 import moment from "moment-timezone";
 
 const getRelativeDaysText = (dateStr) => {
@@ -24,7 +25,12 @@ const getTargetHistoryKey = (cid, targeting, matchType) => {
     if (!cid || !targeting) return null;
     const cleanCid = String(cid);
     const cleanTarget = String(targeting).toLowerCase().trim();
-    if (matchType) {
+    const isAuto =
+        ["close-match", "loose-match", "complements", "substitutes", "similar-product", "(_targeting_auto_)"].includes(cleanTarget) ||
+        String(matchType || "").toUpperCase().includes("PREDEFINED") ||
+        String(matchType || "").toUpperCase().startsWith("AUTOMATIC");
+
+    if (!isAuto && matchType) {
         const cleanMatch = String(matchType).toLowerCase().replace(/^(keyword|automatic|targeting)\s*[-:]\s*/i, "").trim();
         return `${cleanCid}_${cleanTarget}_${cleanMatch}`;
     }
@@ -55,6 +61,8 @@ const ACTION_LABEL_MAP = {
     PauseTargeting: "Pause Targeting",
     AddAsTargeting: "Add as Targeting",
     AddAsNegativeTargeting: "Add as Negative Targeting",
+    EnableProduct: "Enabled Product",
+    DisableProduct: "Disabled Product",
 };
 
 const formatActionDisplay = (action, gridName) => {
@@ -79,6 +87,20 @@ const formatActionDisplay = (action, gridName) => {
 
 const calculateProposedValue = (item, actions, gridName) => {
     if (gridName === "Campaign") {
+        const statusAction = actions.find((a) => ['CampaignEnable', 'CampaignPause'].includes(a.actionName));
+        if (statusAction) {
+            const currStatus = item?.isOutOfBudget || item?.campaignStatus === "OUT_OF_BUDGET" || item?.status === "OUT_OF_BUDGET"
+                ? "Out Of Budget"
+                : (String(item?.campaignStatus || item?.status || "ENABLED").toUpperCase() === "ENABLED" ? "Enabled" : "Paused");
+            const nextStatus = statusAction.actionName === "CampaignEnable" ? "Enabled" : "Paused";
+            return {
+                currentText: currStatus,
+                newText: nextStatus,
+                isDiff: currStatus !== nextStatus,
+                isIncrease: statusAction.actionName === "CampaignEnable",
+            };
+        }
+
         const curr = parseFloat(item?.budget || 0);
         const action = actions.find((a) => ['SetBudget', 'IncreaseBudget', 'DecreaseBudget'].includes(a.actionName));
         if (!action) return { currentText: CurrencyCode(curr), newText: CurrencyCode(curr), isDiff: false };
@@ -86,7 +108,7 @@ const calculateProposedValue = (item, actions, gridName) => {
         const actionVal = parseFloat(action.actionValue || 0);
         let diff = actionVal;
         if (action.actionValueType === "Percentage") {
-            diff = (curr * actionVal) / 100;
+            diff = curr === 0 ? actionVal : (curr * actionVal) / 100;
         }
 
         let next = curr;
@@ -135,6 +157,19 @@ const calculateProposedValue = (item, actions, gridName) => {
     }
 
     if (gridName === "Targeting") {
+        const statusAction = actions.find((a) => ['EnableTargeting', 'PauseTargeting'].includes(a.actionName));
+        if (statusAction) {
+            const rawSt = item?.keywordStatus || item?.status || "ENABLED";
+            const currStatus = String(rawSt).toUpperCase() === "ENABLED" ? "Enabled" : "Paused";
+            const nextStatus = statusAction.actionName === "EnableTargeting" ? "Enabled" : "Paused";
+            return {
+                currentText: currStatus,
+                newText: nextStatus,
+                isDiff: currStatus !== nextStatus,
+                isIncrease: statusAction.actionName === "EnableTargeting",
+            };
+        }
+
         const curr = parseFloat(item?.targetingBid || item?.keywordBid || item?.bid || 0);
         const action = actions.find((a) => ['IncreaseBid', 'DecreaseBid', 'SetBid'].includes(a.actionName));
         if (!action) return { currentText: CurrencyCode(curr), newText: CurrencyCode(curr), isDiff: false };
@@ -170,6 +205,21 @@ const calculateProposedValue = (item, actions, gridName) => {
         };
     }
 
+    if (gridName === "Products") {
+        const statusAction = actions.find((a) => ['EnableProduct', 'DisableProduct'].includes(a.actionName));
+        if (statusAction) {
+            const rawSt = item?.productStatus || item?.status || "ENABLED";
+            const currStatus = String(rawSt).toUpperCase() === "ENABLED" ? "Enabled" : "Paused";
+            const nextStatus = statusAction.actionName === "EnableProduct" ? "Enabled" : "Paused";
+            return {
+                currentText: currStatus,
+                newText: nextStatus,
+                isDiff: currStatus !== nextStatus,
+                isIncrease: statusAction.actionName === "EnableProduct",
+            };
+        }
+    }
+
     return { currentText: "—", newText: "—", isDiff: false };
 };
 
@@ -187,11 +237,17 @@ const RecommendationReviewModal = ({
     filterType = "all",
     filterDays = 7,
     getRowId,
+    minimumBid,
+    minimumBidLabel,
 }) => {
     const { t } = useTranslation();
     const [searchQuery, setSearchQuery] = useState("");
     const [currentPage, setCurrentPage] = useState(1);
     const pageSize = 50;
+
+    const hasBelowMinimumBid = useMemo(() => gridName === "Targeting"
+        && selectedItems.some((item) => isBelowMarketplaceBid(item, actions, minimumBid)),
+    [selectedItems, actions, gridName, minimumBid]);
 
     const filteredReviewItems = useMemo(() => {
         if (!searchQuery.trim()) return selectedItems;
@@ -199,7 +255,7 @@ const RecommendationReviewModal = ({
         return selectedItems.filter((item) => {
             const name = item.campaignName || item.name || "";
             const cid = item.campaignId || item.campaignID || "";
-            const sub = item.adGroupName || item.targeting || item.searchTerm || "";
+            const sub = item.adGroupName || item.targeting || item.searchTerm || item.asins || item.sku || item.productName || "";
             return (
                 name.toLowerCase().includes(query) ||
                 String(cid).toLowerCase().includes(query) ||
@@ -219,7 +275,7 @@ const RecommendationReviewModal = ({
     }, [filteredReviewItems, currentPage, pageSize]);
 
     const getFilterBadgeText = () => {
-        if (filterType === "less_than_one") return t("Filtered: Data Less Than 1");
+        if (filterType === "less_than_one") return t("Bids Below Marketplace Minimum");
         if (filterType === "unchanged") return t("Filtered: Unchanged Campaigns (No Prior Changes)");
         if (filterType === "before_days") return t("Filtered: Changed Before {{days}} Days", { days: filterDays });
         if (filterType === "exact_days") return t("Filtered: Changed Exactly {{days}} Days Ago", { days: filterDays });
@@ -316,6 +372,14 @@ const RecommendationReviewModal = ({
 
                 {/* ── Modal Body: Selected Campaigns Table ── */}
                 <div className="flex-1 overflow-y-auto p-6 max-h-[50vh]">
+                    {hasBelowMinimumBid && (
+                        <div className="mb-4 p-3 rounded-xl bg-amber-500/10 dark:bg-amber-500/15 border border-amber-500/30 flex items-center gap-2.5 text-xs text-amber-700 dark:text-amber-300 shadow-sm animate-in fade-in duration-200">
+                            <FiInfo className="text-amber-500 shrink-0" size={16} />
+                            <span className="font-medium">
+                                {t("The minimum bid for this marketplace is {{minimum}}.", { minimum: minimumBidLabel })}
+                            </span>
+                        </div>
+                    )}
                     {applyLoading && (
                         <div className="mb-4 p-3.5 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800/60 flex items-center justify-between gap-3 text-xs text-sky-800 dark:text-sky-200 shadow-sm animate-pulse">
                             <div className="flex items-center gap-2.5">
@@ -358,6 +422,7 @@ const RecommendationReviewModal = ({
                                         const cname = item?.campaignName || item?.name || `Campaign #${cid}`;
                                         const isNew = Boolean(item?.isNew);
                                         const status = item?.campaignStatus || item?.status || "ENABLED";
+                                        const isOutOfBudget = Boolean(item?.isOutOfBudget) || String(status).toUpperCase() === "OUT_OF_BUDGET";
                                         const isEnabled = String(status).toUpperCase() === "ENABLED";
                                         const targeting = item?.targeting || item?.keywordText || item?.keyword || item?.targetName || item?.searchTerm;
                                         const matchType = item?.matchType || item?.targetType;
@@ -371,12 +436,19 @@ const RecommendationReviewModal = ({
                                                 historyInfo = latestHistoryMap[`${cid}_placement`] || null;
                                             }
                                         } else if (targeting) {
-                                            if (matchType) {
-                                                const matchKey = getTargetHistoryKey(cid, targeting, matchType);
-                                                historyInfo = latestHistoryMap[matchKey] || null;
+                                            const rawTargetId = item?.targetId || item?._id?.targetId;
+                                            const cleanTId = rawTargetId ? String(rawTargetId).replace(/^[TK]-/, "").trim() : "";
+                                            if (cleanTId && latestHistoryMap[`${cid}_id_${cleanTId}`]) {
+                                                historyInfo = latestHistoryMap[`${cid}_id_${cleanTId}`];
                                             } else {
-                                                const targetKey = `${cid}_${String(targeting).toLowerCase().trim()}`;
-                                                historyInfo = latestHistoryMap[targetKey] || null;
+                                                const matchKey = getTargetHistoryKey(cid, targeting, matchType);
+                                                if (matchKey && latestHistoryMap[matchKey]) {
+                                                    historyInfo = latestHistoryMap[matchKey];
+                                                }
+                                                if (!historyInfo) {
+                                                    const targetKey = `${cid}_${String(targeting).toLowerCase().trim()}`;
+                                                    historyInfo = latestHistoryMap[targetKey] || null;
+                                                }
                                             }
                                         } else {
                                             historyInfo = latestHistoryMap[String(cid)] || latestHistoryMap[Number(cid)] || null;
@@ -424,9 +496,23 @@ const RecommendationReviewModal = ({
                                                 <td className="py-3 px-3">
                                                     <span
                                                         style={{
-                                                            background: isEnabled ? "rgba(34, 197, 94, 0.12)" : "rgba(239, 68, 68, 0.12)",
-                                                            color: isEnabled ? "#22c55e" : "#ef4444",
-                                                            border: `1px solid ${isEnabled ? "rgba(34, 197, 94, 0.25)" : "rgba(239, 68, 68, 0.25)"}`,
+                                                            background: isOutOfBudget
+                                                                ? "rgba(245, 158, 11, 0.15)"
+                                                                : isEnabled
+                                                                    ? "rgba(34, 197, 94, 0.12)"
+                                                                    : "rgba(239, 68, 68, 0.12)",
+                                                            color: isOutOfBudget
+                                                                ? "#f59e0b"
+                                                                : isEnabled
+                                                                    ? "#22c55e"
+                                                                    : "#ef4444",
+                                                            border: `1px solid ${
+                                                                isOutOfBudget
+                                                                    ? "rgba(245, 158, 11, 0.35)"
+                                                                    : isEnabled
+                                                                        ? "rgba(34, 197, 94, 0.25)"
+                                                                        : "rgba(239, 68, 68, 0.25)"
+                                                            }`,
                                                             padding: "1px 7px",
                                                             borderRadius: 14,
                                                             fontSize: 10,
@@ -435,7 +521,7 @@ const RecommendationReviewModal = ({
                                                             whiteSpace: "nowrap",
                                                         }}
                                                     >
-                                                        {isEnabled ? "Enabled" : "Paused"}
+                                                        {isOutOfBudget ? "Out Of Budget" : isEnabled ? "Enabled" : "Paused"}
                                                     </span>
                                                 </td>
 

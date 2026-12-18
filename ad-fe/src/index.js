@@ -2,7 +2,6 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { toast } from "react-toastify";
 import "primereact/resources/themes/lara-light-cyan/theme.css";
-
 import "./index.css";
 import App from "./App";
 import reportWebVitals from "./reportWebVitals";
@@ -15,6 +14,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "./i18n";
 import { PrimeReactProvider } from 'primereact/api';
 import { ROLES } from "./common/constants";
+import { getEffectiveAdType } from "./helper/filter/adTypeAll";
+import { getAccountScopeHeaders } from "./helper/accountScopeHeaders";
 
 // Prevent ResizeObserver loop errors from throwing in development
 const _ResizeObserver = window.ResizeObserver;
@@ -27,6 +28,15 @@ window.ResizeObserver = class ResizeObserver extends _ResizeObserver {
     });
   }
 };
+
+// Auto-reload once if a Vite lazy-loaded chunk is stale/missing after a new deployment
+window.addEventListener("vite:preloadError", (event) => {
+  event.preventDefault();
+  if (!sessionStorage.getItem("chunk_load_failed")) {
+    sessionStorage.setItem("chunk_load_failed", "true");
+    window.location.reload();
+  }
+});
 
 // Preserve user's theme selection and language choice across localStorage.clear() calls (e.g. on logout)
 const originalClear = localStorage.clear;
@@ -78,6 +88,8 @@ const checkArr = [
   "getChangesByCampaign",
   "getChangesByProduct",
   "getChangesByKeyword",
+  "getAssignedCampaignComparison",
+  "getAdTypeBreakdown",
   "previewSDCreative",
   "getRecommendationData",
   "getTotalRecommendationCount",
@@ -225,37 +237,35 @@ axios.interceptors.request.use(
       dispatch(handleLoader(true));
     }
 
-    let parsedProfile = null;
-    try {
-      parsedProfile = JSON.parse(localStorage.getItem("profile"));
-    } catch (e) {}
+    const apiBase = process.env.REACT_APP_API_BASE || "";
+    const isAbsoluteUrl = /^https?:\/\//i.test(config.url || "");
+    const isAppRequest = !isAbsoluteUrl || (!!apiBase && config.url.startsWith(apiBase));
 
-    const configId =
-      config.headers?.["x-config-id"] ||
-      parsedProfile?.config?.configId ||
-      parsedProfile?.configId ||
-      localStorage.getItem("configId");
+    if (isAppRequest) {
+      const scopeHeaders = getAccountScopeHeaders(config.headers?.["x-config-id"]);
+      Object.assign(config.headers, scopeHeaders);
 
-    if (configId) {
-      config.headers["x-config-id"] = configId;
+      const authToken = localStorage.getItem("sellerToken");
+      if (authToken && authToken !== "null" && authToken !== "undefined") {
+        config.headers["Authorization"] = `Bearer ${authToken}`;
+      }
+
+      // A caller may set an explicit per-request adType (e.g. a drilldown or row
+      // action that must act on one entity's own type); respect it. Otherwise send
+      // "All" only on screens that implement the combined view, degrading to SP
+      // elsewhere so no screen silently shows SP-labelled data under "All".
+      if (!config.headers["adType"]) {
+        const adType = getEffectiveAdType(window.location.pathname, localStorage.getItem("adType"));
+        if (adType) config.headers["adType"] = adType;
+      }
+
+      if (scopeHeaders["x-organization-id"]) {
+        config.headers["organizationid"] = scopeHeaders["x-organization-id"];
+      }
+
+      const currentLanguage = localStorage.getItem("i18nextLng") || i18n.language || "en";
+      config.headers["Accept-Language"] = currentLanguage;
     }
-
-    const authToken = localStorage.getItem("sellerToken");
-    if (authToken && authToken !== "null" && authToken !== "undefined") {
-      config.headers["Authorization"] = `Bearer ${authToken}`;
-    }
-
-    const adType = localStorage.getItem("adType");
-    if (adType) config.headers["adType"] = adType;
-
-    const organizationId = localStorage.getItem("organizationId");
-    if (organizationId && organizationId !== "null" && organizationId !== "undefined") {
-      config.headers["x-organization-id"] = organizationId;
-      config.headers["organizationid"] = organizationId;
-    }
-
-    const currentLanguage = localStorage.getItem("i18nextLng") || i18n.language || "en";
-    config.headers["Accept-Language"] = currentLanguage;
 
     return config;
   },
@@ -343,9 +353,17 @@ axios.interceptors.response.use(
     const isServerDown = [502, 503, 504].includes(error?.response?.status);
     const isMaintenanceFlagged = error?.response?.data?.isMaintenanceMode === true;
 
-    const isChatRequest = /\/api\/customer\/(?:chatbot|chatbot-reporting)(?:[/?]|$)/.test(error?.config?.url || "");
+    const reqUrl = error?.config?.url || "";
+    const isChatRequest = /\/api\/customer\/(?:chatbot|chatbot-reporting)(?:[/?]|$)/.test(reqUrl);
+    // Only our OWN backend being unreachable means maintenance. A failing
+    // third-party call (e.g. the login page's ipify / ipgeolocation lookups)
+    // must never flip the app into maintenance mode — otherwise an unrelated
+    // external outage causes a /login <-> /maintenance-mode redirect loop.
+    const apiBase = process.env.REACT_APP_API_BASE || "";
+    const isAbsoluteUrl = /^https?:\/\//i.test(reqUrl);
+    const isAppRequest = !isAbsoluteUrl || (!!apiBase && reqUrl.startsWith(apiBase));
     // A reporting/AI outage belongs in chat; explicit maintenance still redirects.
-    const requiresMaintenance = isMaintenanceFlagged || (!isChatRequest && (isConnectionRefused || isServerDown));
+    const requiresMaintenance = isMaintenanceFlagged || (!isChatRequest && isAppRequest && (isConnectionRefused || isServerDown));
 
     if (requiresMaintenance && !isOwner && !alreadyOnMaintenance) {
       window.location.href = "/maintenance-mode";

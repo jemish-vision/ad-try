@@ -51,7 +51,17 @@ const METRIC_ROWS = [
     { field: "profitMargin", label: "Profit Margin", type: "percent" },
 ];
 
-export const ProfitLossMonthlyGrid = forwardRef(({ rowData, loading, isDark }, ref) => {
+const SELLER_ONLY_FIELDS = new Set([
+    "cancelledQty",
+    "claimedQty",
+    "cancelledSales",
+    "claimedSales",
+    "amazonFees",
+    "shippingFees",
+    "otherCost",
+]);
+
+export const ProfitLossMonthlyGrid = forwardRef(({ rowData, loading, isDark, isVendor = false }, ref) => {
     const { t } = useTranslation();
 
     const columnsAndData = useMemo(() => {
@@ -142,7 +152,10 @@ export const ProfitLossMonthlyGrid = forwardRef(({ rowData, loading, isDark }, r
         });
 
         // Transpose Data
-        const transposedData = METRIC_ROWS.map(metric => {
+        const visibleMetricRows = isVendor
+            ? METRIC_ROWS.filter((m) => !SELLER_ONLY_FIELDS.has(m.field))
+            : METRIC_ROWS;
+        const transposedData = visibleMetricRows.map(metric => {
             const row = { metricLabel: t(metric.label), highlight: metric.highlight };
 
             monthsData.forEach((mData, index) => {
@@ -180,7 +193,7 @@ export const ProfitLossMonthlyGrid = forwardRef(({ rowData, loading, isDark }, r
         });
 
         return { colDefs, transposedData };
-    }, [rowData, isDark]);
+    }, [rowData, isDark, isVendor, t]);
 
     useImperativeHandle(ref, () => ({
         exportToExcel: () => {

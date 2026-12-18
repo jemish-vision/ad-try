@@ -5,20 +5,24 @@ const conditionSchema = new mongoose.Schema(
     conditionType: {
       type: String,
       trim: true,
-      enum: ["Impressions", "Clicks", "Orders", "Sales", "ACOS", "ROAS", "Spend", "CPC", "CTR", "CVR"],
     },
     conditionOperator: {
       type: String,
       trim: true,
-      enum: [
-        "LESS_THAN",
-        "LESS_THAN_OR_EQUAL_TO",
-        "GREATER_THAN_OR_EQUAL_TO",
-        "GREATER_THAN",
-        "EQUAL_TO",
-      ],
+      default: "",
     },
     conditionValue: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+    // Out of Budget only: look-back period ("LAST_7_DAYS" | "LAST_14_DAYS" | "LAST_30_DAYS" | "CUSTOM")
+    oobPeriod: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    // Out of Budget only: number of days the campaign must have been continuously out of budget
+    oobDays: {
       type: Number,
       default: null,
     },
@@ -48,6 +52,11 @@ const actionSchema = new mongoose.Schema(
         // Search Term
         "AddAsTargeting",
         "AddAsNegativeTargeting",
+        // Products
+        "EnableProduct",
+        "DisableProduct",
+        // Out of Budget optional no-action
+        "None",
       ],
     },
     actionValue: {
@@ -64,7 +73,7 @@ const actionSchema = new mongoose.Schema(
     placementType: {
       type: String,
       trim: true,
-      enum: ["Top of Search", "Rest of Search", "Product Page", "Product pages", ""],
+      enum: ["Top of Search", "Rest of Search", "Product Page", "Product Pages", ""],
       default: "",
     },
     // Only used when gridName === "Search Term"
@@ -109,7 +118,7 @@ const recommendationRuleSchema = new mongoose.Schema(
     gridName: {
       type: String,
       trim: true,
-      enum: ["Campaign", "Placement", "Targeting", "Search Term"],
+      enum: ["Campaign", "Placement", "Targeting", "Search Term", "Products"],
       required: true,
     },
 
@@ -144,6 +153,11 @@ const recommendationRuleSchema = new mongoose.Schema(
     },
 
     query: { type: String, trim: true, default: "" },
+
+    tagIds: [{
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "recommendationTag",
+    }],
 
     // ── Campaign Selection (Include / Exclude) ──────────────────────────────────
     campaignSelectionType: {
@@ -198,9 +212,9 @@ recommendationRuleSchema.index({
 
 
 // --- Performance Indexing ---
-conditionSchema.index({ isActive: 1, isDeleted: 1 });
-conditionSchema.index({ _id: 1, isActive: 1 });
-conditionSchema.index({ _id: 1, isActive: 1, isDeleted: 1 });
-conditionSchema.index({ configId: 1, profileId: 1, isActive: 1, isDeleted: 1 });
+recommendationRuleSchema.index({ configId: 1, tagIds: 1 });
+recommendationRuleSchema.index({ isActive: 1, isDeleted: 1 });
+recommendationRuleSchema.index({ configId: 1, profileId: 1, isActive: 1, isDeleted: 1 });
+recommendationRuleSchema.index({ profileId: 1, isActive: 1, isDeleted: 1 });
 
 module.exports = mongoose.model("recommendationRule", recommendationRuleSchema);

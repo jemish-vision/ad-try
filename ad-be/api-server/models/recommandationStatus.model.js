@@ -27,6 +27,18 @@ const recommandationStatusSchema = new mongoose.Schema(
       type: Number,
       trim: true,
     },
+    adId: {
+      type: Number,
+      trim: true,
+    },
+    asins: {
+      type: String,
+      trim: true,
+    },
+    sku: {
+      type: String,
+      trim: true,
+    },
     placement: {
       type: String,
       trim: true,
@@ -113,9 +125,10 @@ recommandationStatusSchema.index(
     targetId: 1,
     placement: 1,
     searchTerm: 1,
+    adId: 1,
     reportDate: 1
   },
-  { unique: true }
+  { name: "recommendation_status_identity_v2", unique: true }
 );
 
 recommandationStatusSchema.index({

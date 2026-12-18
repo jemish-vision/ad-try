@@ -132,6 +132,42 @@ const sbProductAdsSchema = new mongoose.Schema(
       trim: true,
       default: 0,
     },
+    classificationRank: {
+      type: Number,
+      default: null,
+    },
+    classificationTitle: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    classificationLink: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    displayGroupRank: {
+      type: Number,
+      default: null,
+    },
+    displayGroupTitle: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    displayGroupLink: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    classificationRanks: {
+      type: Array,
+      default: [],
+    },
+    displayGroupRanksList: {
+      type: Array,
+      default: [],
+    },
   },
   { timestamps: true }
 );
@@ -168,13 +204,6 @@ sbProductAdsSchema.index({
   profileId: 1,
   adGroupId: 1,
   reportDate: 1,
-});
-
-sbProductAdsSchema.index({
-  profileId: 1,
-  campaignId: 1,
-  adGroupId: 1,
-  reportDate: 1
 });
 
 // 🔵 Auto-calc before SAVE

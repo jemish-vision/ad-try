@@ -40,7 +40,7 @@ const CAMPAIGN_STATUS_STYLES = {
 // ─── Main Component ───────────────────────────────────────────────────────────
 const KeywordAnalysis = () => {
   const { t } = useTranslation();
-  const { profileId, selectedAdType, selectedDate, setSelectedDate } = useContext(ProfileContext);
+  const { profileId, selectedAdType, selectedDate } = useContext(ProfileContext);
 
   const campaignStatusOptions = React.useMemo(() => Object.keys(CAMPAIGN_STATUS_STYLES).map(key => ({
     value: key,
@@ -115,6 +115,7 @@ const KeywordAnalysis = () => {
 
   // ── Grid state ────────────────────────────────────────────────────────────
   const [gridData, setGridData] = useState([]);
+  const [gridDateRange, setGridDateRange] = useState({});
   const [totalRecords, setTotalRecords] = useState(0);
   const [loading, setLoading] = useState(true);
   const [gridPage, setGridPage] = useState(1);
@@ -140,7 +141,7 @@ const KEYWORD_ANALYSIS_COLUMNS = [
   { title: "Clicks" },
   { title: "Spend" },
   { title: "Sales" },
-  { title: "Orders" },
+  { title: "Purchases" },
   { title: "CPC" },
   { title: "CTR" },
   { title: "CVR" },
@@ -284,6 +285,7 @@ const KEYWORD_ANALYSIS_COLUMNS = [
   };
 
   const lastFetchParamsRef = useRef("");
+  const fetchIdRef = useRef(0);
 
   const handleRefresh = () => {
     fetchGrid(gridPage, gridPerPage, sortCol, sortOrder, true);
@@ -302,8 +304,11 @@ const KEYWORD_ANALYSIS_COLUMNS = [
     const fromDateStr = dateRange?.[0] ? moment(dateRange[0]).format("YYYY-MM-DD") : undefined;
     const toDateStr = dateRange?.[1] ? moment(dateRange[1]).format("YYYY-MM-DD") : undefined;
 
+    // adType travels as a header, not in the body — include it in the dedup
+    // signature so switching SP/SB/SD/All isn't mistaken for a duplicate.
     const requestSignature = JSON.stringify({
       profileId: profileId.value,
+      adType: selectedAdType,
       searchTermPageNo: page,
       searchTermPerPage: perPage,
       fromDate: fromDateStr,
@@ -319,6 +324,7 @@ const KEYWORD_ANALYSIS_COLUMNS = [
     }
 
     lastFetchParamsRef.current = requestSignature;
+    const currentFetchId = ++fetchIdRef.current;
     setLoading(true);
     try {
       const payload = {
@@ -336,16 +342,19 @@ const KEYWORD_ANALYSIS_COLUMNS = [
       };
 
       const res = await ApiKeywordAnalysis(payload);
+      // Discard a stale response if a newer request (ad-type / filter change) started.
+      if (currentFetchId !== fetchIdRef.current) return;
 
       if (res?.isSuccess) {
         setGridData(res.getKeywordAnalysisData || []);
+        setGridDateRange({ fromDate: fromDateStr, toDate: toDateStr });
         setTotalRecords(res.totalKeywordAnalysisData || 0);
         setGridPage(page);
       }
     } catch (err) {
       console.error("Keyword Analysis Error:", err);
     } finally {
-      setLoading(false);
+      if (currentFetchId === fetchIdRef.current) setLoading(false);
     }
   };
 
@@ -353,11 +362,14 @@ const KEYWORD_ANALYSIS_COLUMNS = [
     lastFetchParamsRef.current = "";
   }, [profileId?.value]);
 
-  // Re-fetch on filter change
+  // Re-fetch on filter change (debounced 50ms to prevent duplicate calls during mount & date sync)
   useEffect(() => {
     if (!profileId?.value) return;
     setSelectedRows([]);
-    fetchGrid(1);
+    const timer = setTimeout(() => {
+      fetchGrid(1);
+    }, 50);
+    return () => clearTimeout(timer);
   }, [profileId?.value, selectedAdType, debouncedSearch, dateRange, campaignStatus]);
 
   const handleGridSort = (e) => {
@@ -550,6 +562,8 @@ const KEYWORD_ANALYSIS_COLUMNS = [
           <KeywordAnalysisGrid
             onRefresh={handleRefresh}
             rowData={gridData}
+            fromDate={gridDateRange.fromDate}
+            toDate={gridDateRange.toDate}
             totalRecords={totalRecords}
             loading={loading}
             currentPage={gridPage}

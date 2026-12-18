@@ -148,6 +148,13 @@ const placementSchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+    lastImportRunId: {
+      type: String,
+      trim: true,
+    },
+    importSourceVersion: {
+      type: Number,
+    },
   },
   { timestamps: true }
 );
@@ -177,6 +184,7 @@ placementSchema.index({
   profileId: 1,
   placement: 1,
   reportDate: 1,
+  campaignId: 1,
 });
 
 // 4️⃣ Campaign-level rules

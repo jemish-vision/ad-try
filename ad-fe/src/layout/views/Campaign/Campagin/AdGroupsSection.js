@@ -181,7 +181,7 @@ const NestedProductAdsTable = ({
               <th className="px-3 py-2.5 min-w-[280px] border-r border-b border-slate-200 dark:border-slate-700">{t("Ad Name / Product")}</th>
               <th className="px-3 py-2.5 text-center border-r border-b border-slate-200 dark:border-slate-700">{t("Status")}</th>
               <th className="px-3 py-2.5 min-w-[150px] border-r border-b border-slate-200 dark:border-slate-700">{t("SKU / ASIN")}</th>
-              <th className="px-3 py-2.5 text-right border-r border-b border-slate-200 dark:border-slate-700">{t("Total cost")}</th>
+              <th className="px-3 py-2.5 text-right border-r border-b border-slate-200 dark:border-slate-700">{t("Spend")}</th>
               <th className="px-3 py-2.5 text-right border-r border-b border-slate-200 dark:border-slate-700">{t("Purchases")}</th>
               <th className="px-3 py-2.5 text-right border-r border-b border-slate-200 dark:border-slate-700">{t("Sales")}</th>
               <th className="px-3 py-2.5 text-right border-r border-b border-slate-200 dark:border-slate-700">{t("ROAS")}</th>
@@ -261,7 +261,7 @@ const NestedProductAdsTable = ({
                         ) : null}
                       </div>
                     </td>
-                    <td className="px-3 py-2 text-right font-medium border-r border-b border-slate-200 dark:border-slate-700/70">{ad.totalSpend ? CurrencyCode(ad.totalSpend) : "-"}</td>
+                    <td className="px-3 py-2 text-right font-medium border-r border-b border-slate-200 dark:border-slate-700/70">{CurrencyCode(ad.totalSpend || 0)}</td>
                     <td className="px-3 py-2 text-right border-r border-b border-slate-200 dark:border-slate-700/70">{ad.totalOrders ? CurrencyFormat(ad.totalOrders) : "-"}</td>
                     <td className="px-3 py-2 text-right font-medium border-r border-b border-slate-200 dark:border-slate-700/70">{ad.totalSales ? CurrencyCode(ad.totalSales) : "-"}</td>
                     <td className="px-3 py-2 text-right border-r border-b border-slate-200 dark:border-slate-700/70">{ad.totalRoas || "-"}</td>
@@ -536,7 +536,7 @@ export default function AdGroupsSection({
                 className="px-3 py-3 text-right cursor-pointer hover:text-sky-600 transition border-r border-b border-slate-200 dark:border-slate-700"
                 onClick={() => handleSort("totalSpend")}
               >
-                {t("Total cost")}
+                {t("Spend")}
               </th>
               <th
                 className="px-3 py-3 text-right cursor-pointer hover:text-sky-600 transition border-r border-b border-slate-200 dark:border-slate-700"
@@ -679,7 +679,7 @@ export default function AdGroupsSection({
                         </td>
 
                         {/* Performance metrics */}
-                        <td className="px-3 py-3 text-right font-semibold border-r border-b border-slate-200 dark:border-slate-700/70">{CurrencyCode(ag.totalSpend)}</td>
+                        <td className="px-3 py-3 text-right font-semibold border-r border-b border-slate-200 dark:border-slate-700/70">{CurrencyCode(ag.totalSpend || 0)}</td>
                         <td className="px-3 py-3 text-right border-r border-b border-slate-200 dark:border-slate-700/70">{CurrencyFormat(ag.totalOrders || 0)}</td>
                         <td className="px-3 py-3 text-right font-semibold border-r border-b border-slate-200 dark:border-slate-700/70">{CurrencyCode(ag.totalSales)}</td>
                         <td className="px-3 py-3 text-right border-r border-b border-slate-200 dark:border-slate-700/70">{ag.totalRoas || "-"}</td>

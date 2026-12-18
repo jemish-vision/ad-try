@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { pendingRecommendationIndex } = require("../constants/queryPerformanceIndexes");
 const recommandationCampaignByRuleSchema = new mongoose.Schema(
   {
     configId: {
@@ -35,6 +36,18 @@ const recommandationCampaignByRuleSchema = new mongoose.Schema(
       type: Number,
       trim: true,
     },
+    adId: {
+      type: Number,
+      trim: true,
+    },
+    asins: {
+      type: String,
+      trim: true,
+    },
+    sku: {
+      type: String,
+      trim: true,
+    },
     targetId: {
       type: String,
       trim: true,
@@ -66,6 +79,7 @@ const recommandationCampaignByRuleSchema = new mongoose.Schema(
     changed: {
       type: String
     },
+    pendingSyncOperationId: String,
     oldValue: {
       type: String,
       trim: true,
@@ -93,9 +107,10 @@ const recommandationCampaignByRuleSchema = new mongoose.Schema(
 );
 
 // --- Performance Indexing ---
-recommandationCampaignByRuleSchema.index({configId:1,profileId:1,userId:1,ruleSchema:1,ruleId:1,ruleDate:1,ruleTime:1,type:1,campaignId:1});
-recommandationCampaignByRuleSchema.index({configId:1,profileId:1,userId:1,ruleSchema:1,ruleId:1,ruleDate:1,ruleTime:1,type:1,campaignId:1,placement:1});
-recommandationCampaignByRuleSchema.index({configId:1,profileId:1,userId:1,ruleSchema:1,ruleId:1,ruleDate:1,ruleTime:1,type:1,campaignId:1,adGroupId:1,targetId:1});
-recommandationCampaignByRuleSchema.index({configId:1,profileId:1,userId:1,ruleSchema:1,ruleId:1,ruleDate:1,ruleTime:1,type:1,campaignId:1,adGroupId:1,keywordId:1,searchTerm:1});
+recommandationCampaignByRuleSchema.index({ configId: 1, profileId: 1, userId: 1, ruleSchema: 1, ruleId: 1, ruleDate: 1, ruleTime: 1, type: 1, campaignId: 1 });
+recommandationCampaignByRuleSchema.index({ configId: 1, profileId: 1, userId: 1, ruleSchema: 1, ruleId: 1, ruleDate: 1, ruleTime: 1, type: 1, campaignId: 1, placement: 1 });
+recommandationCampaignByRuleSchema.index({ configId: 1, profileId: 1, userId: 1, ruleSchema: 1, ruleId: 1, ruleDate: 1, ruleTime: 1, type: 1, campaignId: 1, adGroupId: 1, targetId: 1 });
+recommandationCampaignByRuleSchema.index({ configId: 1, profileId: 1, userId: 1, ruleSchema: 1, ruleId: 1, ruleDate: 1, ruleTime: 1, type: 1, campaignId: 1, adGroupId: 1, keywordId: 1, searchTerm: 1 });
+recommandationCampaignByRuleSchema.index(...pendingRecommendationIndex);
 
 module.exports = new mongoose.model("recommandationCampaignByRule", recommandationCampaignByRuleSchema);

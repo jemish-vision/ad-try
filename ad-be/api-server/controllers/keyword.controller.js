@@ -1,8 +1,9 @@
+const { runHistoricalAdsReportPhase } = require("../services/historicalAdsReportPhase.service");
 
 const moment = require("moment-timezone");
 const fs = require("fs");
-const zlib = require("node:zlib");
-const path = require("path");
+const { pipeline: streamPipeline } = require("node:stream/promises");
+const { withDownloadedReportFile } = require("../helper/reportFile.helper");
 const axios = require("axios");
 const mongoose = require("mongoose");
 const { ObjectId } = mongoose.Types;
@@ -13,6 +14,7 @@ const keywordSchema = require("../models/keyword.model");
 const profileSchema = require("../models/profiles.model");
 const reportsSchema = require("../models/report.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
+const { reportRequestFailureReason, syncNotCompletedReason } = require("../helpers/cronHistoryError.helper");
 const cronJobSchema = require("../models/cronJob.model");
 const userSchema = require("../models/user.model");
 const keywordSearchHistorySchema = require("../models/keywordSearchHistory.model");
@@ -30,6 +32,45 @@ const { cron_logs } = require("../../winston/cronAutomation/logger");
 const amazonAxios = require("../helper/amazonAxios");
 const { getCachedAdsToken } = require("../helper/adsTokenCache.helper");
 const { retryWithBackoff } = require("../helper/retryHelper");
+const { createListingCheckpointStore, runNextTokenStage } = require("../helper/listingCheckpoint.helper");
+
+async function upsertKeywordPage(items, dates) {
+  if (!Array.isArray(items) || items.length === 0 || !Array.isArray(dates) || dates.length === 0) {
+    return;
+  }
+  // Chunk items so each parallelBulkWrite batch stays memory-bounded (e.g., 100 items * 60 dates = 6,000 ops).
+  const ITEM_CHUNK_SIZE = 100;
+  for (let i = 0; i < items.length; i += ITEM_CHUNK_SIZE) {
+    const chunk = items.slice(i, i + ITEM_CHUNK_SIZE);
+    const bulkOps = [];
+    for (const item of chunk) {
+      for (const reportDate of dates) {
+        bulkOps.push({
+          updateOne: {
+            filter: {
+              configId: item.configId,
+              profileId: item.profileId,
+              keywordId: item.keywordId,
+              campaignId: item.campaignId,
+              adGroupId: item.adGroupId,
+              reportDate,
+            },
+            update: {
+              $set: {
+                ...item,
+                reportDate,
+              },
+            },
+            upsert: true,
+          },
+        });
+      }
+    }
+    if (bulkOps.length > 0) {
+      await parallelBulkWrite(keywordSchema, bulkOps);
+    }
+  }
+}
 
 exports.cronListKeywordsFromAmazon = async (pastSyncObj) => {
   cron_logs({
@@ -50,7 +91,7 @@ exports.cronListKeywordsFromAmazon = async (pastSyncObj) => {
       });
     }
     const { profileId, configId, cronjobid, recurring } = pastSyncObj ?? {};
-    const dates = pastSyncObj?.dates ?? [];
+    const requestedDates = Array.isArray(pastSyncObj?.dates) ? pastSyncObj.dates : [];
     const allowedProfiles = await getAllowedSyncProfiles("TARGETING", "ads", recurring);
     const getProfileId = (await profileSchema.find({ isActive: true, isAdsSyncEnabled: true, ...(profileId && { profileId }), ...(configId && { configId }) }).lean())
       .filter((p) =>
@@ -61,7 +102,7 @@ exports.cronListKeywordsFromAmazon = async (pastSyncObj) => {
       if (cronjobid) {
         await cronJobHistorySchema.findByIdAndUpdate(
           cronjobid,
-          { status: "FAILED" },
+          { status: "FAILED", error: syncNotCompletedReason("TARGETING", "ads") },
           { new: true }
         );
       }
@@ -78,65 +119,48 @@ exports.cronListKeywordsFromAmazon = async (pastSyncObj) => {
         checkConfigAds.adsAccessToken
       ) {
         const currentDate = moment.tz(profile.timezone).format("YYYY-MM-DD");
-        if (dates.length == 0) {
-          dates.push(currentDate);
-        }
+        const profileDates = requestedDates.length > 0 ? requestedDates : [currentDate];
+        const checkpoint = createListingCheckpointStore({
+          cronJobHistorySchema,
+          historyId: cronjobid || null,
+          logger: cron_logs,
+        });
+        await checkpoint.load();
 
-        let keywords = [];
-
-        const spKeywords = await getSPkeywords(
+        await getSPkeywords(
           profile.configId,
           profile.profileId,
           checkConfigAds,
           profile.currencyCode,
           profile.timezone,
-          currentDate
+          currentDate,
+          async (pageItems, page) => {
+            cron_logs({
+              message: `Profile: ${profile.name || profile.profileId}, Page: ${page}, KeywordListing SP-Keyword Count: ${pageItems.length}`,
+              log_type: "info",
+            });
+            await upsertKeywordPage(pageItems, profileDates);
+          },
+          checkpoint
         );
-        const spTargets = await getSPtargets(
+        await getSPtargets(
           profile.configId,
           profile.profileId,
           checkConfigAds,
           profile.currencyCode,
           profile.timezone,
-          currentDate
+          currentDate,
+          async (pageItems, page) => {
+            cron_logs({
+              message: `Profile: ${profile.name || profile.profileId}, Page: ${page}, KeywordListing SP-Target Count: ${pageItems.length}`,
+              log_type: "info",
+            });
+            await upsertKeywordPage(pageItems, profileDates);
+          },
+          checkpoint
         );
 
-        keywords = keywords.concat(spKeywords, spTargets);
-
-        if (keywords.length > 0) {
-          await Promise.all(
-            keywords.map(async (item) => {
-              dates.map(async (reportDate) => {
-                const getkeyword = await keywordSchema.findOne({
-                  configId: item.configId,
-                  profileId: item.profileId,
-                  keywordId: item.keywordId,
-                  campaignId: item.campaignId,
-                  adGroupId: item.adGroupId,
-                  reportDate: reportDate,
-                }).lean();
-                if (!getkeyword) {
-                  let createkeywords = new keywordSchema({
-                    ...item,
-                    reportDate: reportDate
-                  });
-                  await createkeywords.save();
-                } else {
-                  await keywordSchema.findByIdAndUpdate(
-                    getkeyword._id,
-                    {
-                      $set: {
-                        ...item,
-                        reportDate: reportDate
-                      }
-                    },
-                    { new: true }
-                  );
-                }
-              })
-            })
-          );
-        }
+        await checkpoint.clear();
 
         if (cronjobid) {
           await cronJobHistorySchema.findByIdAndUpdate(
@@ -193,75 +217,74 @@ async function getSPkeywords(
   checkConfigAds,
   currencyCode,
   timezone,
-  reportDate
+  reportDate,
+  onPage = null,
+  checkpoint = null
 ) {
-  return new Promise(async (resolve, reject) => {
-    const getAccount = await getProfile(configId, profileId);
-    let bodyData = {
-      maxResults: 1000,
-      includeExtendedDataFields: true,
-    };
-    const spOptions = {
-      method: "POST",
-      url: `${getAccount.amazonUrl}/sp/keywords/list`,
-      headers: {
-        "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-        "Amazon-Advertising-API-Scope": profileId,
-        Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
-        Accept: "application/vnd.spKeyword.v3+json",
-        "Content-Type": "application/vnd.spKeyword.v3+json",
+  const getAccount = await getProfile(configId, profileId);
+  const spOptions = {
+    method: "POST",
+    url: `${getAccount.amazonUrl}/sp/keywords/list`,
+    headers: {
+      "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+      "Amazon-Advertising-API-Scope": profileId,
+      Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
+      Accept: "application/vnd.spKeyword.v3+json",
+      "Content-Type": "application/vnd.spKeyword.v3+json",
+    },
+    meta: { configId, tokenKey: "adsAccessToken" }
+  };
+  const keywords = [];
+
+  try {
+    await runNextTokenStage({
+      checkpoint,
+      stage: "KW_SP_KEYWORDS",
+      logger: cron_logs,
+      fetchPage: async (token) => {
+        spOptions.data = {
+          maxResults: 1000,
+          includeExtendedDataFields: true,
+          ...(token ? { nextToken: token } : {}),
+        };
+        const response = await retryWithBackoff(() => amazonAxios(spOptions));
+        const body = response.data || {};
+        const rows = Array.isArray(body.keywords) ? body.keywords : [];
+        return {
+          rows,
+          nextToken: rows.length > 0 ? (body.nextToken || null) : null,
+        };
       },
-      meta: { configId, tokenKey: "adsAccessToken" }
-    };
-    const keywords = [];
-    let nextToken = "";
-    function makeRequest() {
-      if (nextToken) {
-        bodyData.nextToken = nextToken;
-      }
-      spOptions.data = bodyData;
-
-      retryWithBackoff(() => amazonAxios(spOptions)).then((response) => {
-        const body = response.data;
-        if (body.keywords && body.keywords.length > 0) {
-          body.keywords.forEach((item) => {
-            let obj = {
-              configId,
-              profileId,
-              adGroupId: item.adGroupId,
-              campaignId: item.campaignId,
-              keywordId: item.keywordId,
-              name: item.keywordText,
-              currencyCode,
-              status: item.state.toUpperCase(),
-              matchType: item.matchType,
-              timezone,
-              type: "Sponsored Products",
-              bid: item.bid ? item.bid : 0
-            };
-            keywords.push(obj);
-          });
-
-          const totalResults = body.totalResults;
-          nextToken = body.nextToken;
-          if (keywords.length < totalResults && nextToken) {
-            makeRequest();
-          } else {
-            resolve(keywords);
-          }
+      onPage: async ({ rows }, page) => {
+        if (rows.length === 0) return;
+        const pageItems = rows.map((item) => ({
+          configId,
+          profileId,
+          adGroupId: item.adGroupId,
+          campaignId: item.campaignId,
+          keywordId: item.keywordId,
+          name: item.keywordText,
+          currencyCode,
+          status: item.state.toUpperCase(),
+          matchType: item.matchType,
+          timezone,
+          type: "Sponsored Products",
+          bid: item.bid ? item.bid : 0,
+        }));
+        if (onPage) {
+          await onPage(pageItems, page);
         } else {
-          resolve(keywords);
+          keywords.push(...pageItems);
         }
-      }).catch((error) => {
-        cron_logs({
-          message: `Config ID: ${configId}, Profile ID: ${profileId} SP Keywords listing err: ${error}`,
-          log_type: "error",
-        });
-        resolve(keywords);
-      })
-    }
-    makeRequest();
-  });
+      },
+    });
+  } catch (error) {
+    cron_logs({
+      message: `Config ID: ${configId}, Profile ID: ${profileId} SP Keywords listing err: ${error}`,
+      log_type: "error",
+    });
+  }
+  return keywords;
 }
 
 // Map expression types to friendly names
@@ -293,94 +316,94 @@ async function getSPtargets(
   checkConfigAds,
   currencyCode,
   timezone,
-  reportDate
+  reportDate,
+  onPage = null,
+  checkpoint = null
 ) {
-  return new Promise(async (resolve, reject) => {
-    const getAccount = await getProfile(configId, profileId);
-    let bodyData = {
-      maxResults: 1000,
-      includeExtendedDataFields: true,
-    };
-    const spOptions = {
-      method: "POST",
-      url: `${getAccount.amazonUrl}/sp/targets/list`,
-      headers: {
-        "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-        "Amazon-Advertising-API-Scope": profileId,
-        Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
-        Accept: "application/vnd.sptargetingClause.v3+json",
-        "Content-Type": "application/vnd.sptargetingClause.v3+json",
-      },
-      meta: { configId, tokenKey: "adsAccessToken" }
-    };
-    const targets = [];
-    let nextToken = "";
-    function makeRequest() {
-      if (nextToken) {
-        bodyData.nextToken = nextToken;
-      }
-      spOptions.data = bodyData;
-      retryWithBackoff(() => amazonAxios(spOptions)).then((response) => {
-        const body = response.data;
-        if (response.status === 200) {
-          if (body.targetingClauses && body.targetingClauses.length > 0) {
-            body.targetingClauses.forEach((item) => {
-              const name = item?.expression.map(exp => {
-                if (expressionNameMap[exp.type]) {
-                  return expressionNameMap[exp.type];
-                } else if (asinTypeMap[exp.type]) {
-                  return asinTypeMap[exp.type];
-                } else {
-                  return exp.type;
-                }
-              }).join(",") || null;
+  const getAccount = await getProfile(configId, profileId);
+  const spOptions = {
+    method: "POST",
+    url: `${getAccount.amazonUrl}/sp/targets/list`,
+    headers: {
+      "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+      "Amazon-Advertising-API-Scope": profileId,
+      Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
+      Accept: "application/vnd.sptargetingClause.v3+json",
+      "Content-Type": "application/vnd.sptargetingClause.v3+json",
+    },
+    meta: { configId, tokenKey: "adsAccessToken" }
+  };
+  const targets = [];
 
-              let obj = {
-                configId,
-                profileId,
-                adGroupId: item.adGroupId,
-                campaignId: item.campaignId,
-                keywordId: item.targetId,
-                name: name,
-                currencyCode,
-                expressions: item?.expression,
-                status: item.state.toUpperCase(),
-                matchType: item.expressionType,
-                timezone,
-                type: "Sponsored Products",
-                bid: item.bid ? item.bid : 0
-              };
-              targets.push(obj);
-            });
-
-            const totalResults = body.totalResults;
-            nextToken = body.nextToken;
-            if (targets.length < totalResults && nextToken) {
-              makeRequest();
-            } else {
-              resolve(targets);
-            }
-          } else {
-            resolve(targets);
-          }
-        }
-        else {
+  try {
+    await runNextTokenStage({
+      checkpoint,
+      stage: "KW_SP_TARGETS",
+      logger: cron_logs,
+      fetchPage: async (token) => {
+        spOptions.data = {
+          maxResults: 1000,
+          includeExtendedDataFields: true,
+          ...(token ? { nextToken: token } : {}),
+        };
+        const response = await retryWithBackoff(() => amazonAxios(spOptions));
+        const body = response.data || {};
+        if (response.status !== 200) {
           write_logs({
             message: `Config ID: ${configId}, Profile ID: ${profileId} SP Targets listing err: ${body}`,
             log_type: "error",
           });
-          resolve(targets);
+          return { rows: [], nextToken: null };
         }
-      }).catch((error) => {
-        write_logs({
-          message: `Config ID: ${configId}, Profile ID: ${profileId} SP Tragets listing err: ${error}`,
-          log_type: "error",
+        const rows = Array.isArray(body.targetingClauses) ? body.targetingClauses : [];
+        return {
+          rows,
+          nextToken: rows.length > 0 ? (body.nextToken || null) : null,
+        };
+      },
+      onPage: async ({ rows }, page) => {
+        if (rows.length === 0) return;
+        const pageItems = rows.map((item) => {
+          const name = item?.expression.map(exp => {
+            if (expressionNameMap[exp.type]) {
+              return expressionNameMap[exp.type];
+            } else if (asinTypeMap[exp.type]) {
+              return asinTypeMap[exp.type];
+            } else {
+              return exp.type;
+            }
+          }).join(",") || null;
+
+          return {
+            configId,
+            profileId,
+            adGroupId: item.adGroupId,
+            campaignId: item.campaignId,
+            keywordId: item.targetId,
+            name,
+            currencyCode,
+            expressions: item?.expression,
+            status: item.state.toUpperCase(),
+            matchType: item.expressionType,
+            timezone,
+            type: "Sponsored Products",
+            bid: item.bid ? item.bid : 0,
+          };
         });
-        resolve(targets);
-      })
-    }
-    makeRequest();
-  });
+        if (onPage) {
+          await onPage(pageItems, page);
+        } else {
+          targets.push(...pageItems);
+        }
+      },
+    });
+  } catch (error) {
+    write_logs({
+      message: `Config ID: ${configId}, Profile ID: ${profileId} SP Tragets listing err: ${error}`,
+      log_type: "error",
+    });
+  }
+  return targets;
 }
 
 exports.generateReport = async (req, res) => {
@@ -419,6 +442,16 @@ exports.generateReport = async (req, res) => {
 };
 
 exports.cronGenerateKeywordReport = async (generateWeeklyReport = false, pastSyncObj = null) => {
+  const historicalScope = pastSyncObj;
+  if (historicalScope?.reportPhase) {
+    return runHistoricalAdsReportPhase(historicalScope, {
+      group: "TARGETING", reportName: "KEYWORDS", getAllowedSyncProfiles, getAccessToken,
+      types: [
+        { reportTypeId: "spTargeting", entity: null, run: (profile, credentials, phase) => spGenerateReport(profile.profileId, profile.timezone, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, false, phase) }
+      ],
+    });
+  }
+
   cron_logs({
     message: `India Time = ${moment()
       .tz("Asia/Kolkata")
@@ -448,7 +481,7 @@ exports.cronGenerateKeywordReport = async (generateWeeklyReport = false, pastSyn
       if (cronjobid) {
         await cronJobHistorySchema.findByIdAndUpdate(
           cronjobid,
-          { status: "FAILED" },
+          { status: "FAILED", error: syncNotCompletedReason("TARGETING", "ads") },
           { new: true }
         );
       }
@@ -577,10 +610,16 @@ async function spGenerateReport(
   endDate,
   checkConfigAds,
   configId,
-  recurring = false
+  recurring = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
   return new Promise(async (resolve, reject) => {
-    const getAccount = await getProfile(configId, profileId);
+    let getAccount;
+    try { getAccount = await getProfile(configId, profileId); }
+    catch (error) { if (historicalPhase) return resolve("ERROR"); throw error; }
     const bodyData = {
       name: "",
       startDate,
@@ -628,7 +667,11 @@ async function spGenerateReport(
     };
     try {
       let getReportData;
-      if (!recurring) {
+      if (historicalPhase?.phase === "submit") {
+        getReportData = null;
+      } else if (historicalPhase?.report) {
+        getReportData = historicalPhase.report;
+      } else if (!recurring) {
         getReportData = await reportsSchema.findOne({
           startDate,
           endDate,
@@ -650,6 +693,8 @@ async function spGenerateReport(
           createdAt: { $gte: twentyFourHoursAgo },
         }).sort({ createdAt: -1 }).lean();
       }
+      if (historicalPhase?.phase === "poll" && !getReportData) return resolve("ERROR");
+      if (historicalPhase && getReportData?.status === "COMPLETED") return resolve("COMPLETED");
       if (getReportData) {
         let lastUpdateTime = moment(getReportData.updatedAt)
           .tz(timezone)
@@ -666,7 +711,7 @@ async function spGenerateReport(
           (timeDifferenceMinutes >= 10 || timeDifferenceMinutes < 0)
         ) {
           try {
-            const response = await retryWithBackoff(() => amazonAxios(reportPOSTOptions));
+            const response = await phaseRetry(() => amazonAxios(reportPOSTOptions));
             if (response.status === 200) {
               const body = response.data;
               await reportsSchema.findByIdAndUpdate(getReportData._id, {
@@ -707,135 +752,73 @@ async function spGenerateReport(
             meta: { configId, tokenKey: "adsAccessToken" }
           };
 
-          const unzipReport = (zipFilePath, extractionPath, callback) => {
-            const unzip = zlib.createUnzip();
-            const output = fs.createWriteStream(extractionPath);
-            output.on("finish", () => {
-              callback(null);
-            });
-            output.on("error", (error) => {
-              callback(error);
-            });
-            const input = fs.createReadStream(zipFilePath);
-            input.pipe(unzip).pipe(output);
-          };
           try {
-            const response = await retryWithBackoff(() => amazonAxios(reportIdOptions));
+            const response = await phaseRetry(() => amazonAxios(reportIdOptions));
+            if (historicalPhase) historicalPhase.onProviderStatus?.(response.data?.status);
             if (response.status === 200) {
               const body = response.data;
               if (body.status !== "COMPLETED") {
                 resolve(body.status);
               }
               else {
-                await reportsSchema.updateOne(
-                  {
-                    profileId,
-                    reportId: getReportData.reportId,
-                  },
-                  {
-                    $set: {
-                      status: body.status,
-                    },
+                await withDownloadedReportFile(body.url, async (url, filePath) => {
+                  const fileResponse = await phaseRetry(() => amazonAxios({ method: "get", url, responseType: "stream" }));
+                  await streamPipeline(fileResponse.data, fs.createWriteStream(filePath));
+                }, async filePath => {
+                  const data = JSON.parse(await fs.promises.readFile(filePath, "utf8"));
+                  if (!Array.isArray(data)) throw new Error("Expected an array in the keyword report");
+                  const BULK_CHUNK_SIZE = 1000;
+                  for (let i = 0; i < data.length; i += BULK_CHUNK_SIZE) {
+                    const chunk = data.slice(i, i + BULK_CHUNK_SIZE);
+                    const bulkOps = chunk.map((item) => ({
+                      updateOne: {
+                        filter: {
+                          configId,
+                          profileId,
+                          campaignId: item.campaignId,
+                          adGroupId: item.adGroupId,
+                          keywordId: item.keywordId,
+                          reportDate: item.date,
+                        },
+                        update: {
+                          $set: {
+                            name: item.keyword,
+                            status: item.adKeywordStatus.toUpperCase(),
+                            matchType: item.matchType,
+                            spend: item.cost ? item.cost : 0,
+                            sales: item.sales7d ? item.sales7d : 0,
+                            impressions: item.impressions,
+                            clicks: item.clicks,
+                            orders: item.purchases7d,
+                            roas:
+                              item.sales7d != 0 && item.cost != 0
+                                ? (item.sales7d / item.cost).toFixed(2)
+                                : 0,
+                            acos:
+                              !isNaN(item.sales7d) &&
+                                !isNaN(item.cost) &&
+                                item.sales7d != 0 &&
+                                item.cost != 0
+                                ? (
+                                  (item.cost / item.sales7d) *
+                                  100
+                                ).toFixed(2)
+                                : 0,
+                          },
+                        },
+                      },
+                    }));
+                    if (bulkOps.length > 0) {
+                      await parallelBulkWrite(keywordSchema, bulkOps);
+                    }
                   }
-                );
-                const zipFilePath = path.resolve(__dirname, '../../uploads/keywords/sp-report', `${getReportData.endDate}-${getReportData.reportId}.zip`);
-                const extractionPath = path.resolve(__dirname, '../../uploads/keywords/sp-report', `${getReportData.endDate}-${getReportData.reportId}.json`);
+                });
 
-                const file = fs.createWriteStream(zipFilePath);
-                try {
-                  const fileResponse = await retryWithBackoff(() => amazonAxios({
-                    method: 'get',
-                    url: body.url,
-                    responseType: 'stream'
-                  }));
-
-                  fileResponse.data.pipe(file);
-
-                  file.on("error", (error) => {
-                    cron_logs({
-                      message: `Config ID: ${configId} ProfileID: ${profileId} SP Report File err: ${error}`,
-                      log_type: "error",
-                    });
-                    resolve("ERROR");
-                  });
-
-                  file.on("finish", () => {
-                    unzipReport(
-                      zipFilePath,
-                      extractionPath,
-                      async (unzipError) => {
-                        if (unzipError) {
-                          cron_logs({
-                            message: `Config ID: ${configId}, Profile ID: ${profileId} SP Report zip err: ${unzipError}`,
-                            log_type: "error",
-                          });
-                          resolve("ERROR");
-                        }
-                        const data = safeJsonParse(fs.readFileSync(extractionPath, "utf8")) ?? [];
-                        await Promise.all(
-                          data.map(async (item) => {
-                            await keywordSchema.updateOne(
-                              {
-                                configId,
-                                profileId,
-                                campaignId: item.campaignId,
-                                adGroupId: item.adGroupId,
-                                keywordId: item.keywordId,
-                                reportDate: item.date,
-                              },
-                              {
-                                $set: {
-                                  name: item.keyword,
-                                  status: item.adKeywordStatus.toUpperCase(),
-                                  matchType: item.matchType,
-                                  spend: item.cost ? item.cost : 0,
-                                  sales: item.sales7d ? item.sales7d : 0,
-                                  impressions: item.impressions,
-                                  clicks: item.clicks,
-                                  orders: item.purchases7d,
-                                  roas:
-                                    item.sales7d != 0 && item.cost != 0
-                                      ? (item.sales7d / item.cost).toFixed(2)
-                                      : 0,
-                                  acos:
-                                    !isNaN(item.sales7d) &&
-                                      !isNaN(item.cost) &&
-                                      item.sales7d != 0 &&
-                                      item.cost != 0
-                                      ? (
-                                        (item.cost / item.sales7d) *
-                                        100
-                                      ).toFixed(2)
-                                      : 0,
-                                },
-                              }
-                            );
-                          })
-                        );
-
-                        if (recurring && currentTime != "23:10") {
-                          await spGenerateReport(
-                            profileId,
-                            timezone,
-                            startDate,
-                            endDate,
-                            checkConfigAds,
-                            configId
-                          )
-                        }
-
-                        resolve(body.status);
-                      }
-                    );
-                  });
-
-                } catch (error) {
-                  cron_logs({
-                    message: `Config ID: ${configId} ProfileID: ${profileId} SP report err: ${error}`,
-                    log_type: "error",
-                  });
-                  resolve("ERROR");
+                await reportsSchema.updateOne({ _id: getReportData._id }, { $set: { status: "COMPLETED", completedAt: new Date() } });
+                if (recurring && currentTime != "23:10") {
+                  await spGenerateReport(profileId, timezone, startDate, endDate, checkConfigAds, configId);
                 }
+                resolve(body.status);
               }
             }
             else {
@@ -856,7 +839,7 @@ async function spGenerateReport(
       }
       else {
         try {
-          const response = await retryWithBackoff(() => amazonAxios(reportPOSTOptions));
+          const response = await phaseRetry(() => amazonAxios(reportPOSTOptions));
           if (response.status == 200) {
             const body = response.data;
             let create = {
@@ -1007,8 +990,27 @@ exports.listKeywords = async (req, res) => {
       {
         $lookup: {
           from: "ad_groups",
-          localField: "keyword.adGroupId",
-          foreignField: "adGroupId",
+          let: {
+            configId: "$keyword.configId",
+            profileId: "$keyword.profileId",
+            adGroupId: "$keyword.adGroupId",
+          },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $and: [
+                    { $eq: ["$configId", "$$configId"] },
+                    { $eq: ["$profileId", "$$profileId"] },
+                    { $eq: ["$adGroupId", "$$adGroupId"] },
+                  ],
+                },
+              },
+            },
+            { $sort: { reportDate: -1 } },
+            { $limit: 1 },
+            { $project: { _id: 0, name: 1 } },
+          ],
           as: "adGroup",
         },
       },
@@ -1803,51 +1805,28 @@ exports.manualListKeywordsFromAmazon = async (req, res) => {
             await createCronHistory.save();
           }
 
-          let keywords = [];
-
-          const spKeywords = await getSPkeywords(
+          await getSPkeywords(
             i.configId,
             i.profileId,
             checkConfigAds,
             i.currencyCode,
             i.timezone,
-            reportDate
+            reportDate,
+            async (pageItems) => {
+              await upsertKeywordPage(pageItems, [reportDate]);
+            }
           );
-          const spTargets = await getSPtargets(
+          await getSPtargets(
             i.configId,
             i.profileId,
             checkConfigAds,
             i.currencyCode,
             i.timezone,
-            reportDate
+            reportDate,
+            async (pageItems) => {
+              await upsertKeywordPage(pageItems, [reportDate]);
+            }
           );
-
-          keywords = keywords.concat(spKeywords, spTargets);
-
-          if (keywords.length > 0) {
-            await Promise.all(
-              keywords.map(async (item) => {
-                const getkeyword = await keywordSchema.findOne({
-                  configId: item.configId,
-                  profileId: item.profileId,
-                  keywordId: item.keywordId,
-                  campaignId: item.campaignId,
-                  adGroupId: item.adGroupId,
-                  reportDate,
-                }).lean();
-                if (!getkeyword) {
-                  let createkeywords = new keywordSchema(item);
-                  await createkeywords.save();
-                } else {
-                  await keywordSchema.findByIdAndUpdate(
-                    { _id: getkeyword._id },
-                    item,
-                    { new: true }
-                  );
-                }
-              })
-            );
-          }
         } else {
           return res.status(203).send({
             message: `Account disconnected in keywords listing.`,
@@ -1926,23 +1905,16 @@ exports.manualGenerateReport = async (req, res) => {
     const endDate = moment().tz(getProfile.timezone).format("YYYY-MM-DD");
     const checkConfigAds = await getAccessToken(getProfile.configId);
     if (checkConfigAds && checkConfigAds.adsAccessToken) {
-      const getCronData = await cronJobHistorySchema.findOne({
+      const createCronHistory = new cronJobHistorySchema({
         configId: getProfile.configId,
         profileId: getProfile.profileId,
         cronName: "Keyword Report",
         status: "PENDING",
         historyDate: startDate,
-      }).lean();
-      if (!getCronData) {
-        const createCronHistory = new cronJobHistorySchema({
-          configId: getProfile.configId,
-          profileId: getProfile.profileId,
-          cronName: "Keyword Report",
-          status: "PENDING",
-          historyDate: startDate,
-        });
-        await createCronHistory.save();
-      }
+        details: { mode: "manual", triggeredAt: new Date() },
+      });
+      await createCronHistory.save();
+      const cronHistoryId = createCronHistory._id;
       let responseSPStatus = "PENDING";
       while (responseSPStatus != "COMPLETED") {
         if (responseSPStatus != "COMPLETED" && responseSPStatus != "ERROR") {
@@ -1963,16 +1935,9 @@ exports.manualGenerateReport = async (req, res) => {
           }
         }
       }
-      const getUpdateCronData = await cronJobHistorySchema.findOne({
-        configId: configId,
-        profileId: profileId,
-        cronName: "Keyword Report",
-        status: "PENDING",
-        historyDate: startDate,
-      }).lean();
-      if (getUpdateCronData) {
+      if (cronHistoryId) {
         await cronJobHistorySchema.findByIdAndUpdate(
-          { _id: getUpdateCronData._id },
+          { _id: cronHistoryId },
           {
             status: "COMPLETED",
           },

@@ -55,6 +55,36 @@ The dashboard includes a **multi-metric trend chart** (Sales, Spend, ACoS, ROAS,
 ### Product Performance Grid & Smart Insights
 ![Product Analytics — Performance Grid & Smart Insights](/guide-images/dashboard_insights.png)
 The **Top Products** grid is a sortable, filterable AG Grid table showing per-product metrics including Title, ASIN, SKU and AI-driven labels like **Scale**, **Optimize**, **Fix Listing**, or **Stop Ads**.
+
+### Hourly Ad Blackouts
+The **Hourly Ad Blackouts** widget monitors your live **Amazon Marketing Stream** hourly traffic (\`sp-traffic\`, \`sb-traffic\`, \`sd-traffic\`) and alerts you within the hour when an active campaign or ad group suddenly drops to **0 impressions** during an hour that normally receives traffic.
+- **False-Alarm Protection:** Evaluates each completed hour only when the entity averaged at least 100 impressions in that same hour-of-day over the prior 7 days and the profile's Marketing Stream is actively receiving events.
+- **On-Demand Root Cause Diagnostics:** Checks live Amazon Ads serving-status fields, SB/SD creative moderation reviews, portfolio caps, SP-API Buy Box ownership, listing suppression/ineligibility issues, and automated rule pauses—explaining the exact cause in plain words.
+- **Auto-Resolution & Dismiss:** Alerts resolve automatically once impressions resume or the ad is intentionally paused, and can be dismissed directly from the dashboard card.
+
+### Performance Decline & Root Cause Triage
+The **Performance Decline & Root Cause Triage** card acts as an intelligent diagnostic radar for campaigns suffering sustained, statistically significant performance degradation. Rather than alerting on normal day-to-day volatility, it evaluates comparative performance across dual time windows with automated root cause correlation.
+
+- **48-Hour Sales Attribution Buffer:** Automatically excludes the last 2 days from the comparison to account for Amazon Ads 48-hour sales attribution lag and prevent false alarms from pending sales data.
+- **Evaluation Windows:** Toggle between **7D**, **14D** (default), and **30D** to diagnose short-term anomalies vs. medium-term and monthly performance trends.
+- **Decline Scenarios & Classification:**
+  - **Traffic Blackout (Critical):** Impressions and clicks both dropped by 60% or more. The system checks for campaign/target pauses, out-of-stock ASINs, Buy Box loss, or recent downward bid cuts.
+  - **Bleeding Ad (Critical):** Orders fell by 30% or more and Conversion Rate (CVR) dropped by 35% or more while spend and clicks remained steady. Correlates with wasted search terms (queries spending 10x CPC or more with 0 orders) or listing price increases.
+  - **Bidding War (Warning):** CPC surged by 25% or more while clicks remained flat or fell and ACoS degraded. Correlates with recent bid/placement raises or intense competitor bidding.
+  - **Ad Fatigue (Warning):** Click-Through Rate (CTR) dropped by 30% or more while impressions remained steady. Checks for rival price undercutting or Buy Box loss reducing click appeal.
+  - **Budget Starvation (Warning):** Campaign runs out of budget early (time in budget under 65% across 2 or more days) despite maintaining good, profitable ACoS.
+  - **General Decay (Warning):** Sales fell by 20% or more, or ACoS degraded by 25% or more without matching a single isolated pattern.
+- **Evidence Confidence Levels:**
+  - **Confirmed:** Root cause directly verified by empirical internal evidence (audit log change history, out-of-stock alerts, Buy Box loss, or wasted search terms).
+  - **Likely:** When no internal changes occurred, the system highlights the most probable external market driver (e.g., competitor price moves or market bid escalations).
+- **Interactive Severity Tag Filtering:** Click the **Critical** or **Warnings** count tags in the card header to filter the list instantly. Clicking an active tag toggles it off to display all declining campaigns.
+- **Cached Pagination:** Paginates 6 campaign cards per page with instant Redis-cached page navigation.
+- **Direct Campaign Access:** Click the campaign name or external link icon to jump straight into the campaign management tab for immediate action.
+
+### Out-of-Stock Products in Running Ads
+Located directly on the Executive Dashboard, this widget highlights campaigns that are actively spending budget on product ads whose advertised ASIN is currently **Out of Stock** on Amazon.
+- **Spend 7D:** Displays the advertising spend accumulated on the out-of-stock product over the past 7 days.
+- **Inventory Sync:** Continuously correlates campaign status with live catalog availability to prevent wasted ad spend when products cannot be purchased.
     `
   },
   {
@@ -273,6 +303,13 @@ Analyze the current performance and health of all active and paused targeting it
 Identifies new targeting opportunities from your high-performing search terms.
 - **Add As Keyword**: Graduate profitable terms into your campaigns.
 - **Add As Negative Keyword**: Quickly eliminate wasteful spend by adding low-performing suggestions as negatives.
+
+### Campaign Detail Targeting & Ad Group Grouping
+Within individual campaign targeting views, advanced sorting and grouping options give you granular oversight:
+- **Group by Ad Group Toggle**: Switch the toggle ON to group targeting records by their parent Ad Group, keeping all keywords and targets within the same Ad Group together.
+- **Ad Group Sorting**: When grouped, sorting by metrics (Spend, ACoS, Clicks, Bid) sorts records within each respective Ad Group cluster.
+- **Persistent Total Row**: The summary Total row remains fixed at the bottom of the table during sorting for continuous KPI tracking.
+- **Targeting Bid History Modal**: Click the "History" button on any target row to view complete historical bid changes, timestamps, old bids, new bids, old ACoS, and change sources (e.g., Update Targeting Bid, Amazon Marketing Stream).
     `
   },
   {
@@ -540,6 +577,11 @@ Manage your Amazon Advertising API authorizations.
 ![Seller Configuration Dashboard](/guide-images/seller_config_dashboard.png)
 Manage the connection to the Amazon Selling Partner (SP) API for inventory, orders, and P/L data.
 - **Identity Mapping**: Monitor Marketplace ID, Seller ID, and SP Refresh Token health.
+- **Amazon Appstore Connection**: Authorize directly via the official Amazon Selling Partner Appstore by clicking "Authorize Now" on the AdvertiseIQ listing.
+- **Automated Connection Notification**: Upon first-time authorization, AdvertiseIQ immediately dispatches a formatted notification email with full seller, user, organization, and profile metadata.
+- **Automatic Account Linking**: The system automatically pairs your Selling Partner Seller ID with matching Advertising profiles to keep analytics synchronized.
+- **Duplicate Prevention**: Re-authorizations and automatic token refreshes are safeguarded to prevent duplicate alerts.
+- **Data Protection & Deletion Guard**: If disconnected, data enters a 30-day protected grace period with automated reminders before permanent purging.
 
 ### 3. Campaign Setting
 ![Campaign Global Settings](/guide-images/campaign_settings.png)
@@ -998,6 +1040,15 @@ The Recommendation modal now supports dynamic cell renderers, allowing direct in
 
 ### Minimum Bid Validation
 When applying bid changes through recommendations, the system validates against a minimum bid threshold with currency-aware handling, preventing invalid bid submissions.
+
+### Bids Below Marketplace Minimum
+The Recommendations module includes a Bids Below Marketplace Minimum option in the performance filter.
+- Shows targets with proposed bids below the minimum allowed in the selected marketplace.
+- Displays the minimum bid for the selected marketplace.
+
+### Recommendation History & Review Datatable
+- **Dark-Themed Datatable UI**: Matches the modern dark table styling with status tags, bid transition badges (Old Bid → New Bid), ACoS, spend, and relative change timestamps.
+- **Audit Traceability**: Review past recommendation actions, approval states, and execution history directly within the modal.
     `
   },
   {
@@ -1079,6 +1130,62 @@ An **AI-Powered Chatbot** widget is now available on all pages for subscribed us
 - **Interactive Messaging**: Chat with an AI assistant that can escalate to human support when needed via an integrated conversation flow.
 - **Ticket Creation**: When the AI cannot resolve an issue, the chatbot can create a support ticket automatically, with optional CC email fields.
 - **Ticket Case Log**: View previously created support tickets, their status (open, pending, resolved), and timestamps directly from the chatbot.
+    `
+  },
+  {
+    id: "ai-credits",
+    title: "34. AI Credits",
+    icon: "AutoAwesome",
+    color: "#2374F2",
+    role: "client",
+    content: `
+### One AI Credit Wallet for Your Organization
+![AI Credits page](/guide-images/ai_credits_page.png)
+Every AI feature — **AI Assistant**, **Optimize with AI**, **A+ Content**, **AI listing generation** and **Campaign AI Analysis** — uses credits from one wallet shared by everyone in your organization. Open it from your profile menu → **AI Credits**, or click the credit badge shown next to any AI feature.
+
+**How credits work**:
+- **Monthly credits**: Your plan gives your organization a monthly allowance. It refills on the 1st of every month (UTC); unused monthly credits don't carry over.
+- **Purchased credits**: Credits you buy never expire, are kept at every monthly reset, and are used only after the monthly credits run out.
+- **What a request costs**: Text AI is charged by tokens (input and output), A+ Content images per image. Failed requests and cached results are free.
+- **Running out**: When no credits are left, AI features pause until the next refill or until more credits are bought.
+
+**Buying more credits** (organization owner):
+- In **Buy more credits**, pick a package and click **Buy** — you pay securely on Stripe in your country's currency.
+- **Need a different amount?** Under the packages, enter any whole number of credits within the limits shown (for example 100 to 50,000). The total updates as you type; click **Buy N credits** to pay on Stripe. The price per credit is the one set for your region.
+- The credits are added as soon as the payment is confirmed. Card payments are instant; bank payments are added when they clear.
+- If you cancel the checkout, nothing is charged. Team members see the packages but only the owner can buy.
+
+**History**:
+- **AI requests**: every AI request, who ran it, the AI model, input/output tokens and the credits charged.
+- **Credit history**: monthly allowances, purchases, usage, month closes and adjustments.
+- **Payments** (owner): every purchase with its status — Paid, Pending, Failed or Cancelled.
+    `
+  },
+  {
+    id: "ai-credit-management",
+    title: "29. AI Credit Management",
+    icon: "AutoAwesome",
+    color: "#2374F2",
+    role: "superadmin",
+    content: `
+### Managing AI Credits Across Organizations
+![AI Credit Management](/guide-images/ai_credit_management.png)
+**AI Credit Management** in the Super Admin sidebar controls how AI usage is charged and lets you sell extra credits.
+
+**Tabs**:
+- **Overview**: Credits and tokens used this month across all organizations, by feature and AI model, and the top organizations.
+- **Organizations**: Each organization's monthly allowance, usage, available and purchased credits. Add or remove credits (with a reason) or give an organization its own monthly allowance.
+- **Usage log**: Every AI request across all organizations.
+- **Credit packages**: Create the packages customers can buy — credits, default price and currency, an optional price per pricing region, "Most popular" badge, display order — and switch them on or off. Deleting a package hides it; past purchases are kept.
+- **Custom amount** (under the packages): let buyers choose their own number of credits. Turn on **Allow custom amounts**, set the **price per credit** (e.g. 0.019 USD; fractions of a cent are fine) and currency, the **minimum** and **maximum** (defaults 100 / 50,000; any whole number in between can be bought), and optionally a price per credit for each pricing region. An example total is shown as you type. A warning lists any package that would cost more per credit than the custom amount, so you can keep packages the better deal. Saving is refused if the smallest amount would be below Stripe's minimum charge.
+
+**Currency is detected automatically**, the same way as plan prices: the buyer's country (from Cloudflare) picks their pricing region, and they see and pay that region's price in its currency. Set a package's region prices with the globe button (**Regional Prices**) on its row; regions left empty, and countries outside every region, pay the package's default price. The regions themselves are managed on the **Plans** page under **Pricing Regions**, which also lists each region's credit package prices. The line under the Credit packages title shows the country detected for your own browser and which price applies there.
+- **Payments**: Every purchase with its status (Paid, Pending, Failed, Cancelled) and the reason when it didn't go through.
+- **Settings**: Credits per 1,000 input/output tokens, per-model rates, credits per generated image, standard monthly credits and the credit-limit switch.
+
+**Monthly allowance per plan**: set **AI credits / month** on each plan in **Plans**.
+
+**Payments are safe to retry**: credits for a payment are added only once, whether Stripe's webhook or the buyer's return to the app confirms it first. The Stripe webhook must send the checkout.session.completed, checkout.session.async_payment_succeeded, checkout.session.async_payment_failed, checkout.session.expired and payment_intent.payment_failed events.
     `
   },
 ];

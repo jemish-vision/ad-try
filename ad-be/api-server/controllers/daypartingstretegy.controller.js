@@ -2,6 +2,7 @@ const { validateCampaignAssignment } = require("../helper/ruleCampaignAssignment
 const mongoose = require("mongoose");
 const { retryWithBackoff } = require("../helper/retryHelper");
 const crypto = require("crypto");
+const { insertOperationHistory, historyPersistenceError } = require("../helper/operationHistory");
 
 const moment = require("moment-timezone");
 const pLimit = require("p-limit").default;
@@ -34,27 +35,27 @@ const amazonAxios = require("../helper/amazonAxios");
 const { processBatchUpdates } = require("../services/amazonBatchService");
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
 const { logAudit } = require("../helpers/auditHelper");
+const { auditValues, ruleAuditFields } = require("../helpers/auditChanges");
 const { write_logs } = require("../../winston/utility/logger");
 
-const safeInsertHistoryDocs = async (docs) => {
-  if (!docs || !docs.length) return;
-  try {
-    const thirtySecondsAgo = new Date(Date.now() - 30 * 1000);
-    const existing = await campaignChangeHistorySchema.find({
-      configId: docs[0]?.configId,
-      profileId: docs[0]?.profileId,
-      createdAt: { $gte: thirtySecondsAgo },
-    }).select("changeLevel changeType newValue").lean();
+const safeInsertHistoryDocs = (docs, operationId) =>
+  insertOperationHistory(campaignChangeHistorySchema, docs, operationId);
 
-    const existingKeys = new Set(existing.map((e) => `${e.changeLevel}_${e.changeType}_${e.newValue}`));
-    const deduplicated = docs.filter((d) => !existingKeys.has(`${d.changeLevel}_${d.changeType}_${d.newValue}`));
-
-    if (deduplicated.length > 0) {
-      await campaignChangeHistorySchema.insertMany(deduplicated, { ordered: false });
-    }
-  } catch (err) {
-    console.error("Error in safeInsertHistoryDocs:", err?.message || err);
+// Each configured slot occurrence is one apply operation. A revert belongs to
+// the persisted run being undone, including a revert before the next slot.
+const daypartingHistoryOperation = (rule, now, activeSlot, history, phase) => {
+  if (!rule?._id) throw historyPersistenceError("Dayparting rule identity is required");
+  if (phase === "revert") {
+    if (!history?._id) throw historyPersistenceError("Dayparting revert history identity is required");
+    return ["dayparting", String(rule._id), String(history._id), phase].join(":");
   }
+  if (phase !== "apply" || !now?.isValid?.() || !activeSlot ||
+    [activeSlot.startTime, activeSlot.endTime, activeSlot.multiplier]
+      .some(value => value === null || value === undefined || value === "")) {
+    throw historyPersistenceError("Dayparting apply slot identity is required");
+  }
+  return JSON.stringify(["dayparting", String(rule._id), now.format("YYYY-MM-DD"),
+    rule.bidChangeType, activeSlot.startTime, activeSlot.endTime, activeSlot.multiplier, phase]);
 };
 
 exports.getAllDayparting = async (req, res) => {
@@ -89,41 +90,71 @@ exports.getAllDayparting = async (req, res) => {
       matchStage.name = { $regex: new RegExp(RegExp.escape(`${searchName}`?.trim()), "i") };
     }
 
+    // Dayparting rules are stored in ONE shared collection, with campaigns keyed
+    // by ad type (campaignIds.{SP,SB,SD}). The campaign-name join is the only
+    // ad-type-specific part. Under "All" (AD_TYPE_COLLECTIONS has no "All" key)
+    // resolve names across all three campaign collections and combine, instead
+    // of the single per-type lookup.
+    const isAll = adType === "All";
+    const unionTypes = ["SP", "SB", "SD"];
+
+    const campaignLookup = (type, as) => ({
+      $lookup: {
+        from: AD_TYPE_COLLECTIONS?.[type]?.["campaign"],
+        let: { campaignIds: { $ifNull: [`$campaignIds.${type}`, []] }, profileId: "$profileId" },
+        pipeline: [
+          { $match: { $expr: { $and: [{ $in: ["$campaignId", "$$campaignIds"] }, { $eq: ["$profileId", "$$profileId"] }] } } },
+          { $sort: { updatedAt: -1 } },
+          {
+            $group: {
+              _id: "$campaignId",
+              campaignId: { $first: "$campaignId" },
+              name: { $first: "$name" },
+              status: { $first: "$status" },
+            },
+          },
+          { $project: { _id: 0, campaignId: 1, name: 1, status: 1, ...(isAll && { adType: { $literal: type } }) } },
+        ],
+        as,
+      },
+    });
+
+    let lookupStages;
+    let usedIdsField;
+    if (isAll) {
+      lookupStages = [
+        ...unionTypes.map((type) => campaignLookup(type, `campaignDetails_${type}`)),
+        {
+          $addFields: {
+            campaignDetails: { $concatArrays: unionTypes.map((t) => ({ $ifNull: [`$campaignDetails_${t}`, []] })) },
+            allCampaignIds: { $concatArrays: unionTypes.map((t) => ({ $ifNull: [`$campaignIds.${t}`, []] })) },
+          },
+        },
+        { $project: unionTypes.reduce((acc, t) => ({ ...acc, [`campaignDetails_${t}`]: 0 }), {}) },
+      ];
+      usedIdsField = "$allCampaignIds";
+    } else {
+      lookupStages = [campaignLookup(adType, "campaignDetails")];
+      usedIdsField = `$campaignIds.${adType}`;
+    }
+
     const pipeline = [
       { $match: matchStage },
       { $sort: { createdAt: -1 } },
-      {
-        $lookup: {
-          from: AD_TYPE_COLLECTIONS?.[adType]?.["campaign"],
-          let: { campaignIds: `$campaignIds.${adType}`, profileId: "$profileId" },
-          pipeline: [
-            { $match: { $expr: { $and: [{ $in: ["$campaignId", "$$campaignIds"] }, { $eq: ["$profileId", "$$profileId"] }] } } },
-            { $sort: { updatedAt: -1 } },
-            {
-              $group: {
-                _id: "$campaignId",
-                campaignId: { $first: "$campaignId" },
-                name: { $first: "$name" },
-                status: { $first: "$status" },
-              },
-            },
-            { $project: { _id: 0, campaignId: 1, name: 1, status: 1 } },
-          ],
-          as: "campaignDetails",
-        },
-      },
+      ...lookupStages,
       {
         $facet: {
           data: [
             { $skip: skip },
             { $limit: limit },
+            ...(isAll ? [{ $project: { allCampaignIds: 0 } }] : []),
           ],
           totalCount: [
             { $count: "count" },
           ],
           usedCampaignIds: [
-            { $unwind: `$campaignIds.${adType}` },
-            { $group: { _id: null, campaignIds: { $addToSet: `$campaignIds.${adType}` } } },
+            { $unwind: usedIdsField },
+            { $group: { _id: null, campaignIds: { $addToSet: usedIdsField } } },
           ],
         },
       },
@@ -147,7 +178,7 @@ exports.getAllDayparting = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[getAllDayparting Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getAllDayparting Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     console.error("Get Dayparting Error:", error);
 
     return res.status(500).send({
@@ -280,7 +311,7 @@ exports.createDayparting = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[getTargetNames Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getTargetNames Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     console.error("Create Dayparting Error:", error);
 
     return res.status(500).send({
@@ -328,6 +359,7 @@ exports.updateDayparting = async (req, res) => {
       });
     }
 
+    const previousValue = auditValues(existingRule, ruleAuditFields);
     /* ---------- UPDATE RULE ---------- */
     existingRule.name = name;
     existingRule.type = type;
@@ -408,6 +440,9 @@ exports.updateDayparting = async (req, res) => {
     await existingRule.save();
 
     await logAudit("DAYPARTING_RULE_UPDATE", `Updated dayparting rule: ${existingRule?.name}`, {
+      configId: existingRule.configId, profileId: existingRule.profileId,
+      resourceType: "rule", resourceId: String(existingRule._id),
+      previousValue, newValue: auditValues(existingRule, ruleAuditFields),
       name: existingRule?.name,
       type: existingRule?.type,
       frequency: existingRule?.frequency,
@@ -425,7 +460,7 @@ exports.updateDayparting = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[getTargetNames Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getTargetNames Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     console.error("Update Dayparting Error:", error);
 
     return res.status(500).send({
@@ -489,7 +524,7 @@ exports.statusChangeDayparting = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[statusChangeDayparting Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[statusChangeDayparting Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     console.error("Dayparting Status Change Error:", error);
 
     return res.status(500).send({
@@ -536,7 +571,7 @@ exports.deleteDayparting = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[deleteDayparting Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[deleteDayparting Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     console.error("Delete Dayparting Error:", error);
 
     return res.status(500).send({
@@ -547,7 +582,7 @@ exports.deleteDayparting = async (req, res) => {
   }
 };
 
-const updateSPTargetingBidInternal = async (profile, rule, targetingList, bidMap, reportDate) => {
+const updateSPTargetingBidInternal = async (profile, rule, targetingList, bidMap, reportDate, operationId) => {
   const checkConfigAds = await getAccessToken(rule?.configId);
 
   try {
@@ -647,6 +682,9 @@ const updateSPTargetingBidInternal = async (profile, rule, targetingList, bidMap
           changeLevel: t.campaignId,
           changeType: "Cron Job: Dayparting rule updated a targeting bid",
           targeting: t.targeting,
+          matchType: t.matchType || t.match_type,
+          targetId: t.targetId,
+          adGroupId: t.adGroupId,
           oldValue,
           newValue,
           updatedFrom: "Targeting",
@@ -671,7 +709,7 @@ const updateSPTargetingBidInternal = async (profile, rule, targetingList, bidMap
 
       /* ---------- EXECUTE WRITES ---------- */
       if (historyDocs.length) {
-        await safeInsertHistoryDocs(historyDocs);
+        await safeInsertHistoryDocs(historyDocs, operationId);
       }
 
       if (bulkUpdates.length) {
@@ -685,6 +723,7 @@ const updateSPTargetingBidInternal = async (profile, rule, targetingList, bidMap
     }
 
   } catch (err) {
+    if (err?.historyPersistenceFailure) throw err;
     cron_logs({
       message: `Targeting bid update failed - ${err}`,
       log_type: "error",
@@ -736,7 +775,7 @@ async function sponsoredProductTargtingDayparting({ rule, profile, campaignIds, 
     if (eligibleTargeting.length > 0) {
 
       if (activeSlot.multiplier === 1) {
-        await updateSPTargetingBidInternal(profile, rule, eligibleTargeting, history?.baseTargetingBid?.SP, currentDate);
+        await updateSPTargetingBidInternal(profile, rule, eligibleTargeting, history?.baseTargetingBid?.SP, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
       } else {
         Object.entries(history.baseTargetingBid.SP).forEach(([k, v]) => {
           if (eligibleTargeting.filter(r => r.targetId == k)?.length > 0) {
@@ -744,7 +783,7 @@ async function sponsoredProductTargtingDayparting({ rule, profile, campaignIds, 
           }
         });
 
-        await updateSPTargetingBidInternal(profile, rule, eligibleTargeting, appliedBidMap, currentDate);
+        await updateSPTargetingBidInternal(profile, rule, eligibleTargeting, appliedBidMap, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
       }
 
     }
@@ -769,7 +808,7 @@ async function sponsoredProductTargtingDayparting({ rule, profile, campaignIds, 
     });
 
     if (activeSlot.multiplier !== 1) {
-      await updateSPTargetingBidInternal(profile, rule, eligibleTargeting, appliedBidMap, currentDate);
+      await updateSPTargetingBidInternal(profile, rule, eligibleTargeting, appliedBidMap, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
     }
 
     return {
@@ -784,7 +823,7 @@ async function sponsoredProductTargtingDayparting({ rule, profile, campaignIds, 
   /* ---------- REVERT ---------- */
   else if (!activeSlot && history) {
     if (history.multiplier !== 1 && history.multiplier !== 0) {
-      await updateSPTargetingBidInternal(profile, rule, targetingList, history.baseTargetingBid.SP, currentDate);
+      await updateSPTargetingBidInternal(profile, rule, targetingList, history.baseTargetingBid.SP, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
     }
     return {
       spExecutionState: null,
@@ -805,7 +844,7 @@ async function sponsoredProductTargtingDayparting({ rule, profile, campaignIds, 
 
 }
 
-const updateSBTargetingBidInternal = async (profile, rule, targetingList, bidMap, reportDate) => {
+const updateSBTargetingBidInternal = async (profile, rule, targetingList, bidMap, reportDate, operationId) => {
   const checkConfigAds = await getAccessToken(rule?.configId);
 
   try {
@@ -904,6 +943,9 @@ const updateSBTargetingBidInternal = async (profile, rule, targetingList, bidMap
           changeLevel: t.campaignId,
           changeType: "Cron Job: Dayparting rule updated a targeting bid",
           targeting: t.targeting,
+          matchType: t.matchType || t.match_type,
+          targetId: t.targetId,
+          adGroupId: t.adGroupId,
           oldValue,
           newValue,
           updatedFrom: "Targeting",
@@ -928,7 +970,7 @@ const updateSBTargetingBidInternal = async (profile, rule, targetingList, bidMap
 
       /* ---------- EXECUTE WRITES ---------- */
       if (historyDocs.length) {
-        await safeInsertHistoryDocs(historyDocs);
+        await safeInsertHistoryDocs(historyDocs, operationId);
       }
 
       if (bulkUpdates.length) {
@@ -942,6 +984,7 @@ const updateSBTargetingBidInternal = async (profile, rule, targetingList, bidMap
     }
 
   } catch (err) {
+    if (err?.historyPersistenceFailure) throw err;
     cron_logs({
       message: `Targeting bid update failed - ${err}`,
       log_type: "error",
@@ -991,7 +1034,7 @@ async function sponsoredBrandTargtingDayparting({ rule, profile, campaignIds, ac
     if (targetingList.length > 0) {
 
       if (activeSlot.multiplier === 1) {
-        await updateSBTargetingBidInternal(profile, rule, targetingList, history?.baseTargetingBid?.SB, currentDate);
+        await updateSBTargetingBidInternal(profile, rule, targetingList, history?.baseTargetingBid?.SB, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
       } else {
         Object.entries(history.baseTargetingBid.SB).forEach(([k, v]) => {
           if (targetingList.filter(r => r.targetId == k)?.length > 0) {
@@ -999,7 +1042,7 @@ async function sponsoredBrandTargtingDayparting({ rule, profile, campaignIds, ac
           }
         });
 
-        await updateSBTargetingBidInternal(profile, rule, targetingList, appliedBidMap, currentDate);
+        await updateSBTargetingBidInternal(profile, rule, targetingList, appliedBidMap, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
       }
 
     }
@@ -1024,7 +1067,7 @@ async function sponsoredBrandTargtingDayparting({ rule, profile, campaignIds, ac
     });
 
     if (activeSlot.multiplier !== 1) {
-      await updateSBTargetingBidInternal(profile, rule, targetingList, appliedBidMap, currentDate);
+      await updateSBTargetingBidInternal(profile, rule, targetingList, appliedBidMap, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
     }
 
     return {
@@ -1039,7 +1082,7 @@ async function sponsoredBrandTargtingDayparting({ rule, profile, campaignIds, ac
   /* ---------- REVERT ---------- */
   else if (!activeSlot && history) {
     if (history.multiplier !== 1 && history.multiplier !== 0) {
-      await updateSBTargetingBidInternal(profile, rule, targetingList, history.baseTargetingBid.SB, currentDate);
+      await updateSBTargetingBidInternal(profile, rule, targetingList, history.baseTargetingBid.SB, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
     }
     return {
       sbExecutionState: null,
@@ -1059,7 +1102,7 @@ async function sponsoredBrandTargtingDayparting({ rule, profile, campaignIds, ac
 
 }
 
-const updateSDTargetingBidInternal = async (profile, rule, targetingList, bidMap, reportDate) => {
+const updateSDTargetingBidInternal = async (profile, rule, targetingList, bidMap, reportDate, operationId) => {
   const checkConfigAds = await getAccessToken(rule?.configId);
 
   try {
@@ -1132,6 +1175,9 @@ const updateSDTargetingBidInternal = async (profile, rule, targetingList, bidMap
           changeLevel: t.campaignId,
           changeType: "Cron Job: Dayparting rule updated a targeting bid",
           targeting: t.targeting,
+          matchType: t.matchType || t.match_type,
+          targetId: t.targetId,
+          adGroupId: t.adGroupId,
           oldValue,
           newValue,
           updatedFrom: "Targeting",
@@ -1156,7 +1202,7 @@ const updateSDTargetingBidInternal = async (profile, rule, targetingList, bidMap
 
       /* ---------- EXECUTE WRITES ---------- */
       if (historyDocs.length) {
-        await safeInsertHistoryDocs(historyDocs);
+        await safeInsertHistoryDocs(historyDocs, operationId);
       }
 
       if (bulkUpdates.length) {
@@ -1170,6 +1216,7 @@ const updateSDTargetingBidInternal = async (profile, rule, targetingList, bidMap
     }
 
   } catch (err) {
+    if (err?.historyPersistenceFailure) throw err;
     cron_logs({
       message: `Targeting bid update failed - ${err}`,
       log_type: "error",
@@ -1219,7 +1266,7 @@ async function sponsoredDisplayTargtingDayparting({ rule, profile, campaignIds, 
     if (targetingList.length > 0) {
 
       if (activeSlot.multiplier === 1) {
-        await updateSDTargetingBidInternal(profile, rule, targetingList, history?.baseTargetingBid?.SD, currentDate);
+        await updateSDTargetingBidInternal(profile, rule, targetingList, history?.baseTargetingBid?.SD, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
       } else {
         Object.entries(history.baseTargetingBid.SD).forEach(([k, v]) => {
           if (targetingList.filter(r => r.targetId == k)?.length > 0) {
@@ -1227,7 +1274,7 @@ async function sponsoredDisplayTargtingDayparting({ rule, profile, campaignIds, 
           }
         });
 
-        await updateSDTargetingBidInternal(profile, rule, targetingList, appliedBidMap, currentDate);
+        await updateSDTargetingBidInternal(profile, rule, targetingList, appliedBidMap, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
       }
 
     }
@@ -1252,7 +1299,7 @@ async function sponsoredDisplayTargtingDayparting({ rule, profile, campaignIds, 
     });
 
     if (activeSlot.multiplier !== 1) {
-      await updateSDTargetingBidInternal(profile, rule, targetingList, appliedBidMap, currentDate);
+      await updateSDTargetingBidInternal(profile, rule, targetingList, appliedBidMap, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
     }
 
     return {
@@ -1267,7 +1314,7 @@ async function sponsoredDisplayTargtingDayparting({ rule, profile, campaignIds, 
   /* ---------- REVERT ---------- */
   else if (!activeSlot && history) {
     if (history.multiplier !== 1 && history.multiplier !== 0) {
-      await updateSDTargetingBidInternal(profile, rule, targetingList, history.baseTargetingBid.SD, currentDate);
+      await updateSDTargetingBidInternal(profile, rule, targetingList, history.baseTargetingBid.SD, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
     }
     return {
       sdExecutionState: null,
@@ -1352,7 +1399,7 @@ async function handleTargetingDayparting({ rule, profile, activeSlot, now }) {
 
 }
 
-const updateSPCampaignBudgetInternal = async (profile, rule, campaignList, campaignMap, reportDate) => {
+const updateSPCampaignBudgetInternal = async (profile, rule, campaignList, campaignMap, reportDate, operationId) => {
   const checkConfigAds = await getAccessToken(rule?.configId);
 
   const campaignIdSet = new Set(campaignList.map(c => c.campaignId));
@@ -1377,71 +1424,72 @@ const updateSPCampaignBudgetInternal = async (profile, rule, campaignList, campa
     const successIds = new Set(successfulItems.map(c => String(c.campaignId)));
     if (successIds.size === 0) return;
 
-      const existingCampaigns = await campaignSchema.find({ campaignId: { $in: campaignIds }, reportDate }).lean();
+    const existingCampaigns = await campaignSchema.find({ campaignId: { $in: campaignIds }, reportDate }).lean();
 
-      const oldValueMap = {};
-      existingCampaigns.forEach(cp => {
-        if (cp.campaignId && !isNaN(cp.budget)) {
-          oldValueMap[cp.campaignId] = Number(cp.budget);
-        }
+    const oldValueMap = {};
+    existingCampaigns.forEach(cp => {
+      if (cp.campaignId && !isNaN(cp.budget)) {
+        oldValueMap[cp.campaignId] = Number(cp.budget);
+      }
+    });
+
+    const historyDocs = [];
+    const bulkUpdates = [];
+
+    for (const [campaignId] of Object.entries(campaignMap)) {
+
+      // 🔹 Skip if Amazon rejected this campaign
+      if (successIds.size > 0 && !successIds.has(String(campaignId))) continue;
+
+      const oldValue = oldValueMap[campaignId];
+      const newValue = campaignMap[campaignId]
+
+      // 🔹 Skip if no change
+      if (Number(oldValue) === Number(newValue)) continue;
+
+      /* ---------- HISTORY ---------- */
+      historyDocs.push({
+        configId: rule?.configId,
+        profileId: profile?.profileId,
+        changeLevel: campaignId,
+        changeType: "Cron Job: Dayparting rule updated Budget",
+        oldValue,
+        newValue,
+        updatedFrom: "Campaign",
+        source: "DAYPARTING",
+        userId: rule?.userId,
+        type: "SP"
       });
 
-      const historyDocs = [];
-      const bulkUpdates = [];
-
-      for (const [campaignId] of Object.entries(campaignMap)) {
-
-        // 🔹 Skip if Amazon rejected this campaign
-        if (successIds.size > 0 && !successIds.has(String(campaignId))) continue;
-
-        const oldValue = oldValueMap[campaignId];
-        const newValue = campaignMap[campaignId]
-
-        // 🔹 Skip if no change
-        if (Number(oldValue) === Number(newValue)) continue;
-
-        /* ---------- HISTORY ---------- */
-        historyDocs.push({
-          configId: rule?.configId,
-          profileId: profile?.profileId,
-          changeLevel: campaignId,
-          changeType: "Cron Job: Dayparting rule updated Budget",
-          oldValue,
-          newValue,
-          updatedFrom: "Campaign",
-          source: "DAYPARTING",
-          userId: rule?.userId,
-          type: "SP"
-        });
-
-        /* ---------- DB UPDATE ---------- */
-        bulkUpdates.push({
-          updateMany: {
-            filter: {
-              campaignId: Number(campaignId),
-              reportDate
-            },
-            update: { $set: { budget: newValue } },
+      /* ---------- DB UPDATE ---------- */
+      bulkUpdates.push({
+        updateMany: {
+          filter: {
+            campaignId: Number(campaignId),
+            reportDate
           },
-        });
-
-      }
-
-      /* ---------- EXECUTE WRITES ---------- */
-      if (historyDocs.length) {
-        await safeInsertHistoryDocs(historyDocs);
-      }
-
-      if (bulkUpdates.length) {
-        await campaignSchema.bulkWrite(bulkUpdates);
-      }
-
-      cron_logs({
-        message: `Dayparting Rule | Profile: ${profile.name} | budget updated for ${bulkUpdates.length} SP campaigns.`,
-        log_type: "info",
+          update: { $set: { budget: newValue } },
+        },
       });
+
+    }
+
+    /* ---------- EXECUTE WRITES ---------- */
+    if (historyDocs.length) {
+      await safeInsertHistoryDocs(historyDocs, operationId);
+    }
+
+    if (bulkUpdates.length) {
+      await campaignSchema.bulkWrite(bulkUpdates);
+    }
+
+    cron_logs({
+      message: `Dayparting Rule | Profile: ${profile.name} | budget updated for ${bulkUpdates.length} SP campaigns.`,
+      log_type: "info",
+    });
 
   } catch (err) {
+    if (err?.historyPersistenceFailure) throw err;
     cron_logs({
       message: `Campaign budget update failed - ${err}`,
       log_type: "error",
@@ -1488,7 +1536,7 @@ async function sponsoredProductBudgetDayparting({ rule, profile, campaignIds, ac
     if (eligibleCampaign.length > 0) {
 
       if (activeSlot.multiplier === 1) {
-        await updateSPCampaignBudgetInternal(profile, rule, eligibleCampaign, history?.baseBudget?.SP, currentDate);
+        await updateSPCampaignBudgetInternal(profile, rule, eligibleCampaign, history?.baseBudget?.SP, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
       } else {
         Object.entries(history.baseBudget.SP).forEach(([k, v]) => {
           if (eligibleCampaign.filter(r => r.campaignId == k)?.length > 0) {
@@ -1496,7 +1544,7 @@ async function sponsoredProductBudgetDayparting({ rule, profile, campaignIds, ac
           }
         });
 
-        await updateSPCampaignBudgetInternal(profile, rule, eligibleCampaign, appliedBudget, currentDate);
+        await updateSPCampaignBudgetInternal(profile, rule, eligibleCampaign, appliedBudget, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
       }
 
     }
@@ -1521,7 +1569,7 @@ async function sponsoredProductBudgetDayparting({ rule, profile, campaignIds, ac
     });
 
     if (activeSlot.multiplier !== 1) {
-      await updateSPCampaignBudgetInternal(profile, rule, eligibleCampaign, appliedBudget, currentDate);
+      await updateSPCampaignBudgetInternal(profile, rule, eligibleCampaign, appliedBudget, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
     }
 
     return {
@@ -1537,7 +1585,7 @@ async function sponsoredProductBudgetDayparting({ rule, profile, campaignIds, ac
   /* ---------- SLOT ENDED (REVERT) ---------- */
   else if (!activeSlot && history) {
     if (history.multiplier !== 1 && history.multiplier !== 0) {
-      await updateSPCampaignBudgetInternal(profile, rule, campaignList, history.baseBudget.SP, currentDate);
+      await updateSPCampaignBudgetInternal(profile, rule, campaignList, history.baseBudget.SP, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
     }
     return {
       spExecutionState: null,
@@ -1554,7 +1602,7 @@ async function sponsoredProductBudgetDayparting({ rule, profile, campaignIds, ac
   }
 }
 
-const updateSBCampaignBudgetInternal = async (profile, rule, campaignList, campaignMap, reportDate) => {
+const updateSBCampaignBudgetInternal = async (profile, rule, campaignList, campaignMap, reportDate, operationId) => {
   const checkConfigAds = await getAccessToken(rule?.configId);
 
   const campaignIdSet = new Set(campaignList.map(c => c.campaignId));
@@ -1579,71 +1627,72 @@ const updateSBCampaignBudgetInternal = async (profile, rule, campaignList, campa
     const successIds = new Set(successfulItems.map(c => String(c.campaignId)));
     if (successIds.size === 0) return;
 
-      const existingCampaigns = await sbCampaignsSchema.find({ campaignId: { $in: campaignIds }, reportDate }).lean();
+    const existingCampaigns = await sbCampaignsSchema.find({ campaignId: { $in: campaignIds }, reportDate }).lean();
 
-      const oldValueMap = {};
-      existingCampaigns.forEach(cp => {
-        if (cp.campaignId && !isNaN(cp.budget)) {
-          oldValueMap[cp.campaignId] = Number(cp.budget);
-        }
+    const oldValueMap = {};
+    existingCampaigns.forEach(cp => {
+      if (cp.campaignId && !isNaN(cp.budget)) {
+        oldValueMap[cp.campaignId] = Number(cp.budget);
+      }
+    });
+
+    const historyDocs = [];
+    const bulkUpdates = [];
+
+    for (const [campaignId] of Object.entries(campaignMap)) {
+
+      // 🔹 Skip if Amazon rejected this campaign
+      if (successIds.size > 0 && !successIds.has(String(campaignId))) continue;
+
+      const oldValue = oldValueMap[campaignId];
+      const newValue = campaignMap[campaignId]
+
+      // 🔹 Skip if no change
+      if (Number(oldValue) === Number(newValue)) continue;
+
+      /* ---------- HISTORY ---------- */
+      historyDocs.push({
+        configId: rule?.configId,
+        profileId: profile?.profileId,
+        changeLevel: campaignId,
+        changeType: "Cron Job: Dayparting rule updated Budget",
+        oldValue,
+        newValue,
+        updatedFrom: "Campaign",
+        source: "DAYPARTING",
+        userId: rule?.userId,
+        type: "SB"
       });
 
-      const historyDocs = [];
-      const bulkUpdates = [];
-
-      for (const [campaignId] of Object.entries(campaignMap)) {
-
-        // 🔹 Skip if Amazon rejected this campaign
-        if (successIds.size > 0 && !successIds.has(String(campaignId))) continue;
-
-        const oldValue = oldValueMap[campaignId];
-        const newValue = campaignMap[campaignId]
-
-        // 🔹 Skip if no change
-        if (Number(oldValue) === Number(newValue)) continue;
-
-        /* ---------- HISTORY ---------- */
-        historyDocs.push({
-          configId: rule?.configId,
-          profileId: profile?.profileId,
-          changeLevel: campaignId,
-          changeType: "Cron Job: Dayparting rule updated Budget",
-          oldValue,
-          newValue,
-          updatedFrom: "Campaign",
-          source: "DAYPARTING",
-          userId: rule?.userId,
-          type: "SB"
-        });
-
-        /* ---------- DB UPDATE ---------- */
-        bulkUpdates.push({
-          updateMany: {
-            filter: {
-              campaignId: Number(campaignId),
-              reportDate
-            },
-            update: { $set: { budget: newValue } },
+      /* ---------- DB UPDATE ---------- */
+      bulkUpdates.push({
+        updateMany: {
+          filter: {
+            campaignId: Number(campaignId),
+            reportDate
           },
-        });
-
-      }
-
-      /* ---------- EXECUTE WRITES ---------- */
-      if (historyDocs.length) {
-        await safeInsertHistoryDocs(historyDocs);
-      }
-
-      if (bulkUpdates.length) {
-        await sbCampaignsSchema.bulkWrite(bulkUpdates);
-      }
-
-      cron_logs({
-        message: `Dayparting Rule | Profile: ${profile.name} | budget updated for ${bulkUpdates.length} SB campaigns.`,
-        log_type: "info",
+          update: { $set: { budget: newValue } },
+        },
       });
+
+    }
+
+    /* ---------- EXECUTE WRITES ---------- */
+    if (historyDocs.length) {
+      await safeInsertHistoryDocs(historyDocs, operationId);
+    }
+
+    if (bulkUpdates.length) {
+      await sbCampaignsSchema.bulkWrite(bulkUpdates);
+    }
+
+    cron_logs({
+      message: `Dayparting Rule | Profile: ${profile.name} | budget updated for ${bulkUpdates.length} SB campaigns.`,
+      log_type: "info",
+    });
 
   } catch (err) {
+    if (err?.historyPersistenceFailure) throw err;
     cron_logs({
       message: `Campaign budget update failed - ${err}`,
       log_type: "error",
@@ -1685,7 +1734,7 @@ async function sponsoredBrandBudgetDayparting({ rule, profile, campaignIds, acti
     if (campaignList.length > 0) {
 
       if (activeSlot.multiplier === 1) {
-        await updateSBCampaignBudgetInternal(profile, rule, campaignList, history?.baseBudget?.SB, currentDate);
+        await updateSBCampaignBudgetInternal(profile, rule, campaignList, history?.baseBudget?.SB, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
       } else {
         Object.entries(history.baseBudget.SB).forEach(([k, v]) => {
           if (campaignList.filter(r => r.campaignId == k)?.length > 0) {
@@ -1693,7 +1742,7 @@ async function sponsoredBrandBudgetDayparting({ rule, profile, campaignIds, acti
           }
         });
 
-        await updateSBCampaignBudgetInternal(profile, rule, campaignList, appliedBudget, currentDate);
+        await updateSBCampaignBudgetInternal(profile, rule, campaignList, appliedBudget, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
       }
 
     }
@@ -1719,7 +1768,7 @@ async function sponsoredBrandBudgetDayparting({ rule, profile, campaignIds, acti
     });
 
     if (activeSlot.multiplier !== 1) {
-      await updateSBCampaignBudgetInternal(profile, rule, campaignList, appliedBudget, currentDate);
+      await updateSBCampaignBudgetInternal(profile, rule, campaignList, appliedBudget, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
     }
 
     return {
@@ -1735,7 +1784,7 @@ async function sponsoredBrandBudgetDayparting({ rule, profile, campaignIds, acti
   /* ---------- SLOT ENDED (REVERT) ---------- */
   else if (!activeSlot && history) {
     if (history.multiplier !== 1 && history.multiplier !== 0) {
-      await updateSBCampaignBudgetInternal(profile, rule, campaignList, history.baseBudget.SB, currentDate);
+      await updateSBCampaignBudgetInternal(profile, rule, campaignList, history.baseBudget.SB, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
     }
     return {
       sbExecutionState: null,
@@ -1754,7 +1803,7 @@ async function sponsoredBrandBudgetDayparting({ rule, profile, campaignIds, acti
 }
 
 
-const updateSDCampaignBudgetInternal = async (profile, rule, campaignList, campaignMap, reportDate) => {
+const updateSDCampaignBudgetInternal = async (profile, rule, campaignList, campaignMap, reportDate, operationId) => {
   const checkConfigAds = await getAccessToken(rule?.configId);
 
   const campaignIdSet = new Set(campaignList.map(c => c.campaignId));
@@ -1779,71 +1828,72 @@ const updateSDCampaignBudgetInternal = async (profile, rule, campaignList, campa
     const successIds = new Set(successfulItems.map(c => String(c.campaignId)));
     if (successIds.size === 0) return;
 
-      const existingCampaigns = await sdCampaignsSchema.find({ campaignId: { $in: campaignIds }, reportDate }).lean();
+    const existingCampaigns = await sdCampaignsSchema.find({ campaignId: { $in: campaignIds }, reportDate }).lean();
 
-      const oldValueMap = {};
-      existingCampaigns.forEach(cp => {
-        if (cp.campaignId && !isNaN(cp.budget)) {
-          oldValueMap[cp.campaignId] = Number(cp.budget);
-        }
+    const oldValueMap = {};
+    existingCampaigns.forEach(cp => {
+      if (cp.campaignId && !isNaN(cp.budget)) {
+        oldValueMap[cp.campaignId] = Number(cp.budget);
+      }
+    });
+
+    const historyDocs = [];
+    const bulkUpdates = [];
+
+    for (const [campaignId] of Object.entries(campaignMap)) {
+
+      // 🔹 Skip if Amazon rejected this campaign
+      if (successIds.size > 0 && !successIds.has(String(campaignId))) continue;
+
+      const oldValue = oldValueMap[campaignId];
+      const newValue = campaignMap[campaignId]
+
+      // 🔹 Skip if no change
+      if (Number(oldValue) === Number(newValue)) continue;
+
+      /* ---------- HISTORY ---------- */
+      historyDocs.push({
+        configId: rule?.configId,
+        profileId: profile?.profileId,
+        changeLevel: campaignId,
+        changeType: "Cron Job: Dayparting rule updated Budget",
+        oldValue,
+        newValue,
+        updatedFrom: "Campaign",
+        source: "DAYPARTING",
+        userId: rule?.userId,
+        type: "SD"
       });
 
-      const historyDocs = [];
-      const bulkUpdates = [];
-
-      for (const [campaignId] of Object.entries(campaignMap)) {
-
-        // 🔹 Skip if Amazon rejected this campaign
-        if (successIds.size > 0 && !successIds.has(String(campaignId))) continue;
-
-        const oldValue = oldValueMap[campaignId];
-        const newValue = campaignMap[campaignId]
-
-        // 🔹 Skip if no change
-        if (Number(oldValue) === Number(newValue)) continue;
-
-        /* ---------- HISTORY ---------- */
-        historyDocs.push({
-          configId: rule?.configId,
-          profileId: profile?.profileId,
-          changeLevel: campaignId,
-          changeType: "Cron Job: Dayparting rule updated Budget",
-          oldValue,
-          newValue,
-          updatedFrom: "Campaign",
-          source: "DAYPARTING",
-          userId: rule?.userId,
-          type: "SD"
-        });
-
-        /* ---------- DB UPDATE ---------- */
-        bulkUpdates.push({
-          updateMany: {
-            filter: {
-              campaignId: Number(campaignId),
-              reportDate
-            },
-            update: { $set: { budget: newValue } },
+      /* ---------- DB UPDATE ---------- */
+      bulkUpdates.push({
+        updateMany: {
+          filter: {
+            campaignId: Number(campaignId),
+            reportDate
           },
-        });
-
-      }
-
-      /* ---------- EXECUTE WRITES ---------- */
-      if (historyDocs.length) {
-        await safeInsertHistoryDocs(historyDocs);
-      }
-
-      if (bulkUpdates.length) {
-        await sdCampaignsSchema.bulkWrite(bulkUpdates);
-      }
-
-      cron_logs({
-        message: `Dayparting Rule | Profile: ${profile.name} | budget updated for ${bulkUpdates.length} SD campaigns.`,
-        log_type: "info",
+          update: { $set: { budget: newValue } },
+        },
       });
+
+    }
+
+    /* ---------- EXECUTE WRITES ---------- */
+    if (historyDocs.length) {
+      await safeInsertHistoryDocs(historyDocs, operationId);
+    }
+
+    if (bulkUpdates.length) {
+      await sdCampaignsSchema.bulkWrite(bulkUpdates);
+    }
+
+    cron_logs({
+      message: `Dayparting Rule | Profile: ${profile.name} | budget updated for ${bulkUpdates.length} SD campaigns.`,
+      log_type: "info",
+    });
 
   } catch (err) {
+    if (err?.historyPersistenceFailure) throw err;
     cron_logs({
       message: `Campaign budget update failed - ${err}`,
       log_type: "error",
@@ -1885,7 +1935,7 @@ async function sponsoredDisplayBudgetDayparting({ rule, profile, campaignIds, ac
     if (campaignList.length > 0) {
 
       if (activeSlot.multiplier === 1) {
-        await updateSDCampaignBudgetInternal(profile, rule, campaignList, history?.baseBudget?.SD, currentDate);
+        await updateSDCampaignBudgetInternal(profile, rule, campaignList, history?.baseBudget?.SD, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
       } else {
         Object.entries(history.baseBudget.SD).forEach(([k, v]) => {
           if (campaignList.filter(r => r.campaignId == k)?.length > 0) {
@@ -1893,7 +1943,7 @@ async function sponsoredDisplayBudgetDayparting({ rule, profile, campaignIds, ac
           }
         });
 
-        await updateSDCampaignBudgetInternal(profile, rule, campaignList, appliedBudget, currentDate);
+        await updateSDCampaignBudgetInternal(profile, rule, campaignList, appliedBudget, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
       }
 
     }
@@ -1918,7 +1968,7 @@ async function sponsoredDisplayBudgetDayparting({ rule, profile, campaignIds, ac
     });
 
     if (activeSlot.multiplier !== 1) {
-      await updateSDCampaignBudgetInternal(profile, rule, campaignList, appliedBudget, currentDate);
+      await updateSDCampaignBudgetInternal(profile, rule, campaignList, appliedBudget, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
     }
 
     return {
@@ -1934,7 +1984,7 @@ async function sponsoredDisplayBudgetDayparting({ rule, profile, campaignIds, ac
   /* ---------- SLOT ENDED (REVERT) ---------- */
   else if (!activeSlot && history) {
     if (history.multiplier !== 1 && history.multiplier !== 0) {
-      await updateSDCampaignBudgetInternal(profile, rule, campaignList, history.baseBudget.SD, currentDate);
+      await updateSDCampaignBudgetInternal(profile, rule, campaignList, history.baseBudget.SD, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
     }
     return {
       sdExecutionState: null,
@@ -2004,7 +2054,7 @@ async function handleBudgetDayparting({ rule, profile, activeSlot, now }) {
 
 }
 
-const updateSPPlacementModifierInternal = async (profile, rule, PlacementList, placementMap, reportDate) => {
+const updateSPPlacementModifierInternal = async (profile, rule, PlacementList, placementMap, reportDate, operationId) => {
   const checkConfigAds = await getAccessToken(rule?.configId);
 
   const campaignIdSet = new Set(PlacementList.map(c => c.campaignId));
@@ -2013,7 +2063,7 @@ const updateSPPlacementModifierInternal = async (profile, rule, PlacementList, p
   const getAmazonPlacement = (placement) => {
     if (placement === "Top of Search") return "PLACEMENT_TOP";
     if (placement === "Rest of Search") return "PLACEMENT_REST_OF_SEARCH";
-    if (placement === "Product pages") return "PLACEMENT_PRODUCT_PAGE";
+    if (placement === "Product Pages") return "PLACEMENT_PRODUCT_PAGE";
     else return null
   }
 
@@ -2056,52 +2106,53 @@ const updateSPPlacementModifierInternal = async (profile, rule, PlacementList, p
 
     for (const [campaignId, placements] of Object.entries(placementMap)) {
       if (!successCampaignIds.has(String(campaignId))) continue;
-        for (const [placement, newValue] of Object.entries(placements)) {
+      for (const [placement, newValue] of Object.entries(placements)) {
 
-          const oldValue = oldValueMap?.[campaignId]?.[placement];
+        const oldValue = oldValueMap?.[campaignId]?.[placement];
 
-          if (Number(oldValue) === Number(newValue)) continue;
+        if (Number(oldValue) === Number(newValue)) continue;
 
-          /* ---------- HISTORY ---------- */
-          historyDocs.push({
-            configId: rule?.configId,
-            profileId: profile?.profileId,
-            changeLevel: campaignId,
-            changeType: "Cron Job: Dayparting rule updated placement",
-            placement,
-            oldValue,
-            newValue,
-            updatedFrom: "Placement",
-            source: "DAYPARTING",
-            userId: rule?.userId,
-            type: "SP"
-          });
+        /* ---------- HISTORY ---------- */
+        historyDocs.push({
+          configId: rule?.configId,
+          profileId: profile?.profileId,
+          changeLevel: campaignId,
+          changeType: "Cron Job: Dayparting rule updated placement",
+          placement,
+          oldValue,
+          newValue,
+          updatedFrom: "Placement",
+          source: "DAYPARTING",
+          userId: rule?.userId,
+          type: "SP"
+        });
 
-          /* ---------- DB UPDATE ---------- */
-          bulkUpdates.push({
-            updateMany: {
-              filter: { campaignId, placement, reportDate },
-              update: { $set: { placementModifier: newValue } },
-            },
-          });
-        }
+        /* ---------- DB UPDATE ---------- */
+        bulkUpdates.push({
+          updateMany: {
+            filter: { campaignId, placement, reportDate },
+            update: { $set: { placementModifier: newValue } },
+          },
+        });
       }
+    }
 
-      /* ---------- EXECUTE WRITES ---------- */
-      if (historyDocs.length) {
-        await safeInsertHistoryDocs(historyDocs);
-      }
+    /* ---------- EXECUTE WRITES ---------- */
+    if (historyDocs.length) {
+      await safeInsertHistoryDocs(historyDocs, operationId);
+    }
 
-      if (bulkUpdates.length) {
-        await placementSchema.bulkWrite(bulkUpdates);
-      }
+    if (bulkUpdates.length) {
+      await placementSchema.bulkWrite(bulkUpdates);
+    }
 
-      cron_logs({
-        message: `Dayparting Rule | Profile ${profile.name} placement modifiers updated`,
-        log_type: "info",
-      });
+    cron_logs({
+      message: `Dayparting Rule | Profile ${profile.name} placement modifiers updated`,
+      log_type: "info",
+    });
 
   } catch (err) {
+    if (err?.historyPersistenceFailure) throw err;
     cron_logs({
       message: `Placement modifier update failed - ${err}`,
       log_type: "error",
@@ -2156,7 +2207,7 @@ async function sponsoredProductPlacementDayparting({ rule, profile, campaignIds,
     if (eligiblePlacement.length > 0) {
 
       if (activeSlot.multiplier === 1) {
-        await updateSPPlacementModifierInternal(profile, rule, eligiblePlacement, history?.basePlacementBid?.SP, currentDate);
+        await updateSPPlacementModifierInternal(profile, rule, eligiblePlacement, history?.basePlacementBid?.SP, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
       } else {
         Object.entries(history.basePlacementBid.SP).forEach(([campaignId, placements]) => {
           if (eligiblePlacement.filter(r => r.campaignId == campaignId)?.length > 0) {
@@ -2168,7 +2219,7 @@ async function sponsoredProductPlacementDayparting({ rule, profile, campaignIds,
           }
         });
 
-        await updateSPPlacementModifierInternal(profile, rule, eligiblePlacement, appliedPlacementMap, currentDate);
+        await updateSPPlacementModifierInternal(profile, rule, eligiblePlacement, appliedPlacementMap, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
       }
     }
 
@@ -2195,7 +2246,7 @@ async function sponsoredProductPlacementDayparting({ rule, profile, campaignIds,
     });
 
     if (activeSlot.multiplier !== 1) {
-      await updateSPPlacementModifierInternal(profile, rule, eligiblePlacement, appliedPlacementMap, currentDate);
+      await updateSPPlacementModifierInternal(profile, rule, eligiblePlacement, appliedPlacementMap, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
     }
 
     return {
@@ -2209,7 +2260,7 @@ async function sponsoredProductPlacementDayparting({ rule, profile, campaignIds,
   }
   else if (!activeSlot && history) {
     if (history.multiplier !== 1 && history.multiplier !== 0) {
-      await updateSPPlacementModifierInternal(profile, rule, placementList, history.basePlacementBid.SP, currentDate);
+      await updateSPPlacementModifierInternal(profile, rule, placementList, history.basePlacementBid.SP, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
     }
     return {
       spExecutionState: null,
@@ -2227,7 +2278,7 @@ async function sponsoredProductPlacementDayparting({ rule, profile, campaignIds,
 
 }
 
-const updateSBPlacementModifierInternal = async (profile, rule, PlacementList, placementMap, reportDate) => {
+const updateSBPlacementModifierInternal = async (profile, rule, PlacementList, placementMap, reportDate, operationId) => {
   const checkConfigAds = await getAccessToken(rule?.configId);
 
   const campaignIdSet = new Set(PlacementList.map(c => c.campaignId));
@@ -2236,7 +2287,7 @@ const updateSBPlacementModifierInternal = async (profile, rule, PlacementList, p
   const getAmazonPlacement = (placement) => {
     if (placement === "Top of Search") return "TOP_OF_SEARCH";
     if (placement === "Rest of Search") return "OTHER";
-    if (placement === "Product pages") return "DETAIL_PAGE";
+    if (placement === "Product Pages") return "DETAIL_PAGE";
     else return null
   }
 
@@ -2280,52 +2331,53 @@ const updateSBPlacementModifierInternal = async (profile, rule, PlacementList, p
 
     for (const [campaignId, placements] of Object.entries(placementMap)) {
       if (!successCampaignIds.has(String(campaignId))) continue;
-        for (const [placement, newValue] of Object.entries(placements)) {
+      for (const [placement, newValue] of Object.entries(placements)) {
 
-          const oldValue = oldValueMap?.[campaignId]?.[placement];
+        const oldValue = oldValueMap?.[campaignId]?.[placement];
 
-          if (Number(oldValue) === Number(newValue)) continue;
+        if (Number(oldValue) === Number(newValue)) continue;
 
-          /* ---------- HISTORY ---------- */
-          historyDocs.push({
-            configId: rule?.configId,
-            profileId: profile?.profileId,
-            changeLevel: campaignId,
-            changeType: "Cron Job: Dayparting rule updated placement",
-            placement,
-            oldValue,
-            newValue,
-            updatedFrom: "Placement",
-            source: "DAYPARTING",
-            userId: rule?.userId,
-            type: "SB"
-          });
+        /* ---------- HISTORY ---------- */
+        historyDocs.push({
+          configId: rule?.configId,
+          profileId: profile?.profileId,
+          changeLevel: campaignId,
+          changeType: "Cron Job: Dayparting rule updated placement",
+          placement,
+          oldValue,
+          newValue,
+          updatedFrom: "Placement",
+          source: "DAYPARTING",
+          userId: rule?.userId,
+          type: "SB"
+        });
 
-          /* ---------- DB UPDATE ---------- */
-          bulkUpdates.push({
-            updateMany: {
-              filter: { campaignId, placement, reportDate },
-              update: { $set: { placementModifier: newValue } },
-            },
-          });
-        }
+        /* ---------- DB UPDATE ---------- */
+        bulkUpdates.push({
+          updateMany: {
+            filter: { campaignId, placement, reportDate },
+            update: { $set: { placementModifier: newValue } },
+          },
+        });
       }
+    }
 
-      /* ---------- EXECUTE WRITES ---------- */
-      if (historyDocs.length) {
-        await safeInsertHistoryDocs(historyDocs);
-      }
+    /* ---------- EXECUTE WRITES ---------- */
+    if (historyDocs.length) {
+      await safeInsertHistoryDocs(historyDocs, operationId);
+    }
 
-      if (bulkUpdates.length) {
-        await sbPlacementSchema.bulkWrite(bulkUpdates);
-      }
+    if (bulkUpdates.length) {
+      await sbPlacementSchema.bulkWrite(bulkUpdates);
+    }
 
-      cron_logs({
-        message: `Dayparting Rule | Profile ${profile.name} placement modifiers updated`,
-        log_type: "info",
-      });
+    cron_logs({
+      message: `Dayparting Rule | Profile ${profile.name} placement modifiers updated`,
+      log_type: "info",
+    });
 
   } catch (err) {
+    if (err?.historyPersistenceFailure) throw err;
     cron_logs({
       message: `Placement modifier update failed - ${err}`,
       log_type: "error",
@@ -2376,7 +2428,7 @@ async function sponsoredBrandPlacementDayparting({ rule, profile, campaignIds, a
     if (placementList.length > 0) {
 
       if (activeSlot.multiplier === 1) {
-        await updateSBPlacementModifierInternal(profile, rule, placementList, history?.basePlacementBid?.SB, currentDate);
+        await updateSBPlacementModifierInternal(profile, rule, placementList, history?.basePlacementBid?.SB, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
       } else {
         Object.entries(history.basePlacementBid.SB).forEach(([campaignId, placements]) => {
           if (placementList.filter(r => r.campaignId == campaignId)?.length > 0) {
@@ -2388,7 +2440,7 @@ async function sponsoredBrandPlacementDayparting({ rule, profile, campaignIds, a
           }
         });
 
-        await updateSBPlacementModifierInternal(profile, rule, placementList, appliedPlacementMap, currentDate);
+        await updateSBPlacementModifierInternal(profile, rule, placementList, appliedPlacementMap, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
       }
     }
 
@@ -2415,7 +2467,7 @@ async function sponsoredBrandPlacementDayparting({ rule, profile, campaignIds, a
     });
 
     if (activeSlot.multiplier !== 1) {
-      await updateSBPlacementModifierInternal(profile, rule, placementList, appliedPlacementMap, currentDate);
+      await updateSBPlacementModifierInternal(profile, rule, placementList, appliedPlacementMap, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "apply"));
     }
 
     return {
@@ -2429,7 +2481,7 @@ async function sponsoredBrandPlacementDayparting({ rule, profile, campaignIds, a
   }
   else if (!activeSlot && history) {
     if (history.multiplier !== 1 && history.multiplier !== 0) {
-      await updateSBPlacementModifierInternal(profile, rule, placementList, history.basePlacementBid.SB, currentDate);
+      await updateSBPlacementModifierInternal(profile, rule, placementList, history.basePlacementBid.SB, currentDate, daypartingHistoryOperation(rule, now, activeSlot, history, "revert"));
     }
     return {
       sbExecutionState: null,
@@ -2679,16 +2731,16 @@ exports.ruleHistory = async (req, res) => {
       pipeline.push({
         $match: isAffected
           ? {
-              appliedBudget: { $exists: true, $ne: null },
-              $expr: { $gt: [{ $size: { $objectToArray: "$appliedBudget" } }, 0] }
-            }
+            appliedBudget: { $exists: true, $ne: null },
+            $expr: { $gt: [{ $size: { $objectToArray: "$appliedBudget" } }, 0] }
+          }
           : {
-              $or: [
-                { appliedBudget: { $exists: false } },
-                { appliedBudget: null },
-                { $expr: { $eq: [{ $size: { $objectToArray: { $ifNull: ["$appliedBudget", {}] } } }, 0] } }
-              ]
-            }
+            $or: [
+              { appliedBudget: { $exists: false } },
+              { appliedBudget: null },
+              { $expr: { $eq: [{ $size: { $objectToArray: { $ifNull: ["$appliedBudget", {}] } } }, 0] } }
+            ]
+          }
       });
     }
 
@@ -2718,7 +2770,7 @@ exports.ruleHistory = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[ruleHistory Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[ruleHistory Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -2815,7 +2867,7 @@ exports.exportDaypartingRule = async (req, res) => {
     return res.end();
 
   } catch (error) {
-      write_logs({ message: `[exportDaypartingRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[exportDaypartingRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     console.error(error);
     return res.status(500).send({
       isSuccess: false,
@@ -2953,7 +3005,7 @@ exports.importDaypartingRule = async (req, res) => {
           });
         }
       } catch (err) {
-          write_logs({ message: `[importDaypartingRule Error] ${err?.message || err} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+        write_logs({ message: `[importDaypartingRule Error] ${err?.message || err} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
         errors.push({
           row: rowNumber,
           message: err.message,
@@ -2975,7 +3027,7 @@ exports.importDaypartingRule = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[importDaypartingRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[importDaypartingRule Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       isSuccess: false,
       message: "Import failed",

@@ -28,6 +28,8 @@ const spApiLimits = [
     { regex: /^\/catalog\/2022-04-01\/items\/[^/]+$/, method: 'GET', rate: 2.0, burst: 2 },
 
     // --- LISTINGS ITEMS API (2021-08-01) ---
+    // searchListingsItems (GET /items/{sellerId}) — used by the paginated product listing sync
+    { regex: /^\/listings\/2021-08-01\/items\/[^/]+$/, method: 'GET', rate: 5.0, burst: 5 },
     { regex: /^\/listings\/2021-08-01\/items\/[^/]+\/[^/]+$/, method: 'GET', rate: 5.0, burst: 10 },
     { regex: /^\/listings\/2021-08-01\/items\/[^/]+\/[^/]+$/, method: 'PUT', rate: 5.0, burst: 10 },
     { regex: /^\/listings\/2021-08-01\/items\/[^/]+\/[^/]+$/, method: 'PATCH', rate: 5.0, burst: 10 },
@@ -36,6 +38,34 @@ const spApiLimits = [
     { regex: /^\/products\/pricing\/v0\/price$/, method: 'GET', rate: 0.5, burst: 1 },
     { regex: /^\/products\/pricing\/v0\/competitivePrice$/, method: 'GET', rate: 0.5, burst: 1 },
     { regex: /^\/products\/pricing\/v0\/items\/[^/]+\/offers$/, method: 'GET', rate: 0.5, burst: 1 },
+
+    // --- PRODUCT PRICING BATCH (v0) — getItemOffersBatch, up to 20 ASINs per request ---
+    { regex: /^\/batches\/products\/pricing\/v0\/itemOffers$/, method: 'POST', rate: 0.1, burst: 1 },
+
+    // --- PRODUCT FEES API (v0) ---
+    { regex: /^\/products\/fees\/v0\/items\/[^/]+\/feesEstimate$/, method: 'POST', rate: 1.0, burst: 2 },
+
+    // --- CATALOG ITEMS API (2020-12-01) — older version still used by order.controller ---
+    { regex: /^\/catalog\/2020-12-01\/items$/, method: 'GET', rate: 2.0, burst: 2 },
+    { regex: /^\/catalog\/2020-12-01\/items\/[^/]+$/, method: 'GET', rate: 2.0, burst: 2 },
+
+    // --- ORDERS API (2026-01-01) — rate not yet verified against Amazon docs; mirrors v0 getOrders entry above ---
+    { regex: /^\/orders\/2026-01-01\/orders$/, method: 'GET', rate: 0.5, burst: 30 },
+
+    // --- A+ CONTENT API (2020-11-01): all operations 10/s, burst 10 ---
+    { regex: /^\/aplus\/2020-11-01\//, method: 'GET', rate: 10.0, burst: 10 },
+    { regex: /^\/aplus\/2020-11-01\//, method: 'POST', rate: 10.0, burst: 10 },
+
+    // --- UPLOADS API (2020-11-01): createUploadDestinationForResource ---
+    { regex: /^\/uploads\/2020-11-01\/uploadDestinations\//, method: 'POST', rate: 0.1, burst: 5 },
+
+    // --- FBA INBOUND (v0) ---
+    { regex: /^\/fba\/inbound\/v0\/shipments$/, method: 'GET', rate: 2.0, burst: 30 },
+    { regex: /^\/fba\/inbound\/v0\/shipments\/[^/]+\/items$/, method: 'GET', rate: 2.0, burst: 30 },
+
+    // --- SOLICITATIONS API (v1) ---
+    { regex: /^\/solicitations\/v1\/orders\/[^/]+/, method: 'GET', rate: 1.0, burst: 5 },
+    { regex: /^\/solicitations\/v1\/orders\/[^/]+/, method: 'POST', rate: 1.0, burst: 5 },
 
     // --- PRODUCT TYPE DEFINITIONS API ---
     { regex: /^\/definitions\/2020-09-01\/productTypes/, method: 'GET', rate: 5.0, burst: 10 },
@@ -59,7 +89,7 @@ const DEFAULT_SP_API_LIMIT = { rate: 0.0167, burst: 15 };
  */
 const ADS_API_LIMIT = { rate: 2.0, burst: 10 };
 
-function getEndpointLimit(url, method, isSellerAPI) {
+function getEndpointLimit(url, method = 'GET', isSellerAPI) {
     if (!isSellerAPI) return ADS_API_LIMIT;
 
     let pathOnly = url;
@@ -69,8 +99,9 @@ function getEndpointLimit(url, method, isSellerAPI) {
         pathOnly = url.split('?')[0]; 
     }
     
+    const normalizedMethod = String(method || 'GET').toUpperCase();
     for (const route of spApiLimits) {
-        if (route.method === method.toUpperCase() && route.regex.test(pathOnly)) {
+        if (route.method === normalizedMethod && route.regex.test(pathOnly)) {
             return { rate: route.rate, burst: route.burst };
         }
     }

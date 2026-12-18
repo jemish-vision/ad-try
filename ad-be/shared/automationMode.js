@@ -31,6 +31,8 @@ const MIGRATED_TASKS = new Set([
   "HourlyDataConsolidation",
   // SP-API tasks migrated to sp-api-queue
   "SyncOrder",
+  "TransactionReport",
+  "RefundReport",
   "OrderListing",
   "SyncInventory",
   "DetectDeadInventory",
@@ -54,6 +56,17 @@ const MIGRATED_TASKS = new Set([
   "ProductsListing",
   "ProductsMetaListing",
   "SyncPastData",
+  "FCInventoryLedger",
+  "FCStorageFee",
+  "AmazonVendorCatalog&BSRSync",
+  "AmazonVendorCatalogBSRSync",
+  "AmazonVendorPurchaseOrdersSync",
+  "AmazonVendorSalesSync",
+  "SyncVendorInventory",
+  "SyncVendorCoupons",
+  // Daily jobs with their own queues (asin-snapshot-queue, out-of-stock-ads-queue)
+  "ASINSnapshot",
+  "OutOfStockAds",
 ]);
 
 function getAutomationExecutionMode() {

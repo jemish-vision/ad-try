@@ -16,6 +16,8 @@ const CRON_JOBS = Object.freeze({
     SYNC_ORDER: "Sync Order",
     REFUND_REPORT: "Refund Report",
     SYNC_INVENTORY: "Sync Inventory",
+    SYNC_VENDOR_INVENTORY: "Sync Vendor Inventory",
+    VENDOR_REMITTANCE_SYNC: "Vendor Remittance Sync",
     SYNC_COUPONS: "Sync Coupons",
     SALES_REPORT: "Sales Report",
     DETECT_DEAD_INVENTORY: "Detect Dead Inventory",
@@ -27,12 +29,17 @@ const CRON_JOBS = Object.freeze({
     REIMBURSEMENT_REPORT: "Reimbursement Report",
     SHIPMENT_QUEUE_REPORT: "Shipment Queue Report",
     COMPETITOR_ANALYSIS: "Competitor Analysis",
+    VENDOR_COMPETITOR_ANALYSIS: "Vendor Competitor Analysis",
     APLUS_CONTENT_SYNC: "APlus Content Sync",
     BRAND_ANALYTICS_REPORT: "Brand Analytics Report",
     REPORT_FILE_CLEANUP: "Report File Cleanup",
     FC_INVENTORY_LEDGER: "FC Inventory Ledger",
     FC_STORAGE_FEE: "FC Storage Fee",
     HOURLY_DATA_CONSOLIDATION: "Hourly Data Consolidation",
+    AMAZON_VENDOR_CATALOG_SYNC: "Amazon Vendor Catalog & BSR Sync",
+    AMAZON_VENDOR_ORDER_SYNC: "Amazon Vendor Purchase Orders Sync",
+    AMAZON_VENDOR_SALES_SYNC: "Amazon Vendor Sales Sync",
+    SYNC_VENDOR_COUPONS: "Sync Vendor Coupons",
 });
 
 module.exports = CRON_JOBS;

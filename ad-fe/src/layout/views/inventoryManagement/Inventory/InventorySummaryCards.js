@@ -2,7 +2,7 @@
 import React, { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
-function InventorySummaryCards({ summaryData = {}, loading = false }) {
+function InventorySummaryCards({ summaryData = {}, loading = false, isVendor = false }) {
     const { t } = useTranslation();
     const [isDark, setIsDark] = useState(document.documentElement.getAttribute("data-theme") === "dark");
 
@@ -19,6 +19,10 @@ function InventorySummaryCards({ summaryData = {}, loading = false }) {
         fbmStock = 0,
         totalFBASkus = 0,
         totalFBMSkus = 0,
+        vendorStock = 0,
+        dfStock = 0,
+        totalVendorSkus = 0,
+        totalDfSkus = 0,
         alertCount = 0,
         outOfStockCount = 0,
         lowStockCount = 0,
@@ -30,7 +34,9 @@ function InventorySummaryCards({ summaryData = {}, loading = false }) {
         {
             label: t("Total SKUs"),
             value: totalSKUs,
-            sub: t("FBA: {{fba}} · FBM: {{fbm}}", { fba: totalFBASkus, fbm: totalFBMSkus }),
+            sub: isVendor
+                ? t("Vendor: {{vendor}} · Direct: {{direct}}", { vendor: totalVendorSkus, direct: totalDfSkus })
+                : t("FBA: {{fba}} · FBM: {{fbm}}", { fba: totalFBASkus, fbm: totalFBMSkus }),
             accent: isDark ? "#2374F2" : "#1A9FD4",
             lightBg: isDark ? "rgba(60, 187, 242, 0.12)" : "#E0F4FD",
             icon: (
@@ -43,9 +49,9 @@ function InventorySummaryCards({ summaryData = {}, loading = false }) {
             ),
         },
         {
-            label: t("FBA Stock"),
-            value: fbaStock.toLocaleString(),
-            sub: t("Units in Amazon warehouse"),
+            label: isVendor ? t("Vendor Stock") : t("FBA Stock"),
+            value: (isVendor ? vendorStock : fbaStock).toLocaleString(),
+            sub: isVendor ? t("Sellable units in Amazon Retail") : t("Units in Amazon warehouse"),
             accent: isDark ? "#34d399" : "#0e7d5b",
             lightBg: isDark ? "rgba(52, 211, 153, 0.12)" : "#e6f5f0",
             icon: (
@@ -57,9 +63,9 @@ function InventorySummaryCards({ summaryData = {}, loading = false }) {
             ),
         },
         {
-            label: t("FBM Stock"),
-            value: fbmStock.toLocaleString(),
-            sub: t("Units in your warehouse"),
+            label: isVendor ? t("Direct Fulfillment") : t("FBM Stock"),
+            value: (isVendor ? dfStock : fbmStock).toLocaleString(),
+            sub: isVendor ? t("Units in your DF warehouse") : t("Units in your warehouse"),
             accent: isDark ? "#a78bfa" : "#7c3aed",
             lightBg: isDark ? "rgba(167, 139, 250, 0.12)" : "#f5f3ff",
             icon: (
@@ -87,9 +93,9 @@ function InventorySummaryCards({ summaryData = {}, loading = false }) {
             highlight: alertCount > 0,
         },
         {
-            label: t("Dead Inventory (FBA)"),
+            label: isVendor ? t("Dead Inventory (Vendor)") : t("Dead Inventory (FBA)"),
             value: deadInventoryCount,
-            sub: t("FBA items with no/low sales"),
+            sub: isVendor ? t("Vendor items with no/low sales") : t("FBA items with no/low sales"),
             accent: isDark ? "#fbbf24" : "#b45309",
             lightBg: isDark ? "rgba(251, 191, 36, 0.12)" : "#fef3c7",
             icon: (

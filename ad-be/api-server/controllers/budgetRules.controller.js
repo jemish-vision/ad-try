@@ -1,5 +1,8 @@
+const { CUSTOM_SLOT_TYPE, validateCustomHourlySchedule, findCustomHourlySlot, isHourlyIntervalDue, isBaselineWindow, assertCustomWindowOpen, restoreCustomHourlyChanges } = require("../helpers/customHourlySchedule");
+const { isExpiredAutoRevertRule, autoRevertExpiredTimeBasedRule } = require("../helpers/timeBasedRuleAutoRevert");
 const { getConditionRows, captureManualSelection, prepareSnapshotBulkUpdates, updateSnapshotHistory } = require("../helpers/ruleConditionSnapshotHelper");
 const { validateCampaignAssignment } = require("../helper/ruleCampaignAssignment");
+const { isNoConditionRule, aggregateNoConditionCampaignChunks, checkLowStockInChunks } = require("../helper/ruleNoCondition.helper");
 
 const { sanitizeQueryObject } = require("../helper/sanitizeQuery");
 const moment = require("moment-timezone");
@@ -23,6 +26,7 @@ const campaignsSchema = require("../models/campaign.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
 const budgetRulesHistorySchema = require("../models/budgetRuleHistory.model");
 const { logAudit } = require("../helpers/auditHelper");
+const { auditValues, readAuditValues, ruleAuditFields } = require("../helpers/auditChanges");
 const profileSchema = require("../models/profiles.model");
 const affectedCampaignByRuleSchema = require("../models/affectedCampaignByRule.model");
 const campaignProductEligibleStatusByRuleSchema = require("../models/campaignProductEligibleStatusByRule.model");
@@ -44,11 +48,12 @@ const {
 } = require("../helper/common");
 
 const { checkCampaignProductAvailability } = require("../helper/checkEligibility");
-const { recordRuleExecutionChange, enrichWithCampaignMetrics } = require("../helpers/ruleImpactMetricsHelper");
+const { recordRuleExecutionChange, enrichWithCampaignMetrics, resolveBaselineBid, hasRuleExecutedInSlotOrHour, markRuleExecutedInSlotAndHour } = require("../helpers/ruleImpactMetricsHelper");
 const { write_logs } = require("../../winston/budgetRules/logger");
 const { cron_logs } = require("../../winston/cronAutomation/logger");
 const amazonAxios = require("../helper/amazonAxios");
 const { processBatchUpdates } = require("../services/amazonBatchService");
+const { runWithRuleSlot } = require("../services/automation/ruleSlotExecution.service");
 
 function getActiveSlot(slots, hour) {
   if (!Array.isArray(slots) || slots.length === 0) return null;
@@ -145,6 +150,9 @@ exports.getCampaignsName = async (req, res) => {
 };
 
 exports.createRule = async (req, res) => {
+  const scheduleError = validateCustomHourlySchedule(req.body.hourlyConfig);
+  if (scheduleError) return res.status(203).send({ isSuccess: false, message: scheduleError });
+
   const configId = req?.config?.configId;
   const userId = req.user._id;
   const {
@@ -202,6 +210,7 @@ exports.createRule = async (req, res) => {
       startDate,
       query,
       endDate,
+      autoRevertOnEnd: ruleType === "T" && req.body.autoRevertOnEnd === true,
       allowMultiTimeChanges,
       daysSinceCreation,
       isDaysSinceCreation,
@@ -224,6 +233,7 @@ exports.createRule = async (req, res) => {
           ruleType,
           startDate,
           endDate,
+          autoRevertOnEnd: rule.autoRevertOnEnd,
           allowMultiTimeChanges,
           daysSinceCreation,
           reportDate,
@@ -254,6 +264,9 @@ exports.createRule = async (req, res) => {
 };
 
 exports.updateRule = async (req, res) => {
+  const scheduleError = validateCustomHourlySchedule(req.body.hourlyConfig);
+  if (scheduleError) return res.status(203).send({ isSuccess: false, message: scheduleError });
+
   const configId = req?.config?.configId;
   const ruleId = req.params.ruleId;
   const userId = req.user._id;
@@ -276,8 +289,16 @@ exports.updateRule = async (req, res) => {
     delete updateData._id;
     delete updateData.isActive;
 
+    const ruleFilter = { _id: ruleId, ...(configId && { configId }) };
+    const previousValue = await readAuditValues(budgetRulesSchema, ruleFilter, ruleAuditFields);
+    if (updateData.ruleType !== undefined && updateData.ruleType !== "T") {
+      updateData.autoRevertOnEnd = false;
+    } else if (updateData.autoRevertOnEnd !== undefined) {
+      const effectiveRuleType = updateData.ruleType ?? previousValue?.ruleType;
+      updateData.autoRevertOnEnd = effectiveRuleType === "T" && updateData.autoRevertOnEnd === true;
+    }
     await budgetRulesSchema
-      .findOneAndUpdate({ _id: ruleId, ...(configId && { configId }) }, updateData, { new: true })
+      .findOneAndUpdate(ruleFilter, updateData, { new: true })
       .then(async (rule) => {
         if (!rule) {
           return res
@@ -310,6 +331,8 @@ exports.updateRule = async (req, res) => {
         };
 
         await logAudit("BUDGET_RULE_UPDATE", `Updated budget rule: ${rule.ruleName}`, {
+          configId: rule.configId, profileId: rule.profileId, resourceType: "rule", resourceId: String(rule._id),
+          previousValue, newValue: auditValues(rule, ruleAuditFields),
           ruleName: rule?.ruleName,
           conditions: rule?.conditions,
           actionType: rule?.actionType,
@@ -318,6 +341,7 @@ exports.updateRule = async (req, res) => {
           ruleType: rule?.ruleType,
           startDate: rule?.startDate,
           endDate: rule?.endDate,
+          autoRevertOnEnd: rule?.autoRevertOnEnd,
           allowMultiTimeChanges: rule?.allowMultiTimeChanges,
           daysSinceCreation: rule?.daysSinceCreation,
           reportDate: rule?.reportDate,
@@ -676,80 +700,80 @@ exports.ruleHistory = async (req, res) => {
 
     pipeline.push({
       $facet: {
-          data: [
-            { $skip: perPage * (pageNo - 1) },
-            { $limit: perPage },
-            {
-              $lookup: {
-                from: "affectedcampaignbyrules",
-                let: {
-                  ruleId: "$ruleId",
-                  ruleDate: "$ruleDate",
-                  ruleTime: "$ruleTime",
-                  profileId: "$profileId",
-                },
-                pipeline: [
-                  {
-                    $match: {
-                      $expr: {
-                        $and: [
-                          { $eq: ["$profileId", "$$profileId"] },
-                          { $eq: ["$ruleSchema", "BudgetRule"] },
-                          { $eq: ["$ruleId", "$$ruleId"] },
-                          { $eq: ["$ruleDate", "$$ruleDate"] },
-                          { $eq: ["$ruleTime", "$$ruleTime"] }
-                        ]
-                      }
-                    }
-                  },
-                  {
-                    $project: {
-                      _id: 1,
-                      campaignId: 1,
-                      name: 1,
-                      oldValue: 1,
-                      newValue: 1,
-                      ruleDate: 1,
-                      ruleTime: 1,
-                      type: 1,
-                      changed: 1,
-                      isReverted: 1,
-                      isActive: 1,
-                      closedAt: 1,
-                      impressions: 1,
-                      clicks: 1,
-                      spend: 1,
-                      sales: 1,
-                      orders: 1,
-                      acos: 1,
-                      roas: 1,
-                      cpc: 1,
-                      ctr: 1,
+        data: [
+          { $skip: perPage * (pageNo - 1) },
+          { $limit: perPage },
+          {
+            $lookup: {
+              from: "affectedcampaignbyrules",
+              let: {
+                ruleId: "$ruleId",
+                ruleDate: "$ruleDate",
+                ruleTime: "$ruleTime",
+                profileId: "$profileId",
+              },
+              pipeline: [
+                {
+                  $match: {
+                    $expr: {
+                      $and: [
+                        { $eq: ["$profileId", "$$profileId"] },
+                        { $eq: ["$ruleSchema", "BudgetRule"] },
+                        { $eq: ["$ruleId", "$$ruleId"] },
+                        { $eq: ["$ruleDate", "$$ruleDate"] },
+                        { $eq: ["$ruleTime", "$$ruleTime"] }
+                      ]
                     }
                   }
-                ],
-                as: "affectedCampaigns"
-              }
-            },
-            {
-              $lookup: {
-                from: "campaignproducteligiblestatusbyrules",
-                let: { ruleId: "$ruleId", ruleDate: "$ruleDate", profileId: "$profileId", configId: "$configId" },
-                pipeline: [
-                  {
-                    $match: { $expr: { $and: [{ $eq: ["$ruleId", "$$ruleId"] }, { $eq: ["$ruleDate", "$$ruleDate"] }, { $eq: ["$profileId", "$$profileId"] }, { $eq: ["$configId", "$$configId"] }] } },
-                  },
-                  { $count: "count" },
-                ],
-                as: "lowProductStats",
-              },
+                },
+                {
+                  $project: {
+                    _id: 1,
+                    campaignId: 1,
+                    name: 1,
+                    oldValue: 1,
+                    newValue: 1,
+                    ruleDate: 1,
+                    ruleTime: 1,
+                    type: 1,
+                    changed: 1,
+                    isReverted: 1,
+                    isActive: 1,
+                    closedAt: 1,
+                    impressions: 1,
+                    clicks: 1,
+                    spend: 1,
+                    sales: 1,
+                    orders: 1,
+                    acos: 1,
+                    roas: 1,
+                    cpc: 1,
+                    ctr: 1,
+                  }
+                }
+              ],
+              as: "affectedCampaigns"
             }
-          ],
-          totalCount: [
-            { $count: "count" }
-          ]
-        }
-      });
+          },
+          {
+            $lookup: {
+              from: "campaignproducteligiblestatusbyrules",
+              let: { ruleId: "$ruleId", ruleDate: "$ruleDate", profileId: "$profileId", configId: "$configId" },
+              pipeline: [
+                {
+                  $match: { $expr: { $and: [{ $eq: ["$ruleId", "$$ruleId"] }, { $eq: ["$ruleDate", "$$ruleDate"] }, { $eq: ["$profileId", "$$profileId"] }, { $eq: ["$configId", "$$configId"] }] } },
+                },
+                { $count: "count" },
+              ],
+              as: "lowProductStats",
+            },
+          }
+        ],
+        totalCount: [
+          { $count: "count" }
+        ]
+      }
+    });
 
     const result = await budgetRulesHistorySchema.aggregate(pipeline);
     const getRules = await enrichWithCampaignMetrics(result[0].data, profileId, "BudgetRule");
@@ -800,7 +824,7 @@ const getTypeBasedRuleData = async (rule, type, model, capture = false) => {
     },
     {
       $match: {
-        status: { $in: ["ENABLED", "PAUSED", "enabled", "paused"] }
+        status: { $in: ["ENABLED", "PAUSED", "enabled", "paused", "OUT_OF_BUDGET", "out_of_budget"] }
       }
     }
   ]);
@@ -841,6 +865,33 @@ const getTypeBasedRuleData = async (rule, type, model, capture = false) => {
 
   if (rule.isDaysSinceCreation) {
     conditionStages.push({ $match: { daysSinceCreation: { $gte: Number(rule.daysSinceCreation || 0) } } });
+  }
+
+  if (isNoConditionRule(rule) && !capture) {
+    const campaignList = await aggregateNoConditionCampaignChunks({
+      model,
+      campaignIds: targetCampaignIds,
+      chunkSize: 500,
+      buildPipeline: async (campaignIds) => {
+        const chunkPipeline = await campaignPipeline(
+          { ...query, campaignId: { $in: campaignIds } },
+          toDate,
+          type
+        );
+        return [...chunkPipeline, ...conditionStages];
+      },
+    });
+    const campaignIds = [...new Set(campaignList.map((c) => c.campaignId))];
+    const lowStockIds = await checkLowStockInChunks({
+      checkFn: checkCampaignProductAvailability,
+      configId: rule.configId,
+      profileId: rule.profileId,
+      campaignIds,
+      currentDate,
+      type,
+      chunkSize: 500,
+    });
+    return campaignList.map((c) => ({ ...c, isEligible: !lowStockIds.has(c.campaignId) }));
   }
 
   const campaignList = await getConditionRows({ rule, ruleType: "budget", adType: type, model, pipeline, conditionStages, capture, ruleModel: budgetRulesSchema });
@@ -927,7 +978,10 @@ exports.manualRun = async (req, res) => {
 
       if (rule.isHourlyBudget || rule.isHourlyBid) {
         const nowHour = now.hour();
-        const activeSlot = getActiveSlot(rule.hourlyConfig?.slots || [], nowHour);
+        const activeSlot = rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE ? findCustomHourlySlot(rule, now, await isHourlyIntervalDue(rule, now, ruleRunHistorySchema, "BudgetRule")) : getActiveSlot(rule.hourlyConfig?.slots || [], nowHour);
+        if (rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE && (!activeSlot || isBaselineWindow(rule, activeSlot))) {
+          return res.status(203).send({ isSuccess: false, message: "There is no active time slot." });
+        }
         if (activeSlot && activeSlot.enabled) {
           // Retain activeSlot configuration without overriding currentTime with slot startTime
           // This preserves distinct manual run history and avoids merging into scheduled cron records.
@@ -983,7 +1037,13 @@ exports.manualRun = async (req, res) => {
   }
 };
 
-const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDate, currentTime, data, isManual = false) => {
+const recordBudgetExecutionChange = async (execution, input) => {
+  const record = await recordRuleExecutionChange(input);
+  if (execution.assertActive && !record) throw new Error("Budget lifecycle persistence failed after update; recovery required");
+  return record;
+};
+
+const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDate, currentTime, data, isManual = false, execution = {}) => {
   let campaigns = []
   if (Array.isArray(data)) {
     // if (!data?.length) return true
@@ -1050,7 +1110,7 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
       $set: {
         conditionSnapshot: rule.conditionSnapshot,
         ruleName: rule.ruleName,
-        status: "COMPLETED",
+        status: execution.assertActive ? "RUNNING" : "COMPLETED",
         remark: remark
       },
     },
@@ -1098,7 +1158,7 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
 
             // Check if setting is already in effect
             if (existingActive && String(existingActive.newValue) === String(status) && String(campaign.status).toUpperCase() === String(status)) {
-              await recordRuleExecutionChange({
+              await recordBudgetExecutionChange(execution, {
                 conditionSnapshot: campaign.conditionSnapshot,
                 configId: rule.configId,
                 profileId: rule.profileId,
@@ -1139,7 +1199,7 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
           actionType.actionName == "setBudget"
         ) {
           let actionValue = actionType.actionValue;
-          const baseline = existingActive ? (parseFloat(existingActive.oldValue) || parseFloat(campaign.budget)) : parseFloat(campaign.budget);
+          const baseline = resolveBaselineBid({ existingActive, currentValue: campaign.budget, allowMultiTimeChanges: rule.allowMultiTimeChanges, isHourly: Boolean(rule.isHourlyBudget || rule.isHourlyBid) });
           calculatedBudget = baseline;
 
           if (actionType.actionValueType == "Percentage") {
@@ -1166,8 +1226,8 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
           oldValue = baseline;
           newValue = calculatedBudget;
 
-          if (existingActive && Number(existingActive.newValue) === calculatedBudget && Number(campaign.budget) === calculatedBudget) {
-            await recordRuleExecutionChange({
+          if (!rule.allowMultiTimeChanges && existingActive && Number(existingActive.newValue) === calculatedBudget && Number(campaign.budget) === calculatedBudget) {
+            await recordBudgetExecutionChange(execution, {
               conditionSnapshot: campaign.conditionSnapshot,
               configId: rule.configId,
               profileId: rule.profileId,
@@ -1224,13 +1284,15 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
     }
 
     if (stagedSPCampaigns.length > 0) {
-      const { successfulItems } = await processBatchUpdates({
+      const { successfulItems, failedCount, failedItems } = await processBatchUpdates({
         updates: stagedSPCampaigns,
         entityType: "SP_CAMPAIGNS",
         profile,
         checkConfigAds,
         configId: rule.configId,
+        beforeRequest: execution.beforeRequest || execution.assertActive,
       });
+      await execution.assertActive?.();
 
       const bulkOps = [];
       for (const item of successfulItems) {
@@ -1238,7 +1300,7 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
         if (!ctx) continue;
         const { campaign, changeType, oldValue, newValue, changed, status, calculatedBudget } = ctx;
 
-        await recordRuleExecutionChange({
+        await recordBudgetExecutionChange(execution, {
           conditionSnapshot: campaign.conditionSnapshot,
           configId: rule.configId,
           profileId: rule.profileId,
@@ -1281,12 +1343,21 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
           campaign.profileId,
           rule.userId,
           "SP",
-          isDayparting ? "DAYPARTING" : "RULE"
+          isDayparting ? "DAYPARTING" : "RULE",
+          rule._id,
         );
 
         const updateFields = {};
         if (status) updateFields.status = status;
-        if (calculatedBudget) updateFields.budget = calculatedBudget;
+        if (calculatedBudget) {
+          updateFields.budget = calculatedBudget;
+          if (campaign.status === "OUT_OF_BUDGET" || campaign.isOutOfBudget) {
+            updateFields.status = "ENABLED";
+            if (calculatedBudget > 0 && campaign.spend !== undefined) {
+              updateFields["budgetTracking.lastUsagePercentage"] = Math.round((Number(campaign.spend) / calculatedBudget) * 10000) / 100;
+            }
+          }
+        }
 
         bulkOps.push({
           updateOne: {
@@ -1305,6 +1376,9 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
       if (bulkOps.length > 0) {
         await campaignsSchema.bulkWrite(bulkOps);
       }
+      if (execution.assertActive && (failedCount || failedItems?.length || successfulItems.length !== stagedSPCampaigns.length)) {
+        throw new Error("Budget rule has unconfirmed campaign updates; recovery required");
+      }
     }
 
   }
@@ -1312,7 +1386,7 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
   return true;
 }
 
-const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate, currentTime, data) => {
+const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate, currentTime, data, isManual = false, execution = {}) => {
   let campaigns = []
   if (Array.isArray(data)) {
     if (!data?.length) return true
@@ -1392,7 +1466,7 @@ const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate,
 
             // Check if setting is already in effect
             if (existingActive && String(existingActive.newValue) === String(status) && String(campaign.status).toUpperCase() === String(status)) {
-              await recordRuleExecutionChange({
+              await recordBudgetExecutionChange(execution, {
                 conditionSnapshot: campaign.conditionSnapshot,
                 configId: rule.configId,
                 profileId: rule.profileId,
@@ -1433,7 +1507,7 @@ const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate,
         ) {
           let actionValue = actionType.actionValue;
           // Anchor to baseline
-          const baseline = existingActive ? (parseFloat(existingActive.oldValue) || parseFloat(campaign.budget)) : parseFloat(campaign.budget);
+          const baseline = resolveBaselineBid({ existingActive, currentValue: campaign.budget, allowMultiTimeChanges: rule.allowMultiTimeChanges, isHourly: Boolean(rule.isHourlyBudget || rule.isHourlyBid) });
           calculatedBudget = baseline;
 
           if (actionType.actionValueType == "Percentage") {
@@ -1461,8 +1535,8 @@ const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate,
           newValue = calculatedBudget;
 
           // Check if setting is already in effect
-          if (existingActive && Number(existingActive.newValue) === calculatedBudget && Number(campaign.budget) === calculatedBudget) {
-            await recordRuleExecutionChange({
+          if (!rule.allowMultiTimeChanges && existingActive && Number(existingActive.newValue) === calculatedBudget && Number(campaign.budget) === calculatedBudget) {
+            await recordBudgetExecutionChange(execution, {
               conditionSnapshot: campaign.conditionSnapshot,
               configId: rule.configId,
               profileId: rule.profileId,
@@ -1519,13 +1593,15 @@ const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate,
     }
 
     if (stagedSBCampaigns.length > 0) {
-      const { successfulItems } = await processBatchUpdates({
+      const { successfulItems, failedCount, failedItems } = await processBatchUpdates({
         updates: stagedSBCampaigns,
         entityType: "SB_CAMPAIGNS",
         profile,
         checkConfigAds,
         configId: rule.configId,
+        beforeRequest: execution.beforeRequest || execution.assertActive,
       });
+      await execution.assertActive?.();
 
       const bulkOps = [];
       for (const item of successfulItems) {
@@ -1533,7 +1609,7 @@ const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate,
         if (!ctx) continue;
         const { campaign, changeType, oldValue, newValue, changed, status, calculatedBudget } = ctx;
 
-        await recordRuleExecutionChange({
+        await recordBudgetExecutionChange(execution, {
           conditionSnapshot: campaign.conditionSnapshot,
           configId: rule.configId,
           profileId: rule.profileId,
@@ -1576,12 +1652,21 @@ const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate,
           campaign.profileId,
           rule.userId,
           "SB",
-          isDayparting ? "DAYPARTING" : "RULE"
+          isDayparting ? "DAYPARTING" : "RULE",
+          rule._id,
         );
 
         const updateFields = {};
         if (status) updateFields.status = status;
-        if (calculatedBudget) updateFields.budget = calculatedBudget;
+        if (calculatedBudget) {
+          updateFields.budget = calculatedBudget;
+          if (campaign.status === "OUT_OF_BUDGET" || campaign.isOutOfBudget) {
+            updateFields.status = "ENABLED";
+            if (calculatedBudget > 0 && campaign.spend !== undefined) {
+              updateFields["budgetTracking.lastUsagePercentage"] = Math.round((Number(campaign.spend) / calculatedBudget) * 10000) / 100;
+            }
+          }
+        }
 
         bulkOps.push({
           updateOne: {
@@ -1600,6 +1685,9 @@ const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate,
       if (bulkOps.length > 0) {
         await sbCampaignsSchema.bulkWrite(bulkOps);
       }
+      if (execution.assertActive && (failedCount || failedItems?.length || successfulItems.length !== stagedSBCampaigns.length)) {
+        throw new Error("Budget rule has unconfirmed campaign updates; recovery required");
+      }
     }
 
   }
@@ -1607,7 +1695,7 @@ const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate,
   return true;
 }
 
-const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDate, currentTime, data) => {
+const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDate, currentTime, data, isManual = false, execution = {}) => {
   let campaigns = []
   if (Array.isArray(data)) {
     if (!data?.length) return true
@@ -1687,7 +1775,7 @@ const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDat
 
             // Check if setting is already in effect
             if (existingActive && String(existingActive.newValue).toLowerCase() === String(status).toLowerCase() && String(campaign.status).toLowerCase() === String(status).toLowerCase()) {
-              await recordRuleExecutionChange({
+              await recordBudgetExecutionChange(execution, {
                 conditionSnapshot: campaign.conditionSnapshot,
                 configId: rule.configId,
                 profileId: rule.profileId,
@@ -1728,7 +1816,7 @@ const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDat
         ) {
           let actionValue = actionType.actionValue;
           // Anchor to baseline
-          const baseline = existingActive ? (parseFloat(existingActive.oldValue) || parseFloat(campaign.budget)) : parseFloat(campaign.budget);
+          const baseline = resolveBaselineBid({ existingActive, currentValue: campaign.budget, allowMultiTimeChanges: rule.allowMultiTimeChanges, isHourly: Boolean(rule.isHourlyBudget || rule.isHourlyBid) });
           calculatedBudget = baseline;
 
           if (actionType.actionValueType == "Percentage") {
@@ -1756,8 +1844,8 @@ const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDat
           newValue = calculatedBudget;
 
           // Check if setting is already in effect
-          if (existingActive && Number(existingActive.newValue) === calculatedBudget && Number(campaign.budget) === calculatedBudget) {
-            await recordRuleExecutionChange({
+          if (!rule.allowMultiTimeChanges && existingActive && Number(existingActive.newValue) === calculatedBudget && Number(campaign.budget) === calculatedBudget) {
+            await recordBudgetExecutionChange(execution, {
               conditionSnapshot: campaign.conditionSnapshot,
               configId: rule.configId,
               profileId: rule.profileId,
@@ -1814,13 +1902,15 @@ const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDat
     }
 
     if (stagedSDCampaigns.length > 0) {
-      const { successfulItems } = await processBatchUpdates({
+      const { successfulItems, failedCount, failedItems } = await processBatchUpdates({
         updates: stagedSDCampaigns,
         entityType: "SD_CAMPAIGNS",
         profile,
         checkConfigAds,
         configId: rule.configId,
+        beforeRequest: execution.beforeRequest || execution.assertActive,
       });
+      await execution.assertActive?.();
 
       const bulkOps = [];
       for (const item of successfulItems) {
@@ -1828,7 +1918,7 @@ const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDat
         if (!ctx) continue;
         const { campaign, changeType, oldValue, newValue, changed, status, calculatedBudget } = ctx;
 
-        await recordRuleExecutionChange({
+        await recordBudgetExecutionChange(execution, {
           conditionSnapshot: campaign.conditionSnapshot,
           configId: rule.configId,
           profileId: rule.profileId,
@@ -1871,12 +1961,21 @@ const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDat
           campaign.profileId,
           rule.userId,
           "SD",
-          isDayparting ? "DAYPARTING" : "RULE"
+          isDayparting ? "DAYPARTING" : "RULE",
+          rule._id,
         );
 
         const updateFields = {};
         if (status) updateFields.status = status.toUpperCase();
-        if (calculatedBudget) updateFields.budget = calculatedBudget;
+        if (calculatedBudget) {
+          updateFields.budget = calculatedBudget;
+          if (campaign.status === "OUT_OF_BUDGET" || campaign.isOutOfBudget) {
+            updateFields.status = "ENABLED";
+            if (calculatedBudget > 0 && campaign.spend !== undefined) {
+              updateFields["budgetTracking.lastUsagePercentage"] = Math.round((Number(campaign.spend) / calculatedBudget) * 10000) / 100;
+            }
+          }
+        }
 
         bulkOps.push({
           updateOne: {
@@ -1894,6 +1993,9 @@ const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDat
 
       if (bulkOps.length > 0) {
         await sdCampaignsSchema.bulkWrite(bulkOps);
+      }
+      if (execution.assertActive && (failedCount || failedItems?.length || successfulItems.length !== stagedSDCampaigns.length)) {
+        throw new Error("Budget rule has unconfirmed campaign updates; recovery required");
       }
     }
 
@@ -1914,7 +2016,12 @@ exports.executeBudgetRulesForProfile = async (profile, scheduledFor = new Date()
   const rules = await budgetRulesSchema.find({
     configId: profile.configId,
     profileId: profile.profileId,
-    $or: [{ times: { $ne: [] } }, { isHourlyBudget: true }, { isHourlyBid: true }],
+    $or: [
+      { times: { $ne: [] } },
+      { isHourlyBudget: true },
+      { isHourlyBid: true },
+      { ruleType: "T", autoRevertOnEnd: true, endDate: { $lt: currentDate } },
+    ],
     isActive: true,
     ...(!isQueue && { isRunning: false })
   }).lean();
@@ -1928,6 +2035,7 @@ exports.executeBudgetRulesForProfile = async (profile, scheduledFor = new Date()
   }).lean();
 
   const executedMap = new Map();
+  todayHistory.forEach(h => markRuleExecutedInSlotAndHour(executedMap, h.ruleId, h.ruleTime));
   todayHistory.forEach(h => {
     executedMap.set(
       `${h.ruleId.toString()}_${h.ruleTime}`,
@@ -1937,6 +2045,37 @@ exports.executeBudgetRulesForProfile = async (profile, scheduledFor = new Date()
 
   const finalRulesToRun = [];
   for (const rule of rules) {
+    if (rule.autoRevertOnEnd && isExpiredAutoRevertRule(rule, currentDate)) {
+      try {
+        await autoRevertExpiredTimeBasedRule({
+          rule, ruleSchema: "BudgetRule", profile, currentDate, getAccessToken,
+          handlers: { SP: revertedSPRuleEffect, SB: revertedSBRuleEffect, SD: revertedSDRuleEffect },
+        });
+      } catch (error) {
+        write_logs({
+          message: `[BudgetRule] Auto-revert failed for rule ${rule._id}: ${error?.message || error}`,
+          log_type: "error",
+        });
+      }
+      continue;
+    }
+
+    const isCustomHourly = (rule.isHourlyBudget || rule.isHourlyBid) && rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE;
+    const intervalDue = isCustomHourly && await isHourlyIntervalDue(rule, now, ruleRunHistorySchema, "BudgetRule");
+    const customSlot = isCustomHourly ? findCustomHourlySlot(rule, now, intervalDue) : undefined;
+    if (isCustomHourly) {
+      const liveNow = moment().tz(profile.timezone);
+      const liveSlot = findCustomHourlySlot(rule, liveNow, intervalDue);
+      if (liveNow.format("YYYY-MM-DD") !== currentDate || liveSlot?.startTime !== customSlot?.startTime) continue;
+    }
+    if (isCustomHourly && (!customSlot || isBaselineWindow(rule, customSlot))) {
+      await restoreCustomHourlyChanges({
+        model: affectedCampaignByRuleSchema, rule, ruleSchema: "BudgetRule", profile, getAccessToken,
+        handlers: { SP: revertedSPRuleEffect, SB: revertedSBRuleEffect, SD: revertedSDRuleEffect },
+      });
+      continue;
+    }
+
     if (rule.isHourlyBudget || rule.isHourlyBid) {
       const dayOfWeek = now.day();
       const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
@@ -1944,14 +2083,14 @@ exports.executeBudgetRulesForProfile = async (profile, scheduledFor = new Date()
 
       if (frequency === "WEEKDAY" && isWeekend) continue;
       if (frequency === "WEEKEND" && !isWeekend) continue;
-      if (rule.days && rule.days.length > 0 && !rule.days.includes(currentDay)) continue;
+      if (!isCustomHourly && rule.days?.length && !rule.days.includes(currentDay)) continue;
 
       const nowHour = now.hour();
-      const activeSlot = getActiveSlot(rule.hourlyConfig?.slots || [], nowHour);
+      const activeSlot = isCustomHourly ? customSlot : getActiveSlot(rule.hourlyConfig?.slots || [], nowHour);
 
       if (activeSlot && activeSlot.enabled) {
         const historyKey = `${rule._id.toString()}_${activeSlot.startTime}`;
-        const alreadyExecuted = executedMap.has(historyKey);
+        const alreadyExecuted = hasRuleExecutedInSlotOrHour(executedMap, rule._id, activeSlot.startTime, !isCustomHourly);
 
         if (!alreadyExecuted) {
           const hourlyRule = { ...rule };
@@ -1970,7 +2109,7 @@ exports.executeBudgetRulesForProfile = async (profile, scheduledFor = new Date()
 
           finalRulesToRun.push({
             rule: hourlyRule,
-            scheduledTime: activeSlot.startTime
+            scheduledTime: (markRuleExecutedInSlotAndHour(executedMap, rule._id, activeSlot.startTime), activeSlot.startTime)
           });
 
           if (!isQueue) {
@@ -2007,7 +2146,7 @@ exports.executeBudgetRulesForProfile = async (profile, scheduledFor = new Date()
         const isPastOrNow = ruleDateTime.isSameOrBefore(now);
 
         const historyKey = `${rule._id.toString()}_${time}`;
-        const alreadyExecuted = executedMap.has(historyKey);
+        const alreadyExecuted = hasRuleExecutedInSlotOrHour(executedMap, rule._id, typeof activeSlot !== "undefined" ? activeSlot.startTime : time, Boolean(rule.isHourlyBudget || rule.isHourlyBid));
 
         if (isPastOrNow && !alreadyExecuted) {
           finalRulesToRun.push({
@@ -2034,78 +2173,65 @@ exports.executeBudgetRulesForProfile = async (profile, scheduledFor = new Date()
 
   let executedCount = 0;
   if (finalRulesToRun.length > 0) {
-    await Promise.all(
-      finalRulesToRun.map((finalRule) =>
-        ruleLimit(async () => {
-          try {
+    // Drain every sibling before surfacing an error so the profile lease is
+    // not released while another rule is still sending Amazon updates.
+    const results = await Promise.allSettled(finalRulesToRun.map(finalRule => ruleLimit(async () => {
+      const rule = finalRule.rule;
+      const historyIdentity = {
+        configId: profile.configId, profileId: profile.profileId,
+        ruleId: rule._id, ruleDate: currentDate, ruleTime: finalRule.scheduledTime, lastRun: finalRule.scheduledTime
+      };
+      try {
+        if (rule.ruleType === "T" && !moment(currentDate).isBetween(rule.startDate, rule.endDate, "day", "[]")) return;
+        const result = await runWithRuleSlot({
+          configId: profile.configId, profileId: profile.profileId,
+          ruleSchema: "BudgetRule", ruleId: rule._id, ruleDate: currentDate, scheduledTime: finalRule.scheduledTime
+        },
+          async ({ assertActive }) => {
             if (global.updateTaskProgress) global.updateTaskProgress("BudgetRuleSchedules");
-
-            const rule = finalRule.rule;
-            if (rule.ruleType != "T" || (rule.ruleType == "T" && moment(currentDate).isBetween(rule.startDate, rule.endDate, "day", "[]"))) {
-
-              const checkConfigAds = await getAccessToken(rule.configId);
-              if (checkConfigAds && checkConfigAds.adsAccessToken && profile) {
-
-                const spStatus = await runSponsoredProductRule(rule, checkConfigAds, profile, currentDate, finalRule?.scheduledTime);
-                const sbStatus = await runSponsoredBrandRule(rule, checkConfigAds, profile, currentDate, finalRule?.scheduledTime);
-                const sdStatus = await runSponsoredDisplayRule(rule, checkConfigAds, profile, currentDate, finalRule?.scheduledTime);
-
-                if (!spStatus || !sbStatus || !sdStatus) {
-                  cron_logs({
-                    message: `ProfileId: ${profile.name} -> rule: ${rule.ruleName}, Something went wrong while running this rule`,
-                    isSuccess: false,
-                  });
-                }
-
-                await ruleRunHistorySchema.findOneAndUpdate(
-                  {
-                    configId: profile.configId,
-                    profileId: profile.profileId,
-                    ruleId: rule._id,
-                    ruleSchema: "BudgetRule",
-                    ruleDate: currentDate,
-                    ruleTime: finalRule.scheduledTime
-                  },
-                  {
-                    $set: { isRun: true }
-                  },
-                  { new: true, upsert: true }
-                ).lean();
-
-                executedCount++;
-
-                cron_logs({
-                  message: `ProfileId: ${profile.name} -> rule: ${rule.ruleName}, rule run successfully`,
-                  log_type: "info",
-                });
-
-              } else {
-                cron_logs({
-                  message: `Account disconnected for Profile: ${profile.name}`,
-                  log_type: "info",
-                });
-              }
+            await budgetRulesHistorySchema.findOneAndUpdate(historyIdentity,
+              { $set: { ruleName: rule.ruleName, status: "RUNNING" } }, { new: true, upsert: true }).lean();
+            const checkConfigAds = await getAccessToken(rule.configId);
+            if (!checkConfigAds?.adsAccessToken) throw new Error("Account disconnected; budget rule slot requires recovery");
+            if (rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE) {
+              await restoreCustomHourlyChanges({
+                model: affectedCampaignByRuleSchema, rule, ruleSchema: "BudgetRule",
+                profile, getAccessToken: async () => checkConfigAds,
+                handlers: { SP: revertedSPRuleEffect, SB: revertedSBRuleEffect, SD: revertedSDRuleEffect },
+                currentSlot: { date: currentDate, startTime: finalRule.scheduledTime },
+              });
             }
-
-            return;
-          } catch (err) {
-            cron_logs({
-              message: `Error in BudgetRule: ${err.message}`,
-              log_type: "error",
-            });
-            throw err;
-          } finally {
-            if (!isQueue) {
-              await budgetRulesSchema.findByIdAndUpdate(
-                { _id: finalRule.rule._id },
-                { isRunning: false },
-                { new: true, upsert: true }
-              );
+            const execution = { assertActive };
+            if (rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE) {
+              execution.beforeRequest = async () => {
+                await assertActive();
+                assertCustomWindowOpen(rule, moment().tz(profile.timezone), currentDate, finalRule.scheduledTime);
+              };
             }
-          }
-        })
-      )
-    );
+            await assertActive();
+            const spStatus = await runSponsoredProductRule(rule, checkConfigAds, profile, currentDate, finalRule.scheduledTime, undefined, false, execution);
+            await assertActive();
+            const sbStatus = await runSponsoredBrandRule(rule, checkConfigAds, profile, currentDate, finalRule.scheduledTime, undefined, false, execution);
+            await assertActive();
+            const sdStatus = await runSponsoredDisplayRule(rule, checkConfigAds, profile, currentDate, finalRule.scheduledTime, undefined, false, execution);
+            if (!spStatus || !sbStatus || !sdStatus) throw new Error("Budget rule has unconfirmed updates; recovery required");
+            await assertActive();
+            await budgetRulesHistorySchema.findOneAndUpdate(historyIdentity,
+              { $set: { status: "COMPLETED" } }, { new: true }).lean();
+          });
+        if (!result.skipped) executedCount++;
+      } catch (err) {
+        await budgetRulesHistorySchema.findOneAndUpdate(historyIdentity,
+          { $set: { status: "FAILED" } }, { new: true }).lean();
+        cron_logs({ message: "Error in BudgetRule: " + err.message, log_type: "error" });
+        throw err;
+      } finally {
+        if (!isQueue) await budgetRulesSchema.findByIdAndUpdate({ _id: rule._id },
+          { isRunning: false }, { new: true }).lean();
+      }
+    })));
+    const failure = results.find(result => result.status === "rejected");
+    if (failure) throw failure.reason;
   }
 
   await cronJobHistorySchema.findOneAndUpdate(
@@ -2232,7 +2358,7 @@ exports.ruleReverted = async (req, res) => {
   }
 };
 
-const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
+const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile, { beforeRequest } = {}) => {
   const now = moment().tz(profile.timezone);
   const currentDate = now.format("YYYY-MM-DD");
 
@@ -2286,7 +2412,7 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
         "Content-Type": "application/vnd.spCampaign.v3+json",
       },
       data: { campaigns: body },
-      meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+      meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
     };
 
     const response = await retryWithBackoff(() => amazonAxios(options));
@@ -2352,7 +2478,9 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
             rule.configId,
             rule.profileId,
             rule.userId,
-            "SP"
+            "SP",
+            "RULE",
+            rule._id,
           );
 
           const updateField = item.changed === "state" ? { status: newValue } : { budget: newValue };
@@ -2382,7 +2510,7 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
   return { succeeded, failed };
 }
 
-const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
+const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile, { beforeRequest } = {}) => {
   const now = moment().tz(profile.timezone);
   const currentDate = now.format("YYYY-MM-DD");
 
@@ -2434,7 +2562,7 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
         "Content-Type": "application/vnd.sbcampaignresource.v4+json",
       },
       data: { campaigns: body },
-      meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+      meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
     };
 
     const response = await retryWithBackoff(() => amazonAxios(options));
@@ -2500,7 +2628,9 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
             rule.configId,
             rule.profileId,
             rule.userId,
-            "SB"
+            "SB",
+            "RULE",
+            rule._id,
           );
 
           const updateField = item.changed === "state" ? { status: newValue } : { budget: newValue };
@@ -2530,7 +2660,7 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
   return { succeeded, failed };
 }
 
-const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile) => {
+const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile, { beforeRequest } = {}) => {
   const now = moment().tz(profile.timezone);
   const currentDate = now.format("YYYY-MM-DD");
 
@@ -2582,7 +2712,7 @@ const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile) => {
         "Content-Type": "application/json",
       },
       data: body,
-      meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+      meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
     };
 
     const response = await retryWithBackoff(() => amazonAxios(options));
@@ -2648,7 +2778,9 @@ const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile) => {
             rule.configId,
             rule.profileId,
             rule.userId,
-            "SD"
+            "SD",
+            "RULE",
+            rule._id,
           );
 
           const updateField = item.changed === "state" ? { status: newValue } : { budget: newValue };
@@ -2685,7 +2817,7 @@ function getNextTime(times, afterTime) {
 }
 
 
-const createHistory = async (campaignId, changeType, oldValue, newValue, configId, profileId, userId, type, explicitSource) => {
+const createHistory = async (campaignId, changeType, oldValue, newValue, configId, profileId, userId, type, explicitSource, ruleId) => {
   if (oldValue == newValue) return;
 
   const recentDuplicate = await campaignChangeHistorySchema?.findOne({
@@ -2710,6 +2842,7 @@ const createHistory = async (campaignId, changeType, oldValue, newValue, configI
     newValue,
     updatedFrom: "Campaign",
     source: computedSource,
+    ruleId,
     userId,
     type: type || "SP"
   });

@@ -12,6 +12,10 @@ import { Button } from "../../../../components/ui/button";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue, SelectLabel } from "../../../../components/ui/select";
 import { RuleWizardChoosePath, RuleWizardTemplates } from "../../../../components/rule-wizard/RuleWizardSteps";
 import { getHealthScoreRuleTemplates } from "./healthScoreRuleTemplate";
+import { getCurrencySymbol as moneySymbol } from "../../../../utility/regionalNumberFormat";
+import { cloneRuleConditions, createBuiltInRuleFilters, mergeRuleConditionFilters } from "../../../../utility/ruleConditionFilters";
+
+const BUILT_IN_CONDITION_FILTERS = createBuiltInRuleFilters(["ACOS", "Clicks", "Sales"]);
 
 const defaultCondition = {
   queryOperator: "AND",
@@ -76,13 +80,18 @@ function AddHealthScoreRule({ setaddModalFlag, editId, getRule, editData }) {
   const [error, setError] = useState({});
   const [ruleName, setRuleName] = useState("");
   const [targetAcos, setTargetAcos] = useState(0);
-  const [mainLabel, setMainLabel] = useState([]);
+  const [mainLabel, setMainLabel] = useState(BUILT_IN_CONDITION_FILTERS);
   const [mainRuleData, setMainRuleData] = useState([{ ...defaultCondition }]);
   const [step, setStep] = useState(editId ? 'form' : 'choose-path');
 
   const applyTemplate = (template) => {
     setRuleName(template.data.scoreName || "");
-    setMainRuleData(template.data.conditions?.map(c => ({ ...c })) || [{ ...defaultCondition }]);
+    const templateConditions = template.data.conditions?.length
+      ? cloneRuleConditions(template.data.conditions)
+      : [{ ...defaultCondition }];
+    setMainRuleData(templateConditions.map((condition) =>
+      condition.useTargetAcos && Number(targetAcos) > 0 ? { ...condition, conditionValue: targetAcos } : condition,
+    ));
     setStep('form');
   };
 
@@ -117,7 +126,7 @@ function AddHealthScoreRule({ setaddModalFlag, editId, getRule, editData }) {
   useEffect(() => {
     if (editData) {
       setRuleName(editData.scoreName || "");
-      setMainRuleData(editData.conditions?.length ? editData.conditions.map(c => ({ ...c })) : [{ ...defaultCondition }]);
+      setMainRuleData(editData.conditions?.length ? cloneRuleConditions(editData.conditions) : [{ ...defaultCondition }]);
       setStep('form');
     } else {
       resetForm();
@@ -151,11 +160,7 @@ function AddHealthScoreRule({ setaddModalFlag, editId, getRule, editData }) {
         .then((e) => {
           if (e?.isSuccess) {
             const skip = ["CampaignsAndAdGroups"];
-            setMainLabel(
-              e.filters
-                .map((el) => ({ ...el, label: el.name }))
-                .filter((el) => !skip.includes(el?.value))
-            );
+            setMainLabel(mergeRuleConditionFilters(e.filters?.filter((el) => !skip.includes(el.value)), BUILT_IN_CONDITION_FILTERS));
           } else Toast.error(e?.message);
         })
         .catch(() => Toast.error(t("Something went wrong")));
@@ -535,7 +540,7 @@ function AddHealthScoreRule({ setaddModalFlag, editId, getRule, editData }) {
                           {!isBetween && (
                             <div className="input-group">
                               {CURRENCY_TYPES.includes(element.conditionType) && (
-                                <span className="input-group-text">₹</span>
+                                <span className="input-group-text">{moneySymbol().trim()}</span>
                               )}
                               <Input
                                 type="number"
@@ -557,7 +562,7 @@ function AddHealthScoreRule({ setaddModalFlag, editId, getRule, editData }) {
                             <div className="flex gap-2">
                               <div className="input-group">
                                 {CURRENCY_TYPES.includes(element.conditionType) && (
-                                  <span className="input-group-text">₹</span>
+                                  <span className="input-group-text">{moneySymbol().trim()}</span>
                                 )}
                                 <Input
                                   type="number"
@@ -574,7 +579,7 @@ function AddHealthScoreRule({ setaddModalFlag, editId, getRule, editData }) {
                               </div>
                               <div className="input-group">
                                 {CURRENCY_TYPES.includes(element.conditionType) && (
-                                  <span className="input-group-text">₹</span>
+                                  <span className="input-group-text">{moneySymbol().trim()}</span>
                                 )}
                                 <Input
                                   type="number"

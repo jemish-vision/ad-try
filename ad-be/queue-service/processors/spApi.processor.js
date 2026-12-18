@@ -19,7 +19,7 @@ function createSpApiProcessor() {
 
     const startTime = Date.now();
     cron_logs({
-      message: `[SpApiProcessor] Started task "${task}" (jobId: ${job.id}, timeBlock: ${timeBlock})`,
+      message: `[SpApiProcessor] Starting task "${task}" (JobId: ${job.id}, TimeBlock: ${timeBlock || "N/A"})`,
       log_type: "info",
     });
 
@@ -30,10 +30,18 @@ function createSpApiProcessor() {
         case SP_API_TASKS.SYNC_ORDER: {
           const { cronGenerateTransactionsReport } = require("../../api-server/controllers/transactions.controller");
           const { cronGenerateOrderReport, cronGenerateRefundReport } = require("../../api-server/controllers/order.controller");
+          const { createRunJobSafely } = require("../../worker-service/runJobSafely.helper");
+          const CRON_JOBS = require("../../worker-service/cronJobs.enum");
+          const runJobSafely = createRunJobSafely("queue-sp-api");
+
+          const transactions = await runJobSafely(CRON_JOBS.TRANSACTION_REPORT, cronGenerateTransactionsReport);
+          const orders = await runJobSafely(CRON_JOBS.SYNC_ORDER, cronGenerateOrderReport);
+          const refunds = await runJobSafely(CRON_JOBS.REFUND_REPORT, cronGenerateRefundReport);
+
           result = {
-            transactions: await cronGenerateTransactionsReport(),
-            orders: await cronGenerateOrderReport(),
-            refunds: await cronGenerateRefundReport(),
+            transactions,
+            orders,
+            refunds,
           };
           break;
         }
@@ -47,6 +55,12 @@ function createSpApiProcessor() {
         case SP_API_TASKS.SYNC_INVENTORY: {
           const { cronGenerateInvetoryReport } = require("../../api-server/controllers/inventory.controller");
           result = await cronGenerateInvetoryReport();
+          break;
+        }
+
+        case SP_API_TASKS.SYNC_VENDOR_INVENTORY: {
+          const { cronGenerateVendorInventoryReport } = require("../../api-server/controllers/inventory.controller");
+          result = await cronGenerateVendorInventoryReport();
           break;
         }
 
@@ -86,6 +100,12 @@ function createSpApiProcessor() {
           break;
         }
 
+        case SP_API_TASKS.APLUS_BATCH_POLL: {
+          const { cronProcessPendingAPlusBatchJobs } = require("../../api-server/controllers/aplusContent.controller");
+          result = await cronProcessPendingAPlusBatchJobs();
+          break;
+        }
+
         case SP_API_TASKS.ACCOUNT_DATA_CLEANUP: {
           const { cronDeleteExpiredAccountsData } = require("../../api-server/services/accountDataCleanup.service");
           result = await cronDeleteExpiredAccountsData();
@@ -117,6 +137,12 @@ function createSpApiProcessor() {
         case SP_API_TASKS.SYNC_COUPONS: {
           const { cronListCouponFromAmazon } = require("../../api-server/controllers/coupon.controller");
           result = await cronListCouponFromAmazon();
+          break;
+        }
+
+        case SP_API_TASKS.SYNC_VENDOR_COUPONS: {
+          const { cronListVendorCouponFromAmazon } = require("../../api-server/controllers/coupon.controller");
+          result = await cronListVendorCouponFromAmazon();
           break;
         }
 
@@ -168,15 +194,112 @@ function createSpApiProcessor() {
           break;
         }
 
+        case SP_API_TASKS.VENDOR_CATALOG_SYNC: {
+          const { cronVendorCatalogSync } = require("../../api-server/controllers/order.controller");
+          result = await cronVendorCatalogSync();
+          break;
+        }
+
+        case SP_API_TASKS.VENDOR_ORDER_SYNC: {
+          const { cronVendorOrderSync } = require("../../api-server/controllers/order.controller");
+          result = await cronVendorOrderSync();
+          break;
+        }
+
+        case SP_API_TASKS.VENDOR_SALES_SYNC: {
+          if (job?.data?.resumeOnly) {
+            const { resumePendingVendorSalesReports } = require("../../api-server/services/vendorSales.service");
+            result = await resumePendingVendorSalesReports({
+              profileId: job.data.profileId,
+              configId: job.data.configId,
+              startDate: job.data.startDate,
+              endDate: job.data.endDate,
+            });
+            break;
+          }
+          const { cronVendorSalesSync } = require("../../api-server/services/vendorProfitAnalysis.service");
+          result = await cronVendorSalesSync();
+          break;
+        }
+
+        case SP_API_TASKS.VENDOR_REMITTANCE_SYNC: {
+          const { cronVendorRemittanceSync } = require("../../api-server/controllers/vendorReturns.controller");
+          result = await cronVendorRemittanceSync();
+          break;
+        }
+
+        case SP_API_TASKS.VENDOR_COMPETITOR_ANALYSIS: {
+          const { cronFetchVendorCompetitors } = require("../../api-server/controllers/products.controller");
+          result = await cronFetchVendorCompetitors();
+          break;
+        }
+
         case SP_API_TASKS.PRODUCTS_META_LISTING: {
           const { cronListProductFromAmazon } = require("../../api-server/controllers/productAds.controller");
           result = await cronListProductFromAmazon();
           break;
         }
 
+        case SP_API_TASKS.ASIN_SNAPSHOT: {
+          const { cronAsinSnapshot } = require("../../api-server/services/automation/asinSnapshot.service");
+          result = await cronAsinSnapshot();
+          if (result?.failed > 0) {
+            throw new Error(`ASIN Snapshot incomplete for ${result.failed} profile(s); successful observations were saved`);
+          }
+          break;
+        }
+        // Previously only scheduled by the retired worker-service/worker-report.js
+        case SP_API_TASKS.FC_INVENTORY_LEDGER: {
+          const { cronGenerateFcInventoryLedgerReport } = require("../../api-server/controllers/fcInventory.controller");
+          result = await cronGenerateFcInventoryLedgerReport();
+          break;
+        }
+
+        case SP_API_TASKS.FC_STORAGE_FEE: {
+          const { cronGenerateFcStorageFeeReport } = require("../../api-server/controllers/fcInventory.controller");
+          result = await cronGenerateFcStorageFeeReport();
+          break;
+        }
+
+        case SP_API_TASKS.AI_CREDIT_MAINTENANCE: {
+          const { cronAiCreditMaintenance } = require("../../api-server/controllers/aiCredit.controller");
+          result = await cronAiCreditMaintenance();
+          break;
+        }
+
+        case SP_API_TASKS.AI_USAGE_LOG_RETENTION: {
+          const { cronAiUsageLogRetention } = require("../../api-server/controllers/aiCredit.controller");
+          result = await cronAiUsageLogRetention();
+          if (result?.failed) throw new Error(`AI usage log retention stopped: ${result.failed}`);
+          break;
+        }
+
+        case SP_API_TASKS.OUT_OF_STOCK_ADS: {
+          const { cronOutOfStockAds } = require("../../api-server/services/automation/outOfStockAds.service");
+          result = await cronOutOfStockAds();
+          break;
+        }
         case SP_API_TASKS.SYNC_PAST_DATA: {
           const { SyncPastData } = require("../../api-server/controllers/config.controller");
           result = await SyncPastData();
+          break;
+        }
+
+        case SP_API_TASKS.FC_INVENTORY_LEDGER: {
+          const { cronGenerateFcInventoryLedgerReport } = require("../../api-server/controllers/fcInventory.controller");
+          const { createRunJobSafely } = require("../../worker-service/runJobSafely.helper");
+          const CRON_JOBS = require("../../worker-service/cronJobs.enum");
+          const runJobSafely = createRunJobSafely("queue-sp-api");
+          result = await runJobSafely(CRON_JOBS.FC_INVENTORY_LEDGER, cronGenerateFcInventoryLedgerReport);
+          break;
+        }
+
+        case SP_API_TASKS.FC_STORAGE_FEE: {
+          const { cronGenerateFcStorageFeeReport } = require("../../api-server/controllers/fcInventory.controller");
+          const { createRunJobSafely } = require("../../worker-service/runJobSafely.helper");
+          const CRON_JOBS = require("../../worker-service/cronJobs.enum");
+          const runJobSafely = createRunJobSafely("queue-sp-api");
+          result = await runJobSafely(CRON_JOBS.FC_STORAGE_FEE, cronGenerateFcStorageFeeReport);
           break;
         }
 
@@ -186,7 +309,7 @@ function createSpApiProcessor() {
 
       const durationMs = Date.now() - startTime;
       cron_logs({
-        message: `[SpApiProcessor] Completed task "${task}" in ${durationMs}ms`,
+        message: `[SpApiProcessor] Finished task "${task}" (JobId: ${job.id}) in ${durationMs}ms`,
         log_type: "info",
       });
 
@@ -197,8 +320,9 @@ function createSpApiProcessor() {
         result,
       };
     } catch (err) {
+      const durationMs = Date.now() - startTime;
       cron_logs({
-        message: `[SpApiProcessor] Failed task "${task}": ${err.message}`,
+        message: `[SpApiProcessor] Error executing task "${task}" (JobId: ${job.id}) after ${durationMs}ms: ${err?.stack || err?.message || err}`,
         log_type: "error",
       });
       throw err;

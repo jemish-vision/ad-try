@@ -5,6 +5,7 @@ import { ApiGetAPlusContent, ApiCreateAPlusContent } from "../../../api-wrapper/
 import Toast from "../../../common/helper/toast/Toast";
 import { saveAs } from "file-saver";
 import { useTranslation } from "react-i18next";
+import AiCreditCostNote from "../../../helper/aiCredits/AiCreditCostNote";
 
 export default function APlusContentModal({
   isOpen,
@@ -461,6 +462,10 @@ export default function APlusContentModal({
       module.standardImageTextOverlay
     ) {
       const data = module.standardImageTextOverlay;
+      const headline = data.block?.headline?.value?.trim();
+      const bodyLines = (data.block?.body?.textList || [])
+        .map((line) => line?.value?.trim())
+        .filter(Boolean);
       return (
         <div key={index} className="apc-module apc-module-overlay">
           <div className="apc-overlay-container">
@@ -473,17 +478,12 @@ export default function APlusContentModal({
                   )})`,
                 }}
               >
-                <div
-                  className={`apc-overlay-content ${data.overlayColorType === "DARK" ? "dark" : "light"
-                    }`}
-                >
-                  {data.block?.headline?.value && (
-                    <h2>{data.block.headline.value}</h2>
-                  )}
-                  {data.block?.body?.textList?.[0]?.value && (
-                    <p>{data.block.body.textList[0].value}</p>
-                  )}
-                </div>
+                {(headline || bodyLines.length > 0) && (
+                  <div className={`apc-overlay-content ${data.overlayColorType === "DARK" ? "dark" : "light"}`}>
+                    {headline && <h2>{headline}</h2>}
+                    {bodyLines.map((line, lineIndex) => <p key={lineIndex}>{line}</p>)}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -833,6 +833,7 @@ export default function APlusContentModal({
                   </div>
 
                   <div className="flex flex-col gap-3">
+                    <AiCreditCostNote id="aplus-ai-credit-note" feature="APLUS_CONTENT" images={aplusType === "premium" ? 7 : 5} />
                     <button
                       className="w-full py-3 px-6 rounded-xl font-bold text-sm bg-[var(--accent-primary)] hover:opacity-90 active:scale-[0.98] shadow-md shadow-[var(--accent-glow)] text-white transition-all duration-300 flex items-center justify-center gap-2 disabled:opacity-50"
                       onClick={handleGeneratePreview}

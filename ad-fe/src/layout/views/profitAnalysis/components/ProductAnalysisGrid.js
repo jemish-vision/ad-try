@@ -23,7 +23,8 @@ export const ProductAnalysisGrid = forwardRef(({
     currentPage = 1,
     onPageChange,
     onPerPageChange,
-    onSortChanged
+    onSortChanged,
+    isVendor = false
 }, ref) => {
     const { t } = useTranslation();
 
@@ -47,7 +48,12 @@ export const ProductAnalysisGrid = forwardRef(({
                         )}
                         <div className="flex flex-col min-w-0 flex-1 whitespace-normal">
                             <span className="font-semibold text-xs leading-tight text-gray-800 dark:text-slate-200 line-clamp-2" title={name}>{name || t("Unknown Product")}</span>
-                            <span className="text-[11px] text-gray-500 dark:text-slate-400 mt-1">{t("SKU:")} <span className="font-medium text-blue-600 dark:text-blue-400">{sku}</span> | {t("ASIN:")} <span className="font-medium text-blue-600 dark:text-blue-400">{asin}</span></span>
+                            <span className="text-[11px] text-gray-500 dark:text-slate-400 mt-1">
+                                {!isVendor && (
+                                    <>{t("SKU:")} <span className="font-medium text-blue-600 dark:text-blue-400">{sku}</span> | </>
+                                )}
+                                {t("ASIN:")} <span className="font-medium text-blue-600 dark:text-blue-400">{asin}</span>
+                            </span>
                         </div>
                     </div>
                 );
@@ -121,12 +127,12 @@ export const ProductAnalysisGrid = forwardRef(({
         { headerName: t("Product Cost (INR)"), field: "productCost", width: 140, valueFormatter: (p) => formatCurrency(p.value) },
         
         // --- Granular Amazon Fees ---
-        { headerName: t("Amazon Fees (INR)"), field: "amazonFees", width: 140, valueFormatter: (p) => formatCurrency(p.value) },
-        { headerName: t("Commission (INR)"), field: "commission", width: 130, valueFormatter: (p) => formatCurrency(p.value) },
-        { headerName: t("FBA Pick & Pack (INR)"), field: "fbaPickPack", width: 140, valueFormatter: (p) => formatCurrency(p.value) },
-        { headerName: t("FBA Weight Fee (INR)"), field: "fbaWeight", width: 140, valueFormatter: (p) => formatCurrency(p.value) },
-        { headerName: t("Closing Fees (INR)"), field: "closingFees", width: 130, valueFormatter: (p) => formatCurrency(p.value) },
-        { headerName: t("Shipping Fees (INR)"), field: "shippingFees", width: 135, valueFormatter: (p) => formatCurrency(p.value || p.data?.easyShipFees) },
+        { headerName: t("Amazon Fees (INR)"), field: "amazonFees", width: 140, hide: isVendor, valueFormatter: (p) => formatCurrency(p.value) },
+        { headerName: t("Commission (INR)"), field: "commission", width: 130, hide: isVendor, valueFormatter: (p) => formatCurrency(p.value) },
+        { headerName: t("FBA Pick & Pack (INR)"), field: "fbaPickPack", width: 140, hide: isVendor, valueFormatter: (p) => formatCurrency(p.value) },
+        { headerName: t("FBA Weight Fee (INR)"), field: "fbaWeight", width: 140, hide: isVendor, valueFormatter: (p) => formatCurrency(p.value) },
+        { headerName: t("Closing Fees (INR)"), field: "closingFees", width: 130, hide: isVendor, valueFormatter: (p) => formatCurrency(p.value) },
+        { headerName: t("Shipping Fees (INR)"), field: "shippingFees", width: 135, hide: isVendor, valueFormatter: (p) => formatCurrency(p.value || p.data?.easyShipFees) },
 
         // --- Advertising Breakdown ---
         { headerName: t("Ad Spend (INR)"), field: "adSpend", width: 130, valueFormatter: (p) => formatCurrency(p.value) },
@@ -136,7 +142,7 @@ export const ProductAnalysisGrid = forwardRef(({
         { headerName: t("TACoS %"), field: "tacos", width: 100, valueFormatter: (p) => formatPercent(p.value) },
 
         // --- Other Cost & Profitability ---
-        { headerName: t("Other Cost (INR)"), field: "otherCost", width: 130, valueFormatter: (p) => formatCurrency(p.value) },
+        { headerName: t("Other Cost (INR)"), field: "otherCost", width: 130, hide: isVendor, valueFormatter: (p) => formatCurrency(p.value) },
         {
             headerName: t("Profit (INR)"),
             field: "profit",
@@ -182,11 +188,11 @@ export const ProductAnalysisGrid = forwardRef(({
         },
         { headerName: t("Break-Even ACOS"), field: "breakEvenAcos", width: 130, valueFormatter: (p) => formatPercent(p.value) },
         { headerName: t("Break-Even ROAS"), field: "breakEvenRoas", width: 125, valueFormatter: (p) => Number(p.value || 0).toFixed(2) }
-    ], [t]);
+    ], [t, isVendor]);
 
     useImperativeHandle(ref, () => ({
         exportToExcel: (fullData) => {
-            exportGridToExcel(fullData, columnDefs, "sku_true_profit_analysis.xlsx");
+            exportGridToExcel(fullData, columnDefs, isVendor ? "vendor_asin_profit_analysis.xlsx" : "sku_true_profit_analysis.xlsx");
         }
     }));
 

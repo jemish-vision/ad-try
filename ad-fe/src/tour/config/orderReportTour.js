@@ -13,8 +13,8 @@ export const orderReportTourConfig = {
         { target: "#order-report-applied-filter", icon: Funnel, title: "Applied Filters", content: "View all active status filters applied to your report.", blockTargetInteraction: true },
         { target: "#order-report-date-picker", icon: Calendar, title: "Date Range", content: "Adjust the reporting period to analyze different timeframes.", blockTargetInteraction: true },
         { target: "#order-report-top-cards", icon: Table, title: "Key Metrics", content: "Quickly review your high-level totals including Orders, Sales, Cost, and Margin.", blockTargetInteraction: true },
-        { target: "#order-report-tab-view", icon: Table, title: "View Toggle", content: "Switch between Product Wise and State Wise breakdowns for different insights.", blockTargetInteraction: true },
-        { target: "#order-report-main-table", icon: Table, title: "Report Grid", content: "View the comprehensive breakdown of your aggregated order metrics.", blockTargetInteraction: true }
+        { target: "#order-report-tab-view", icon: Table, title: "View Toggle", content: "Switch between Product Wise and State Wise breakdowns for different insights.", sellerOnly: true, blockTargetInteraction: true },
+        { target: "#order-report-main-table", icon: Table, title: "Report Grid", content: "View the comprehensive breakdown of your aggregated order metrics.", vendorContent: "View the comprehensive Product Wise breakdown of your aggregated Vendor Purchase Order metrics.", blockTargetInteraction: true }
     ]
 };
 

@@ -1,5 +1,12 @@
+const { runHistoricalAdsReportPhase } = require("../services/historicalAdsReportPhase.service");
 const { getConditionRows, captureManualSelection, prepareSnapshotBulkUpdates } = require("../helpers/ruleConditionSnapshotHelper");
 const { validateCampaignAssignment } = require("../helper/ruleCampaignAssignment");
+const {
+    isNoConditionRule,
+    validateNoConditionSearchTermCampaigns,
+    MAX_NO_CONDITION_SEARCH_TERM_CAMPAIGNS,
+    aggregateNoConditionCampaignChunks,
+} = require("../helper/ruleNoCondition.helper");
 
 const { sanitizeQueryObject } = require("../helper/sanitizeQuery");
 const moment = require("moment-timezone");
@@ -8,11 +15,10 @@ const { retryWithBackoff } = require("../helper/retryHelper");
 const crypto = require("crypto");
 
 const fs = require("fs");
-const zlib = require("node:zlib");
 const path = require("path");
 const axios = require("axios");
 const pLimit = require("p-limit").default;
-const limit = pLimit(Number(process.env.PROCESS_LIMIT));
+const limit = pLimit(Number(process.env.PROCESS_LIMIT) || 5);
 const ExcelJS = require("exceljs");
 const { chain } = require("stream-chain");
 const { parser } = require("stream-json");
@@ -21,6 +27,8 @@ const { streamArray } = require("stream-json/streamers/StreamArray");
 const campaignSchema = require("../models/campaign.model");
 const adGroupSchema = require("../models/adGroups.model");
 const profileSchema = require("../models/profiles.model");
+const configSchema = require("../models/config.model");
+const profileBasedPermissionSchema = require("../models/profileBasedPermission.model");
 const targetingSchema = require("../models/targeting.model");
 const searchTermSchema = require("../models/searchTerm.model");
 const searchTermAppliedSchema = require("../models/searchTermApplied.model");
@@ -30,6 +38,7 @@ const camapignSettingSchema = require("../models/camapignSetting.model");
 
 const reportsSchema = require("../models/report.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
+const { reportRequestFailureReason, syncNotCompletedReason, SB_REPORT_UNSUPPORTED, SB_REPORT_RETRY, recordSponsoredBrandsRequestError } = require("../helpers/cronHistoryError.helper");
 const searchTermRuleSchema = require("../models/searchTermRules.model");
 const searchTermRuleHistorySchema = require("../models/searchTermRuleHistory.model");
 const affectedCampaignByRuleSchema = require("../models/affectedCampaignByRule.model");
@@ -42,11 +51,11 @@ const sdSearchTermSchema = require("../models/sdSearchTerm.model");
 const sbCampaignSchema = require("../models/sbCampaign.model");
 const sdCampaignSchema = require("../models/sdCampaign.model");
 const { write_logs } = require("../../winston/searchTerm/logger");
+const { getCacheWithLog, setCacheWithLog, deletePatternWithLog } = require("../services/redis.service");
 
 const {
     getProfile,
     getAccessToken,
-    unzipReport,
     calcMetrics,
     getSPAccessToken,
     buildFieldFilter,
@@ -61,6 +70,7 @@ const {
     getAxiosErrorMessage,
     safeJsonParse,
     getAllowedSyncProfiles,
+    checkPermission,
 } = require("../helper/common");
 
 const { cron_logs } = require("../../winston/cronAutomation/logger");
@@ -70,12 +80,140 @@ const { isDuplicateSearchTermRule, checkDuplicateSearchTermRule } = require("../
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
 const { getSuggestedBid } = require("../helper/recommendation");
 const { logAudit } = require("../helpers/auditHelper");
-const { stageReportFileInRedis } = require("../services/reportFileStager.service");
+const { auditValues, readAuditValues, ruleAuditFields } = require("../helpers/auditChanges");
+const { stageDownloadedAdsReport } = require("../services/adsReportImport.service");
 const { processStagedReportBatches } = require("../services/reportBatchWriter.service");
 const { getRunManifest } = require("../services/reportStaging.service");
-const { linkReportHistory } = require("../services/reportHistoryCompletion.service");
+const { linkReportHistory, finalizeReportHistory } = require("../services/reportHistoryCompletion.service");
+const { SYSTEM_PAGES, PAGE_ACTIONS } = require("../constants/permissions");
+const { ROLES } = require("../constants/roles");
+const {
+    targetSearchTermScope,
+    readTargetSearchTerms,
+    validateNegativeTerms,
+    submitTargetNegativeTerms,
+} = require("../helper/targetSearchTerms");
+
+function targetReportScope(req) {
+    const configId = req.config?.configId;
+    return mongoose.Types.ObjectId.isValid(configId)
+        ? targetSearchTermScope(req.body || {}, new mongoose.Types.ObjectId(configId))
+        : null;
+}
+
+function isTargetSearchTermDemo(req, scope) {
+    return req.isMockTestingUser || req.user?.isMockUser ||
+        String(scope.filter.configId) === "000000000000000000000001" || scope.filter.profileId === 99999901;
+}
+
+async function getTargetSearchTermProfile(req, { filter }) {
+    const { configId, profileId } = filter;
+    const scope = { configId, profileId };
+    if (req.role?.roleName !== ROLES.SUPER_ADMIN && (
+        !req.user?._id || !await profileBasedPermissionSchema.exists({
+            ...scope, userId: req.user._id, hasAccess: true,
+            ...(req.organizationId && { organizationId: req.organizationId }),
+        })
+    )) return null;
+    return profileSchema.findOne({ ...scope, isActive: true }).lean();
+}
+
+async function canNegateTargetSearchTerms(req, { adType }, profile) {
+    if (adType !== "SP" || !profile?.amazonUrl) return false;
+    const permission = await checkPermission(
+        req.user?._id, SYSTEM_PAGES.SEARCH_TERM, PAGE_ACTIONS.CREATE, true, req.organizationId
+    );
+    return Boolean(permission.hasPermission);
+}
+
+exports.getTargetSearchTerms = async (req, res) => {
+    try {
+        const scope = targetReportScope(req);
+        if (!scope) return res.status(400).send({ isSuccess: false, message: "Invalid target or date range." });
+        if (isTargetSearchTermDemo(req, scope)) {
+            const page = scope.pagination?.page || 1;
+            const pageSize = scope.pagination?.pageSize || 50;
+            return res.send({
+                isSuccess: true, canNegate: false, searchTerms: [],
+                totalRecords: 0, totalCount: 0, totalPages: 1, page, pageSize,
+                totalRow: { impressions: 0, clicks: 0, orders: 0, spend: 0, sales: 0, ...calcMetrics({}) },
+            });
+        }
+        const profile = await getTargetSearchTermProfile(req, scope);
+        if (!profile) return res.status(403).send({ isSuccess: false, message: "Profile access required." });
+        const model = scope.adType === "SP" ? searchTermSchema : sbSearchTermSchema;
+        const [report, canNegate] = await Promise.all([
+            readTargetSearchTerms(model, scope.filter, null, scope.pagination),
+            canNegateTargetSearchTerms(req, scope, profile),
+        ]);
+        return res.send({ isSuccess: true, ...report, canNegate });
+    } catch (error) {
+        write_logs({ message: `[getTargetSearchTerms] ${error?.name || "Error"}`, log_type: "error" });
+        return res.status(500).send({ isSuccess: false, message: "Could not load target search terms." });
+    }
+};
+
+exports.negateTargetSearchTerms = async (req, res) => {
+    try {
+        const scope = targetReportScope(req);
+        const terms = req.body?.terms;
+        if (!scope || !validateNegativeTerms(terms)) {
+            return res.status(400).send({ isSuccess: false, message: "Invalid target, date range or negative terms." });
+        }
+        if (isTargetSearchTermDemo(req, scope) || scope.adType !== "SP") {
+            return res.status(403).send({ isSuccess: false, message: "Negative targeting is unavailable for this profile or ad type." });
+        }
+        const profile = await getTargetSearchTermProfile(req, scope);
+        if (!await canNegateTargetSearchTerms(req, scope, profile)) {
+            return res.status(403).send({ isSuccess: false, message: "Permission to create negative search terms is required." });
+        }
+
+        const { searchTerms } = await readTargetSearchTerms(searchTermSchema, scope.filter, terms.map(term => term.searchTerm));
+        const observed = new Map(searchTerms.map(row => [row.searchTerm, row]));
+        if (terms.some(({ searchTerm, matchType }) =>
+            observed.get(searchTerm)?.isAsin !== (matchType === "ASIN_SAME_AS")
+        )) {
+            return res.status(400).send({ isSuccess: false, message: "Every term must belong to the selected target and use a compatible match type." });
+        }
+        const adsConfig = await configSchema.findById(scope.filter.configId).select("adsClientId").lean();
+        const clientId = adsConfig && (adsConfig.adsClientId || process.env.AMAZON_ADS_CLIENT_ID);
+        if (!clientId) return res.status(502).send({ isSuccess: false, message: "Amazon Ads connection is unavailable." });
+
+        const results = await submitTargetNegativeTerms({
+            request: amazonAxios, profile, clientId, scope: scope.filter, terms,
+        });
+        const successful = results.filter(result => result.success).length;
+        const status = successful === results.length ? "SUCCESS" : successful > 0 ? "PARTIAL" : "FAILURE";
+        for (const [isProduct, event, message] of [
+            [false, "SEARCH_TERM_ADD_AS_NEGATIVE_KEYWORD", "Search terms submitted as negative keywords"],
+            [true, "SEARCH_TERM_ADD_AS_NEGATIVE_PRODUCT", "Search terms submitted as negative products"],
+        ]) {
+            const items = results.filter(result => (result.matchType === "ASIN_SAME_AS") === isProduct);
+            if (items.length) {
+                await logAudit(event, message, {
+                    ...scope.filter, exclusionScope: "ad group", results: items, status,
+                }, req.user?.id);
+            }
+        }
+        return res.send({ isSuccess: true, results });
+    } catch (error) {
+        write_logs({ message: `[negateTargetSearchTerms] ${error?.name || "Error"}`, log_type: "error" });
+        return res.status(500).send({ isSuccess: false, message: "Could not submit negative search terms." });
+    }
+};
 
 exports.cronGenerateSearchTermReport = async (generateWeeklyReport = false, generateBiWeeklyReport = false, pastSyncObj = null) => {
+  const historicalScope = pastSyncObj || (typeof generateBiWeeklyReport === "object" ? generateBiWeeklyReport : null);
+  if (historicalScope?.reportPhase) {
+    return runHistoricalAdsReportPhase(historicalScope, {
+      group: "TARGETING", reportName: "SEARCHTERM", getAllowedSyncProfiles, getAccessToken,
+      types: [
+        { reportTypeId: "spSearchTerm", entity: "searchTerm", run: (profile, credentials, phase) => spGenerateReport(profile.profileId, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, profile.timezone, profile.currencyCode, false, phase) },
+        { reportTypeId: "sbSearchTerm", entity: "sbSearchTerm", run: (profile, credentials, phase) => sbGenerateReport(profile.profileId, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, profile.timezone, profile.currencyCode, false, phase) }
+      ],
+    });
+  }
+
     try {
         if (typeof generateBiWeeklyReport === "object" && generateBiWeeklyReport !== null) {
             pastSyncObj = generateBiWeeklyReport;
@@ -85,7 +223,7 @@ exports.cronGenerateSearchTermReport = async (generateWeeklyReport = false, gene
         const { profileId, configId, cronjobid, recurring = true } = pastSyncObj ?? {};
         const cronName = generateBiWeeklyReport
             ? "BiWeekly Report"
-            : generateWeeklyReport || pastSyncObj != null
+            : generateWeeklyReport || pastSyncObj?.isWeekly
             ? "Weekly Report"
             : "Search Term Report";
 
@@ -99,7 +237,7 @@ exports.cronGenerateSearchTermReport = async (generateWeeklyReport = false, gene
             if (cronjobid) {
                 await cronJobHistorySchema.findByIdAndUpdate(
                     cronjobid,
-                    { status: "FAILED" },
+                    { status: "FAILED", error: syncNotCompletedReason("TARGETING", "ads") },
                     { new: true }
                 );
             }
@@ -138,23 +276,29 @@ exports.cronGenerateSearchTermReport = async (generateWeeklyReport = false, gene
                     if (pastSyncObj.endDate) endDate = pastSyncObj.endDate;
                 }
 
-                let getCronData;
-                if (recurring) {
-                    getCronData = await cronJobHistorySchema.findOneAndUpdate(
-                        {
-                            configId: profile.configId,
-                            profileId: profile.profileId,
-                            cronName: cronName,
-                            historyDate: currentDate,
-                        },
-                        {
-                            $set: {
-                                status: "PENDING",
-                            }
-                        },
-                        { new: true, upsert: true }
-                    ).lean();
+                let getCronData = null;
+              if (recurring) {
+                try {
+                  getCronData = new cronJobHistorySchema({
+                    configId: profile.configId,
+                    profileId: profile.profileId,
+                    cronName: cronName,
+                    historyDate: currentDate,
+                    status: "PENDING",
+                    details: {
+                      startedAt: new Date().toISOString(),
+                      startDate,
+                      endDate,
+                    },
+                  });
+                  await getCronData.save();
+                } catch (saveErr) {
+                  cron_logs({
+                    message: `[${cronName}] Failed to create cron history for profile ${profile.profileId}: ${saveErr.message}`,
+                    log_type: "warn",
+                  });
                 }
+              }
                 const reportSpResponse = await spGenerateReport(
                     profile.profileId,
                     startDate,
@@ -197,18 +341,18 @@ exports.cronGenerateSearchTermReport = async (generateWeeklyReport = false, gene
                     if (recurring && getCronData?._id) {
                         await cronJobHistorySchema.findByIdAndUpdate(
                             getCronData._id,
-                            { status: "FAILED" },
+                            { status: "FAILED", error: reportRequestFailureReason({ SP: reportSpResponse, SB: reportSbResponse }) },
                             { new: true }
                         );
                     } else if (cronjobid) {
                         await cronJobHistorySchema.findByIdAndUpdate(
                             cronjobid,
-                            { status: "FAILED" },
+                            { status: "FAILED", error: reportRequestFailureReason({ SP: reportSpResponse, SB: reportSbResponse }) },
                             { new: true }
                         );
                     }
                     return "ERROR";
-                } else if (reportSpResponse === "COMPLETED" && reportSbResponse === "COMPLETED") {
+                } else if (reportSpResponse === "COMPLETED" && (reportSbResponse === "COMPLETED" || reportSbResponse === SB_REPORT_UNSUPPORTED)) {
                     if (recurring && getCronData?._id) {
                         await cronJobHistorySchema.findByIdAndUpdate(
                             getCronData._id,
@@ -236,7 +380,7 @@ exports.cronGenerateSearchTermReport = async (generateWeeklyReport = false, gene
                     }
                     return "COMPLETED";
                 }
-                return reportSpResponse;
+                return reportSbResponse === SB_REPORT_RETRY ? "PENDING" : reportSpResponse;
 
             } else {
                 return cron_logs({
@@ -269,13 +413,21 @@ async function spGenerateReport(
     configId,
     timezone,
     currencyCode,
-    recurring = false
+    recurring = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
     try {
         const getAccount = await getProfile(configId, profileId);
 
         let existing;
-        if (!recurring) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring) {
             existing = await reportsSchema.findOne({
                 startDate,
                 endDate,
@@ -301,13 +453,17 @@ async function spGenerateReport(
             }).sort({ createdAt: -1 }).lean();
         }
 
-        if (!existing) {
+        if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+
+  if (!existing) {
             let createResp;
             try {
                 const isVendor = getAccount?.type?.toLowerCase() === "vendor";
                 const purchasesCol = isVendor ? "purchases14d" : "purchases7d";
                 const salesCol = isVendor ? "sales14d" : "sales7d";
-                createResp = await retryWithBackoff(() => amazonAxios({
+                createResp = await phaseRetry(() => amazonAxios({
                     method: "POST",
                     url: `${getAccount.amazonUrl}/reporting/reports`,
                     headers: {
@@ -360,27 +516,37 @@ async function spGenerateReport(
                 return "ERROR";
             }
 
+            if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
+
             await reportsSchema.create({
                 profileId,
                 configId,
                 reportId: createResp?.data?.reportId,
-                startDate: createResp?.data?.startDate,
-                endDate: createResp?.data?.endDate,
+                startDate: historicalPhase ? startDate : createResp?.data?.startDate,
+                endDate: historicalPhase ? endDate : createResp?.data?.endDate,
                 status: createResp?.data?.status,
                 adProduct: createResp?.data?.configuration?.adProduct,
-                reportTypeId: createResp?.data?.configuration?.reportTypeId,
+                reportTypeId: historicalPhase ? "spSearchTerm" : createResp?.data?.configuration?.reportTypeId,
                 reportName: "SEARCHTERM",
             });
 
             return createResp.data.status;
         }
 
-        if (existing.status === "STAGED" && existing.importRunId && await getRunManifest(existing.importRunId)) {
-            return "STAGED";
+        if (existing.status === "STAGED") {
+            const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+            const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+            if (lastActivity < twoHoursAgo) {
+                await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+                existing = null;
+            } else {
+                processStagedReportBatches(["searchTerm"]).catch(() => {});
+                return "STAGED";
+            }
         }
 
         // 2️⃣ Poll status
-        const statusResp = await retryWithBackoff(() => amazonAxios({
+        const statusResp = await phaseRetry(() => amazonAxios({
             method: "GET",
             url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
             headers: {
@@ -391,23 +557,18 @@ async function spGenerateReport(
             meta: { configId: configId, tokenKey: "adsAccessToken" }
         }));
 
+        if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
         if (statusResp.data.status !== "COMPLETED") {
             return statusResp.data.status;
         }
 
         // 3️⃣ Download file
-        const zipPath = path.resolve(__dirname, "../../uploads/search-term/sp-report", `${existing.reportId}.gz.json`);
-        const extractionPath = zipPath.replace(".gz.json", ".json");
-
-        await downloadFile(statusResp.data.url, zipPath);
-        await unzipReport(zipPath, extractionPath);
-
-        // The writer marks this report COMPLETED only after MongoDB verification.
-        await stageSearchTermReport({
-            entity: "searchTerm", existing, extractionPath, profileId, configId,
+        return await stageSearchTermReport({
+            url: statusResp.data.url, retryOnFailure: Boolean(historicalPhase),
+            entity: "searchTerm", existing, profileId, configId,
             accountType: getAccount?.type, startDate, endDate,
         });
-        return "STAGED";
 
     } catch (err) {
         cron_logs({
@@ -426,13 +587,21 @@ async function sbGenerateReport(
     configId,
     timezone,
     currencyCode,
-    recurring = false
+    recurring = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
     try {
         const getAccount = await getProfile(configId, profileId);
 
         let existing;
-        if (!recurring) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring) {
             existing = await reportsSchema.findOne({
                 startDate,
                 endDate,
@@ -458,10 +627,14 @@ async function sbGenerateReport(
             }).sort({ createdAt: -1 }).lean();
         }
 
-        if (!existing) {
+        if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+
+  if (!existing) {
             let createResp;
             try {
-                createResp = await retryWithBackoff(() => amazonAxios({
+                const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
                     method: "POST",
                     url: `${getAccount.amazonUrl}/reporting/reports`,
                     headers: {
@@ -472,7 +645,7 @@ async function sbGenerateReport(
                     },
                     data: {
                         name: "",
-                        startDate: startDate,
+                        startDate: reqStartDate,
                         endDate: endDate,
                         configuration: {
                             adProduct: "SPONSORED_BRANDS",
@@ -503,35 +676,51 @@ async function sbGenerateReport(
                     },
                     meta: { configId, tokenKey: "adsAccessToken" },
                 }));
+                createResp = historicalPhase?.postWithRetention
+                    ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+                    : await submitPost(startDate);
+                if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
             } catch (createErr) {
                 cron_logs({
                     message: `[SearchTerm Report SB] Report creation failed for profile ${profileId}: ${getAxiosErrorMessage(createErr)}`,
                     log_type: "warn"
                 });
-                return "ERROR";
+                return recordSponsoredBrandsRequestError(reportsSchema, {
+                  profileId, configId, reportName: "SEARCHTERM", reportTypeId: "sbSearchTerm", startDate, endDate,
+                }, createErr, getAxiosErrorMessage);
             }
+
+            if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
 
             await reportsSchema.create({
                 profileId,
                 configId,
                 reportId: createResp?.data?.reportId,
-                startDate: createResp?.data?.startDate,
-                endDate: createResp?.data?.endDate,
+                startDate: historicalPhase ? startDate : createResp?.data?.startDate,
+                endDate: historicalPhase ? endDate : createResp?.data?.endDate,
                 status: createResp?.data?.status,
                 adProduct: createResp?.data?.configuration?.adProduct,
-                reportTypeId: createResp?.data?.configuration?.reportTypeId,
+                reportTypeId: historicalPhase ? "sbSearchTerm" : createResp?.data?.configuration?.reportTypeId,
                 reportName: "SEARCHTERM",
             });
 
             return createResp.data.status;
         }
 
-        if (existing.status === "STAGED" && existing.importRunId && await getRunManifest(existing.importRunId)) {
-            return "STAGED";
+        if (existing.status === "STAGED") {
+            const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+            const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+            if (lastActivity < twoHoursAgo) {
+                await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+                existing = null;
+            } else {
+                processStagedReportBatches(["sbSearchTerm"]).catch(() => {});
+                return "STAGED";
+            }
         }
 
         // 2️⃣ Poll status
-        const statusResp = await retryWithBackoff(() => amazonAxios({
+        const statusResp = await phaseRetry(() => amazonAxios({
             method: "GET",
             url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
             headers: {
@@ -542,22 +731,18 @@ async function sbGenerateReport(
             meta: { configId: configId, tokenKey: "adsAccessToken" }
         }));
 
+        if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
         if (statusResp.data.status !== "COMPLETED") {
             return statusResp.data.status;
         }
 
         // 3️⃣ Download file
-        const zipPath = path.resolve(__dirname, "../../uploads/search-term/sb-report", `${existing.reportId}.gz.json`);
-        const extractionPath = zipPath.replace(".gz.json", ".json");
-
-        await downloadFile(statusResp.data.url, zipPath);
-        await unzipReport(zipPath, extractionPath);
-
-        await stageSearchTermReport({
-            entity: "sbSearchTerm", existing, extractionPath, profileId, configId,
+        return await stageSearchTermReport({
+            url: statusResp.data.url, retryOnFailure: Boolean(historicalPhase),
+            entity: "sbSearchTerm", existing, profileId, configId,
             accountType: getAccount?.type, startDate, endDate,
         });
-        return "STAGED";
 
     } catch (err) {
         cron_logs({
@@ -569,46 +754,22 @@ async function sbGenerateReport(
 };
 
 const stageSearchTermReport = async ({
-    entity, existing, extractionPath, profileId, configId, accountType, startDate, endDate,
+    entity, existing, url, retryOnFailure, profileId, configId, accountType, startDate, endDate,
 }) => {
-    const importRunId = `run_${entity}_${existing.reportId}_${Date.now()}`;
-    try {
-        await stageReportFileInRedis({
-            importRunId,
-            entity,
-            filePath: extractionPath,
-            meta: {
-                profileId,
-                configId,
-                accountType,
-                reportId: existing.reportId,
-                reportTypeId: existing.reportTypeId,
-                startDate,
-                endDate,
-                reportCreatedAt: existing.createdAt,
-            },
+    const status = await stageDownloadedAdsReport({
+        report: existing, url, entity, runPrefix: `run_${entity}`, downloadFile, retryOnFailure,
+        meta: {
+            profileId, configId, accountType, reportId: existing.reportId, startDate, endDate,
+            reportTypeId: existing.reportTypeId,
+            reportCreatedAt: existing.createdAt,
+        },
+    });
+    if (status === "STAGED") {
+        processStagedReportBatches([entity]).catch((error) => {
+            cron_logs({ message: `[SearchTerm Report ${entity}] Background writer failed: ${error.message}`, log_type: "error" });
         });
-        await reportsSchema.updateOne(
-            { _id: existing._id },
-            { $set: { status: "STAGED", importRunId } },
-        );
-        processStagedReportBatches([entity]).catch((err) => {
-            cron_logs({
-                message: `[SearchTerm Report ${entity}] Background batch writer failed: ${err.message}`,
-                log_type: "error",
-            });
-        });
-    } catch (err) {
-        cron_logs({
-            message: `[SearchTerm Report ${entity}] Staging failed for ${existing.reportId}: ${err.message}`,
-            log_type: "error",
-        });
-        await reportsSchema.updateOne(
-            { _id: existing._id },
-            { $set: { status: "FAILED" } },
-        );
-        throw err;
     }
+    return status;
 };
 
 const processReportFileStream = async (
@@ -1035,18 +1196,30 @@ exports.saveSearchTermData = async (req, res) => {
 // };
 
 exports.getSearchTermDetailsData = async (req, res) => {
+    const isMock = Boolean(
+      req.user?.isMockUser ||
+      req.isMockTestingUser ||
+      String(req.body?.profileId) === "99999901" ||
+      String(req.params?.id) === "800001" ||
+      (Number(req.params?.id) >= 800001 && Number(req.params?.id) <= 800020)
+    );
+    if (isMock) return require("../services/mockTestingData.service").getSearchTermDetailsData(req, res);
     try {
         const id = Number(req.params.id);
-        const configId = req.body.configId || req.query.configId || req?.config?.configId || req?.headers?.["x-config-id"];
+        const configId = req.body?.configId || req.query?.configId || req?.config?.configId || req?.headers?.["x-config-id"];
         const { adTypeSearchTermSchema } = req.models || { adTypeSearchTermSchema: searchTermSchema };
         const targetSchema = adTypeSearchTermSchema || searchTermSchema;
 
         let { searchTermPageNo, searchTermPerPage, fromDate, toDate, profileId, status, fieldName, sortType } = req.body;
 
-        const profile = await profileSchema.findOne({ profileId: Number(profileId), ...(configId && { configId }) }).lean();
+        if (!profileId) {
+            return res
+                .status(203)
+                .send({ message: "Profile id required!", isSuccess: false });
+        }
 
-        searchTermPageNo = searchTermPageNo ? searchTermPageNo : 1;
-        searchTermPerPage = searchTermPerPage ? searchTermPerPage : 10;
+        searchTermPageNo = searchTermPageNo ? Number(searchTermPageNo) : 1;
+        searchTermPerPage = searchTermPerPage ? Number(searchTermPerPage) : 10;
         const skip = (searchTermPageNo - 1) * searchTermPerPage;
 
         let sortingField = fieldName ? fieldName : "productName";
@@ -1063,15 +1236,13 @@ exports.getSearchTermDetailsData = async (req, res) => {
         if (status) {
             filter.status = status;
         }
-        if (!profileId) {
-            return res
-                .status(203)
-                .send({ message: "Profile id required!", isSuccess: false });
-        }
 
-        const getSearchTermData = await targetSchema.aggregate([
+        const sortStage = sortingField === "productName"
+            ? { searchTerm: sortingOrder }
+            : { [sortingField]: sortingOrder };
+
+        const [facetResult] = await targetSchema.aggregate([
             { $match: filter },
-
             {
                 $group: {
                     _id: {
@@ -1090,9 +1261,9 @@ exports.getSearchTermDetailsData = async (req, res) => {
                     totalCpc: { $sum: "$cpc" },
                 }
             },
-
             {
                 $project: {
+                    _id: 0,
                     adGroupId: "$_id.adGroupId",
                     campaignId: "$_id.campaignId",
                     searchTerm: "$_id.searchTerm",
@@ -1141,112 +1312,121 @@ exports.getSearchTermDetailsData = async (req, res) => {
                 }
             },
             {
-                $lookup: {
-                    from: "products",
-                    localField: "searchTerm",
-                    foreignField: "asin",
-                    as: "productDetails"
-                }
-            },
-            {
-                $unwind: {
-                    path: "$productDetails",
-                    preserveNullAndEmptyArrays: true
-                }
-            },
-            {
-                $project: {
-                    searchTerm: 1,
-                    title: 1,
-                    status: 1,
-                    totalSpend: 1,
-                    totalSales: 1,
-                    totalImpressions: 1,
-                    totalOrders: 1,
-                    totalClicks: 1,
-                    totalCpc: 1,
-                    totalCtr: 1,
-                    totalCvr: 1,
-                    totalAcos: 1,
-                    totalRoas: 1,
-                    productName: { $ifNull: ["$productDetails.title", "$searchTerm"] },
-                    imageUrl: "$productDetails.mainImage.link"
-                }
-            },
-            {
-                $sort: { [sortingField]: sortingOrder }
-            },
-            {
-                $skip: skip
-            },
-            {
-                $limit: searchTermPerPage
-            }
-        ]);
-
-        const totalQuery = await targetSchema.aggregate([
-            { $match: filter },
-            {
-                $group: {
-                    _id: null,
-                    totalSpend: { $sum: "$spend" },
-                    totalSales: { $sum: "$sales" },
-                    totalImpressions: { $sum: "$impressions" },
-                    totalClicks: { $sum: "$clicks" },
-                    totalOrders: { $sum: "$orders" },
-                    totalCpc: { $sum: "$cpc" },
-                }
-            },
-            {
-                $project: {
-                    _id: 0,
-                    productName: "Total",
-                    totalSpend: "$totalSpend",
-                    totalSales: "$totalSales",
-                    totalImpressions: "$totalImpressions",
-                    totalClicks: "$totalClicks",
-                    totalOrders: "$totalOrders",
-                    totalCpc: "$totalCpc",
-                    totalCtr: {
-                        $cond: [
-                            { $gt: ["$totalImpressions", 0] },
-                            { $round: [{ $multiply: [{ $divide: ["$totalClicks", "$totalImpressions"] }, 100] }, 2] },
-                            0
-                        ]
-                    },
-                    totalCvr: {
-                        $cond: [
-                            { $gt: ["$totalClicks", 0] },
-                            { $round: [{ $multiply: [{ $divide: ["$totalOrders", "$totalClicks"] }, 100] }, 2] },
-                            0
-                        ]
-                    },
-                    totalAcos: {
-                        $cond: [
-                            { $gt: ["$totalSales", 0] },
-                            { $round: [{ $multiply: [{ $divide: ["$totalSpend", "$totalSales"] }, 100] }, 2] },
-                            0
-                        ]
-                    },
-                    totalRoas: {
-                        $cond: [
-                            { $gt: ["$totalSpend", 0] },
-                            { $round: [{ $divide: ["$totalSales", "$totalSpend"] }, 2] },
-                            0
-                        ]
-                    }
+                $facet: {
+                    data: [
+                        { $sort: sortStage },
+                        { $skip: skip },
+                        { $limit: searchTermPerPage }
+                    ],
+                    totalCount: [
+                        { $count: "count" }
+                    ],
+                    totalRow: [
+                        {
+                            $group: {
+                                _id: null,
+                                totalSpend: { $sum: "$totalSpend" },
+                                totalSales: { $sum: "$totalSales" },
+                                totalImpressions: { $sum: "$totalImpressions" },
+                                totalClicks: { $sum: "$totalClicks" },
+                                totalOrders: { $sum: "$totalOrders" },
+                                totalCpc: { $sum: "$totalCpc" },
+                            }
+                        },
+                        {
+                            $project: {
+                                _id: 0,
+                                productName: "Total",
+                                totalSpend: "$totalSpend",
+                                totalSales: "$totalSales",
+                                totalImpressions: "$totalImpressions",
+                                totalClicks: "$totalClicks",
+                                totalOrders: "$totalOrders",
+                                totalCpc: "$totalCpc",
+                                totalCtr: {
+                                    $cond: [
+                                        { $gt: ["$totalImpressions", 0] },
+                                        { $round: [{ $multiply: [{ $divide: ["$totalClicks", "$totalImpressions"] }, 100] }, 2] },
+                                        0
+                                    ]
+                                },
+                                totalCvr: {
+                                    $cond: [
+                                        { $gt: ["$totalClicks", 0] },
+                                        { $round: [{ $multiply: [{ $divide: ["$totalOrders", "$totalClicks"] }, 100] }, 2] },
+                                        0
+                                    ]
+                                },
+                                totalAcos: {
+                                    $cond: [
+                                        { $gt: ["$totalSales", 0] },
+                                        { $round: [{ $multiply: [{ $divide: ["$totalSpend", "$totalSales"] }, 100] }, 2] },
+                                        0
+                                    ]
+                                },
+                                totalRoas: {
+                                    $cond: [
+                                        { $gt: ["$totalSpend", 0] },
+                                        { $round: [{ $divide: ["$totalSales", "$totalSpend"] }, 2] },
+                                        0
+                                    ]
+                                }
+                            }
+                        }
+                    ]
                 }
             }
-        ]);
+        ]).allowDiskUse(true);
 
-        const totalRow = totalQuery[0] || {};
-        const totalCount = await targetSchema.distinct("searchTerm", filter).then(r => r.length);
+        const rawData = facetResult?.data || [];
+        const totalCount = facetResult?.totalCount?.[0]?.count || 0;
+        const totalRow = facetResult?.totalRow?.[0] || {
+            productName: "Total",
+            totalSpend: 0,
+            totalSales: 0,
+            totalImpressions: 0,
+            totalClicks: 0,
+            totalOrders: 0,
+            totalCpc: 0,
+            totalCtr: 0,
+            totalCvr: 0,
+            totalAcos: 0,
+            totalRoas: 0
+        };
+
+        // Lookup product details only for the paginated page search terms
+        const pageSearchTerms = rawData.map(i => i.searchTerm).filter(Boolean);
+        const productMap = new Map();
+        if (pageSearchTerms.length > 0) {
+            const productDocs = await mongoose.connection.collection("products").find(
+                {
+                    ...(configId && mongoose.Types.ObjectId.isValid(configId) && { configId: new mongoose.Types.ObjectId(configId) }),
+                    profileId: Number(profileId),
+                    asin: { $in: pageSearchTerms }
+                },
+                { projection: { _id: 0, asin: 1, title: 1, "mainImage.link": 1 } }
+            ).toArray();
+            for (const p of productDocs) {
+                if (!productMap.has(p.asin)) productMap.set(p.asin, p);
+            }
+        }
+
+        const getSearchTermData = rawData.map(item => {
+            const prod = productMap.get(item.searchTerm);
+            return {
+                ...item,
+                productName: prod?.title || item.searchTerm,
+                imageUrl: prod?.mainImage?.link || undefined
+            };
+        });
 
         return res.status(200).send({
             isSuccess: true,
             totalRow,
             getSearchTermData,
             totalSearchTermData: totalCount,
+            totalRecords: totalCount,
+            data: getSearchTermData,
             searchTermCurrentPageNo: searchTermPageNo,
             searchTermCurrentPerPage: searchTermPerPage
         });
@@ -1261,6 +1441,8 @@ exports.getSearchTermDetailsData = async (req, res) => {
 
 
 exports.getAllSearchTerms = async (req, res) => {
+    const isMock = Boolean(req.user?.isMockUser || req.isMockTestingUser || String(req.body?.profileId) === "99999901");
+    if (isMock) return require("../services/mockTestingData.service").getAllSearchTerms(req, res);
     try {
         const configId = req?.config?.configId;
         const { adTypeSearchTermSchema, adTypeTargetingSchema } = req.models;
@@ -1283,7 +1465,7 @@ exports.getAllSearchTerms = async (req, res) => {
             query: Query
         } = req.body;
         const customFilter = sanitizeQueryObject(safeJSON(Query)) ?? {};
-        const { campaignId, adGroupId, ...extraFilter } = typeof customFilter === "object" ? customFilter : {}
+        const { campaignId, adGroupId, ...extraFilter } = typeof customFilter === "object" ? customFilter : {};
 
         if (!profileId) {
             return res
@@ -1293,24 +1475,84 @@ exports.getAllSearchTerms = async (req, res) => {
 
         const typedConfigId = (configId && mongoose.Types.ObjectId.isValid(configId)) ? new mongoose.Types.ObjectId(configId) : configId;
         const numericProfileId = Number(profileId);
-        const profile = await getProfile(configId, profileId);
+        const [profile, lastSearchTermDoc] = await Promise.all([
+            getProfile(configId, profileId),
+            adTypeSearchTermSchema.findOne({ configId: typedConfigId, profileId: numericProfileId }, { reportDate: 1 }).sort({ reportDate: -1 }).lean()
+        ]);
         const timezone = profile.timezone;
-        const lastSearchTermDoc = await adTypeSearchTermSchema.findOne({ configId: typedConfigId, profileId: numericProfileId }, { reportDate: 1 }).sort({ reportDate: -1 }).lean();
         const lastDate = lastSearchTermDoc?.reportDate ?? (toDate || moment().tz(timezone).format("YYYY-MM-DD"));
         const reportDate = {
             $gte: fromDate || moment().tz(timezone).format("YYYY-MM-DD"),
             $lte: toDate || moment().tz(timezone).format("YYYY-MM-DD"),
         };
 
+        // Pre-fetch campaign details for this profile on lastDate (typically 80-130 docs, takes ~5ms)
+        const adTypeCampaignCollection = AD_TYPE_COLLECTIONS?.[adType]?.["campaign"] || "campaigns";
+        const campaignDocs = await mongoose.connection.collection(adTypeCampaignCollection).find(
+            { configId: typedConfigId, profileId: numericProfileId, reportDate: lastDate },
+            { projection: { campaignId: 1, name: 1, status: 1 } }
+        ).toArray();
+
+        const campaignMap = new Map();
+        for (const c of campaignDocs) {
+            campaignMap.set(c.campaignId, c);
+        }
+
+        // Check if campaignStatus filter is requested (from body or query object)
+        let requestedCampaignStatus = req.body.campaignStatus;
+        if (!requestedCampaignStatus && extraFilter.campaignStatus) {
+            if (typeof extraFilter.campaignStatus === "object" && extraFilter.campaignStatus.$eq) {
+                requestedCampaignStatus = extraFilter.campaignStatus.$eq;
+            } else if (typeof extraFilter.campaignStatus === "string") {
+                requestedCampaignStatus = extraFilter.campaignStatus;
+            }
+        }
+        delete extraFilter.campaignStatus;
+
+        // Check if campaignName filter is in extraFilter
+        let nameMatchingCampaignIds = null;
+        if (extraFilter.campaignName) {
+            const pattern = extraFilter.campaignName.$regex ? new RegExp(extraFilter.campaignName.$regex, extraFilter.campaignName.$options || "i") : null;
+            const exactVal = typeof extraFilter.campaignName === "string" ? extraFilter.campaignName : extraFilter.campaignName.$eq;
+            nameMatchingCampaignIds = campaignDocs
+                .filter(c => pattern ? pattern.test(c.name) : exactVal ? c.name === exactVal : true)
+                .map(c => c.campaignId);
+            delete extraFilter.campaignName;
+        }
+
+        let allowedCampaignIds = campaignDocs
+            .filter(c => !requestedCampaignStatus || String(c.status).toUpperCase() === String(requestedCampaignStatus).toUpperCase())
+            .map(c => c.campaignId);
+
+        if (nameMatchingCampaignIds !== null) {
+            allowedCampaignIds = allowedCampaignIds.filter(id => nameMatchingCampaignIds.includes(id));
+        }
+
         let campaignIdFilter = null;
         if (campaignId) {
             if (typeof campaignId === "object" && campaignId.$in && Array.isArray(campaignId.$in)) {
-                campaignIdFilter = { $in: campaignId.$in.map(Number) };
+                campaignIdFilter = campaignId.$in.map(Number);
             } else if (Array.isArray(campaignId)) {
-                campaignIdFilter = { $in: campaignId.map(Number) };
+                campaignIdFilter = campaignId.map(Number);
             } else if (!isNaN(Number(campaignId))) {
-                campaignIdFilter = Number(campaignId);
+                campaignIdFilter = [Number(campaignId)];
             }
+        }
+
+        if (campaignIdFilter && campaignIdFilter.length > 0) {
+            allowedCampaignIds = allowedCampaignIds.filter(id => campaignIdFilter.includes(Number(id)));
+        }
+
+        // If a status or campaign filter was requested and no campaigns matched, return empty immediately
+        if ((requestedCampaignStatus || campaignIdFilter || nameMatchingCampaignIds !== null) && allowedCampaignIds.length === 0) {
+            return res.status(200).send({
+                isSuccess: true,
+                totalSearchTerm: 0,
+                getSearchTerm: [],
+                totalRow: { impressions: 0, clicks: 0, orders: 0, spend: 0, sales: 0, acos: 0, roas: 0, cpc: 0, ctr: 0, isTotalRow: true },
+                pageNo: Number(pageNo),
+                perPage: Number(perPage)
+            });
         }
 
         let adGroupIdFilter = null;
@@ -1326,72 +1568,56 @@ exports.getAllSearchTerms = async (req, res) => {
 
         const normalize = (s) => (s || "").trim().toLowerCase();
 
+        const identityFields = ["campaignId", "adGroupId", "keywordId", "searchTerm", "profileId"];
+        const metadataFields = ["adGroupName", "targeting", "status", "keywordType"];
+        const ratioFields = ["acos", "roas", "cpc", "ctr"];
+        const coveredOutput = new Set([...identityFields, ...ratioFields, "guid", "reportDate", "impressions", "clicks", "orders", "spend", "sales"]);
+        const activeFieldFilter = fieldName && fieldOperator && fieldValue !== undefined;
+        const activeFieldSort = fieldName && ["ASC", "DESC"].includes(sortType);
+        const usedFields = [...Object.keys(extraFilter), ...((activeFieldFilter || activeFieldSort) ? [fieldName] : [])];
+        // Keep arbitrary expressions and metadata-dependent filters/sorts on the full pipeline.
+        const pageRatiosOnly = usedFields.every(field => coveredOutput.has(field) && !ratioFields.includes(field));
+        const groupIdentity = Object.fromEntries(identityFields.map(field => [field, `$${field}`]));
+        const metadataAccumulators = Object.fromEntries(metadataFields.map(field => [field, { $first: `$${field}` }]));
+        const identityColumns = identityFields.filter(field => field !== "profileId");
+        const ratios = Object.fromEntries([
+            ["acos", "spend", "sales", 100],
+            ["roas", "sales", "spend"],
+            ["cpc", "spend", "clicks"],
+            ["ctr", "clicks", "impressions", 100],
+        ].map(([field, numerator, denominator, scale]) => {
+            const division = { $divide: [`$${numerator}`, `$${denominator}`] };
+            return [field, { $cond: [
+                { $gt: [`$${denominator}`, 0] },
+                { $round: [scale ? { $multiply: [division, scale] } : division, 2] },
+                0,
+            ] }];
+        }));
+        const scopedMatch = {
+            configId: typedConfigId,
+            profileId: numericProfileId,
+            reportDate,
+            ...(allowedCampaignIds.length > 0 && (requestedCampaignStatus || campaignIdFilter || nameMatchingCampaignIds !== null) ? { campaignId: { $in: allowedCampaignIds } } : {}),
+            ...(adGroupIdFilter && { adGroupId: adGroupIdFilter }),
+            ...(filteredSearchTerms && filteredSearchTerms.length > 0 && { $or: filteredSearchTerms }),
+            ...(searchName && { searchTerm: { $regex: new RegExp(RegExp.escape(`${searchName}`?.trim()), "i") } }),
+        };
+        const groupMetrics = {
+            _id: groupIdentity,
+            impressions: { $sum: "$impressions" },
+            clicks: { $sum: "$clicks" },
+            orders: { $sum: "$orders" },
+            spend: { $sum: "$spend" },
+            sales: { $sum: "$sales" },
+            reportDate: { $max: "$reportDate" },
+        };
         const commonPipeline = [
-            {
-                $match: {
-                    configId: typedConfigId,
-                    profileId: numericProfileId,
-                    reportDate,
-                    ...(campaignIdFilter && { campaignId: campaignIdFilter }),
-                    ...(adGroupIdFilter && { adGroupId: adGroupIdFilter }),
-                    ...(filteredSearchTerms && filteredSearchTerms.length > 0 && { $or: filteredSearchTerms }),
-                    ...(searchName && { searchTerm: { $regex: new RegExp(RegExp.escape(`${searchName}`?.trim()), "i") } }),
-                }
-            },
+            { $match: scopedMatch },
             {
                 $group: {
-                    _id: {
-                        campaignId: "$campaignId",
-                        adGroupId: "$adGroupId",
-                        keywordId: "$keywordId",
-                        searchTerm: "$searchTerm",
-                        profileId: "$profileId",
-                    },
-                    impressions: { $sum: "$impressions" },
-                    clicks: { $sum: "$clicks" },
-                    orders: { $sum: "$orders" },
-                    spend: { $sum: "$spend" },
-                    sales: { $sum: "$sales" },
-                    adGroupName: { $first: "$adGroupName" },
-                    targeting: { $first: "$targeting" },
-                    reportDate: { $max: "$reportDate" },
-                    status: { $first: "$status" },
-                    keywordType: { $first: "$keywordType" }
+                    ...groupMetrics,
+                    ...metadataAccumulators,
                 }
-            },
-            {
-                $lookup: {
-                    from: AD_TYPE_COLLECTIONS?.[adType]?.["campaign"],
-                    let: {
-                        cId: "$_id.campaignId",
-                        pId: "$_id.profileId",
-                        end: lastDate
-                    },
-                    pipeline: [
-                        {
-                            $match: {
-                                configId: typedConfigId,
-                                profileId: numericProfileId,
-                                reportDate: lastDate,
-                                $expr: {
-                                    $eq: ["$campaignId", "$$cId"]
-                                }
-                            }
-                        },
-                        {
-                            $project: {
-                                _id: 0,
-                                campaignId: 1,
-                                name: 1,
-                                status: 1
-                            }
-                        }
-                    ],
-                    as: "campaign"
-                }
-            },
-            {
-                $unwind: { path: "$campaign", preserveNullAndEmptyArrays: true }
             },
             {
                 $project: {
@@ -1417,41 +1643,9 @@ exports.getAllSearchTerms = async (req, res) => {
                     orders: 1,
                     spend: 1,
                     sales: 1,
-                    adGroupName: 1,
-                    targeting: 1,
                     reportDate: 1,
-                    status: 1,
-                    keywordType: 1,
-                    campaignName: "$campaign.name",
-                    campaignStatus: "$campaign.status",
-                    acos: {
-                        $cond: [
-                            { $gt: ["$sales", 0] },
-                            { $round: [{ $multiply: [{ $divide: ["$spend", "$sales"] }, 100] }, 2] },
-                            0
-                        ]
-                    },
-                    roas: {
-                        $cond: [
-                            { $gt: ["$spend", 0] },
-                            { $round: [{ $divide: ["$sales", "$spend"] }, 2] },
-                            0
-                        ]
-                    },
-                    cpc: {
-                        $cond: [
-                            { $gt: ["$clicks", 0] },
-                            { $round: [{ $divide: ["$spend", "$clicks"] }, 2] },
-                            0
-                        ]
-                    },
-                    ctr: {
-                        $cond: [
-                            { $gt: ["$impressions", 0] },
-                            { $round: [{ $multiply: [{ $divide: ["$clicks", "$impressions"] }, 100] }, 2] },
-                            0
-                        ]
-                    }
+                    ...Object.fromEntries(metadataFields.map(field => [field, 1])),
+                    ...(pageRatiosOnly ? {} : ratios),
                 }
             }
         ];
@@ -1462,7 +1656,7 @@ exports.getAllSearchTerms = async (req, res) => {
         }
 
         // Apply field filtering
-        if (fieldName && fieldOperator && fieldValue !== undefined) {
+        if (activeFieldFilter) {
             const fieldFilter = buildFieldFilter(fieldName, fieldOperator, fieldValue);
 
             if (conditions && extraFieldOperator && extraFieldValue !== undefined) {
@@ -1491,14 +1685,13 @@ exports.getAllSearchTerms = async (req, res) => {
             sortStage = { spend: -1 };
         }
 
-        const [facetResult] = await adTypeSearchTermSchema.aggregate([
-            ...commonPipeline,
-            {
+        const facetStage = {
                 $facet: {
                     data: [
                         { $sort: sortStage },
                         { $skip: (pageNo - 1) * perPage },
-                        { $limit: perPage }
+                        { $limit: perPage },
+                        ...(pageRatiosOnly ? [{ $set: ratios }] : []),
                     ],
                     totalCount: [
                         { $count: "total" }
@@ -1554,8 +1747,33 @@ exports.getAllSearchTerms = async (req, res) => {
                         }
                     ]
                 }
+        };
+        const aggregate = stages => adTypeSearchTermSchema.aggregate([...stages, facetStage]).allowDiskUse(true);
+        let results;
+        if (adType === "SP" && usedFields.every(field => coveredOutput.has(field))) {
+            // Index keys collapse missing and null. Fetch the partial-index lane to
+            // preserve those distinct legacy identities and cover the complete lane.
+            const projection = { $project: { ...commonPipeline[2].$project, metadataDate: 1 } };
+            const covered = [
+                { $match: { $and: [scopedMatch, { $or: identityColumns.map(field => ({ [field]: null })) }] } },
+                commonPipeline[1],
+                { $unionWith: {
+                    coll: adTypeSearchTermSchema.collection.collectionName,
+                    pipeline: [
+                        { $match: { ...scopedMatch, $and: identityColumns.map(field => ({ [field]: { $ne: null } })) } },
+                        { $group: { ...groupMetrics, metadataDate: { $first: "$reportDate" } } },
+                    ],
+                } },
+                projection,
+                ...commonPipeline.slice(3),
+            ];
+            try {
+                results = await aggregate(covered).hint("search_terms_nullable_identity_by_date");
+            } catch (err) {
+                if (err?.code !== 2 || !/hint provided does not correspond to an existing index/i.test(err.message)) throw err;
             }
-        ]).allowDiskUse(true);
+        }
+        const [facetResult] = results ?? await aggregate(commonPipeline);
 
         const searchTermResult = facetResult?.data || [];
         const totalRecords = facetResult?.totalCount?.[0]?.total || 0;
@@ -1571,23 +1789,67 @@ exports.getAllSearchTerms = async (req, res) => {
             ctr: 0
         };
 
-        // Fetch targeting data for each search term on current page
+        const metadataPage = searchTermResult.filter(row => row.metadataDate != null);
+        if (metadataPage.length > 0) {
+            const metadataIdentity = { ...groupIdentity, reportDate: "$reportDate" };
+            const pageIdentities = metadataPage.map(row => ({
+                ...Object.fromEntries(identityFields.map(field => [field, row[field]])),
+                reportDate: row.metadataDate,
+            }));
+            const metadataRows = await adTypeSearchTermSchema.aggregate([
+                { $match: { $and: [scopedMatch, { $or: pageIdentities }] } },
+                { $group: { _id: metadataIdentity, ...metadataAccumulators } },
+            ]);
+            const metadataKey = row => JSON.stringify(Object.keys(metadataIdentity).map(field => row[field] ?? null));
+            const metadataByIdentity = new Map(metadataRows.map(({ _id, ...metadata }) => [metadataKey(_id), metadata]));
+            for (const row of metadataPage) {
+                Object.assign(row, metadataByIdentity.get(metadataKey({ ...row, reportDate: row.metadataDate })));
+                delete row.metadataDate;
+            }
+        }
+
+        // Attach campaignName & campaignStatus from in-memory map
+        for (const item of searchTermResult) {
+            const c = campaignMap.get(item.campaignId);
+            item.campaignName = c?.name || "";
+            item.campaignStatus = c?.status || "";
+        }
+
+        // Fast targeting enrichment: query only for search terms on the current page
+        const pageSearchTerms = [...new Set(searchTermResult.map(item => item.searchTerm).filter(Boolean))];
         const uniqueCampaignIds = [...new Set(searchTermResult.map(item => item.campaignId).filter(Boolean))];
         const uniqueAdGroupIds = [...new Set(searchTermResult.map(item => item.adGroupId).filter(Boolean))];
 
         let targetingData = [];
-        if (uniqueCampaignIds.length > 0) {
+        if (pageSearchTerms.length > 0 && uniqueCampaignIds.length > 0) {
             targetingData = await adTypeTargetingSchema.find({
                 configId: typedConfigId,
                 profileId: numericProfileId,
                 campaignId: { $in: uniqueCampaignIds },
-                adGroupId: { $in: uniqueAdGroupIds }
+                adGroupId: { $in: uniqueAdGroupIds },
+                ...(lastDate ? { reportDate: lastDate } : {}),
+                targeting: { $in: pageSearchTerms }
             }, {
                 campaignId: 1,
                 adGroupId: 1,
                 targeting: 1,
                 keywordType: 1
             }).lean();
+
+            if (targetingData.length === 0) {
+                targetingData = await adTypeTargetingSchema.find({
+                    configId: typedConfigId,
+                    profileId: numericProfileId,
+                    campaignId: { $in: uniqueCampaignIds },
+                    adGroupId: { $in: uniqueAdGroupIds },
+                    targeting: { $in: pageSearchTerms }
+                }, {
+                    campaignId: 1,
+                    adGroupId: 1,
+                    targeting: 1,
+                    keywordType: 1
+                }).limit(uniqueCampaignIds.length * 50).lean();
+            }
         }
 
         // Create a fast lookup map: key = `${campaignId}_${adGroupId}_${targeting}`
@@ -1622,9 +1884,11 @@ exports.getAllSearchTerms = async (req, res) => {
             .status(500)
             .send({ isSuccess: false, message: error?.message || "Something went wrong" });
     }
-}
+};
 
 exports.getSearchTermsProductView = async (req, res) => {
+  if (req.user?.isMockUser || req.isMockTestingUser) return mockTestingDataService.getSearchTermsProductView(req, res);
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getAllSearchTerms(req, res);
     try {
         const configId = req?.config?.configId;
         const typedConfigId = (configId && mongoose.Types.ObjectId.isValid(configId)) ? new mongoose.Types.ObjectId(configId) : configId;
@@ -1659,15 +1923,29 @@ exports.getSearchTermsProductView = async (req, res) => {
         }
 
         const numericProfileId = Number(profileId);
-        const profile = await getProfile(configId, profileId);
+        const [profile, lastSearchTermDoc] = await Promise.all([
+            getProfile(configId, profileId),
+            adTypeSearchTermSchema.findOne({ configId: typedConfigId, profileId: numericProfileId }, { reportDate: 1 }).sort({ reportDate: -1 }).lean()
+        ]);
         const timezone = profile.timezone;
-        const lastSearchTermDoc = await adTypeSearchTermSchema.findOne({ configId: typedConfigId, profileId: numericProfileId }, { reportDate: 1 }).sort({ reportDate: -1 }).lean();
         const lastDate = lastSearchTermDoc?.reportDate ?? (toDate || moment().tz(timezone).format("YYYY-MM-DD"));
         const endDate = toDate || moment().tz(timezone).format("YYYY-MM-DD");
         const reportDate = {
             $gte: fromDate || moment().tz(timezone).format("YYYY-MM-DD"),
             $lte: endDate,
         };
+
+        // Pre-fetch campaign details for this profile on lastDate (typically 80-130 docs, takes ~5ms)
+        const adTypeCampaignCollection = AD_TYPE_COLLECTIONS?.[adType]?.["campaign"] || "campaigns";
+        const campaignDocs = await mongoose.connection.collection(adTypeCampaignCollection).find(
+            { configId: typedConfigId, profileId: numericProfileId, reportDate: lastDate },
+            { projection: { campaignId: 1, name: 1, status: 1 } }
+        ).toArray();
+
+        const campaignMap = new Map();
+        for (const c of campaignDocs) {
+            campaignMap.set(c.campaignId, c);
+        }
 
         let campaignIdFilter = null;
         if (campaignId) {
@@ -1693,8 +1971,24 @@ exports.getSearchTermsProductView = async (req, res) => {
 
         const normalize = (s) => (s || "").trim().toLowerCase();
 
+        // If searchName is provided, pre-match ASINs by product name to avoid unbounded lookups
+        let searchNameMatchingAsins = null;
+        if (searchName) {
+            const words = searchName.trim().split(/[\s\-|&\(\),\/\\—\–\+]+/).filter(Boolean);
+            if (words.length > 0) {
+                const regexes = words.map(w => new RegExp(RegExp.escape(w), "i"));
+                try {
+                    const matchedListings = await mongoose.connection.collection("productlistings").find(
+                        { profileId: numericProfileId, $or: regexes.map(r => ({ itemName: r })) },
+                        { projection: { _id: 0, asin: 1 } }
+                    ).limit(500).toArray();
+                    searchNameMatchingAsins = matchedListings.map(l => l.asin).filter(Boolean);
+                } catch (_) {}
+            }
+        }
+
         // ──────────────────────────────────────────────────
-        // STEP 1: Base search term aggregation (same as getAllSearchTerms)
+        // STEP 1: Base search term aggregation
         // ──────────────────────────────────────────────────
         const commonPipeline = [
             {
@@ -1730,7 +2024,7 @@ exports.getSearchTermsProductView = async (req, res) => {
             },
 
             // ──────────────────────────────────────────────────
-            // STEP 1.5: Group by AdGroup to reduce lookups by 100x
+            // STEP 2: Group by AdGroup to reduce lookups by 100x
             // ──────────────────────────────────────────────────
             {
                 $group: {
@@ -1757,22 +2051,6 @@ exports.getSearchTermsProductView = async (req, res) => {
                     }
                 }
             },
-            // ──────────────────────────────────────────────────
-            // STEP 2: Lookup campaign info (Once per AdGroup)
-            // ──────────────────────────────────────────────────
-            {
-                $lookup: {
-                    from: AD_TYPE_COLLECTIONS?.[adType]?.["campaign"],
-                    localField: "_id.campaignId",
-                    foreignField: "campaignId",
-                    pipeline: [
-                        { $match: { configId: typedConfigId, profileId: numericProfileId, reportDate: lastDate } },
-                        { $project: { _id: 0, campaignId: 1, name: 1, status: 1 } }
-                    ],
-                    as: "campaign"
-                }
-            },
-            { $unwind: { path: "$campaign", preserveNullAndEmptyArrays: true } },
 
             // ──────────────────────────────────────────────────
             // STEP 3: Lookup product_ads → get distinct ASINs (Once per AdGroup)
@@ -1817,11 +2095,9 @@ exports.getSearchTermsProductView = async (req, res) => {
                 $project: {
                     asin: "$productAds.asins",
                     sku: "$productAds.sku",
-                    campaignId: "$campaign.campaignId",
-                    campaignName: "$campaign.name",
-                    campaignStatus: "$campaign.status",
+                    campaignId: "$_id.campaignId",
                     adGroupId: "$_id.adGroupId",
-                    adGroupName: { $ifNull: ["$searchTerms.adGroupName", "$campaign.name"] },
+                    adGroupName: "$searchTerms.adGroupName",
                     searchTerm: "$searchTerms.searchTerm",
                     keywordId: "$searchTerms.keywordId",
                     targeting: "$searchTerms.targeting",
@@ -1892,8 +2168,6 @@ exports.getSearchTermsProductView = async (req, res) => {
                 $group: {
                     _id: { asin: "$asin", campaignId: "$campaignId" },
                     sku: { $first: "$sku" },
-                    campaignName: { $first: "$campaignName" },
-                    campaignStatus: { $first: "$campaignStatus" },
                     totalImpressions: { $sum: "$impressions" },
                     totalClicks: { $sum: "$clicks" },
                     totalOrders: { $sum: "$orders" },
@@ -1958,8 +2232,6 @@ exports.getSearchTermsProductView = async (req, res) => {
                     campaigns: {
                         $push: {
                             campaignId: "$_id.campaignId",
-                            campaignName: "$campaignName",
-                            campaignStatus: "$campaignStatus",
                             totalImpressions: "$totalImpressions",
                             totalClicks: "$totalClicks",
                             totalOrders: "$totalOrders",
@@ -1997,46 +2269,13 @@ exports.getSearchTermsProductView = async (req, res) => {
             },
 
             // ──────────────────────────────────────────────────
-            // STEP 7: Lookup product details from productlistings
-            // ──────────────────────────────────────────────────
-            {
-                $lookup: {
-                    from: "productlistings",
-                    let: { asinVal: "$_id" },
-                    pipeline: [
-                        {
-                            $match: {
-                                profileId: numericProfileId,
-                                $expr: { $eq: ["$asin", "$$asinVal"] }
-                            }
-                        },
-                        {
-                            $project: {
-                                _id: 0,
-                                itemName: 1,
-                                imageURL: 1,
-                                sellingPrice: 1,
-                                asin: 1,
-                                sku: 1
-                            }
-                        },
-                        { $limit: 1 }
-                    ],
-                    as: "productInfo"
-                }
-            },
-            { $unwind: { path: "$productInfo", preserveNullAndEmptyArrays: true } },
-
-            // ──────────────────────────────────────────────────
-            // STEP 8: Final projection
+            // STEP 8: Final projection (lightweight, productlistings looked up after pagination)
             // ──────────────────────────────────────────────────
             {
                 $project: {
                     _id: 0,
                     asin: "$_id",
-                    sku: { $ifNull: ["$productInfo.sku", "$sku"] },
-                    productName: { $ifNull: ["$productInfo.itemName", ""] },
-                    imageUrl: { $ifNull: ["$productInfo.imageURL", ""] },
+                    sku: "$sku",
                     totalImpressions: 1,
                     totalClicks: 1,
                     totalOrders: 1,
@@ -2057,14 +2296,15 @@ exports.getSearchTermsProductView = async (req, res) => {
                 const andConditions = words.map(word => {
                     const escapedWord = RegExp.escape(word);
                     const regex = new RegExp(escapedWord, "i");
-                    return {
-                        $or: [
-                            { productName: { $regex: regex } },
-                            { asin: { $regex: regex } },
-                            { sku: { $regex: regex } },
-                            { "campaigns.searchTerms.searchTerm": { $regex: regex } }
-                        ]
-                    };
+                    const orClauses = [
+                        { asin: { $regex: regex } },
+                        { sku: { $regex: regex } },
+                        { "campaigns.searchTerms.searchTerm": { $regex: regex } }
+                    ];
+                    if (searchNameMatchingAsins && searchNameMatchingAsins.length > 0) {
+                        orClauses.push({ asin: { $in: searchNameMatchingAsins } });
+                    }
+                    return { $or: orClauses };
                 });
                 commonPipeline.push({ $match: { $and: andConditions } });
             }
@@ -2107,8 +2347,56 @@ exports.getSearchTermsProductView = async (req, res) => {
         const products = result[0]?.data || [];
         const totalRecords = result[0]?.totalRecords[0]?.count || 0;
 
+        // Enrich product details (itemName, imageURL) only for the paginated products
+        const pageAsins = products.map(p => p.asin).filter(Boolean);
+        if (pageAsins.length > 0) {
+            try {
+                const listings = await mongoose.connection.collection("productlistings").find(
+                    { profileId: numericProfileId, asin: { $in: pageAsins } },
+                    { projection: { _id: 0, itemName: 1, imageURL: 1, sellingPrice: 1, asin: 1, sku: 1 } }
+                ).toArray();
+                const listingMap = new Map();
+                for (const l of listings) {
+                    if (!listingMap.has(l.asin)) listingMap.set(l.asin, l);
+                }
+                for (const prod of products) {
+                    const info = listingMap.get(prod.asin);
+                    if (info) {
+                        if (!prod.sku && info.sku) prod.sku = info.sku;
+                        prod.productName = info.itemName || "";
+                        prod.imageUrl = info.imageURL || "";
+                    } else {
+                        prod.productName = prod.productName || "";
+                        prod.imageUrl = prod.imageUrl || "";
+                    }
+                }
+            } catch (_) {
+                for (const prod of products) {
+                    prod.productName = prod.productName || "";
+                    prod.imageUrl = prod.imageUrl || "";
+                }
+            }
+        } else {
+            for (const prod of products) {
+                prod.productName = prod.productName || "";
+                prod.imageUrl = prod.imageUrl || "";
+            }
+        }
+
+        // Attach campaignName & campaignStatus from in-memory map
+        products.forEach(product => {
+            (product.campaigns || []).forEach(camp => {
+                const c = campaignMap.get(camp.campaignId);
+                camp.campaignName = c?.name || "";
+                camp.campaignStatus = c?.status || "";
+                (camp.searchTerms || []).forEach(st => {
+                    if (!st.adGroupName) st.adGroupName = camp.campaignName;
+                });
+            });
+        });
+
         // ──────────────────────────────────────────────────
-        // STEP 10: existTargeting enrichment (same pattern as getAllSearchTerms)
+        // STEP 10: existTargeting enrichment (fast targeted lookup)
         // ──────────────────────────────────────────────────
         const allSearchTermRows = [];
         products.forEach(product => {
@@ -2128,37 +2416,47 @@ exports.getSearchTermsProductView = async (req, res) => {
         const uniqueAdGroupIds = [...new Set(allSearchTermRows.map(r => r.adGroupId))];
 
         let targetingMap = new Map();
-        if (uniqueTerms.length) {
-
+        if (uniqueTerms.length && uniqueCampaignIds.length) {
             const extractAsin = (val) => {
                 if (!val) return null;
                 const match = val.match(/([A-Z0-9]{10})/i);
                 return match ? match[1].toLowerCase() : null;
             };
 
-            const targetingList = await adTypeTargetingSchema
-                .find({
-                    configId: typedConfigId,
-                    profileId: numericProfileId,
-                    reportDate: lastDate,
-                    campaignId: { $in: uniqueCampaignIds },
-                    adGroupId: { $in: uniqueAdGroupIds },
-                    targeting: { $in: uniqueTerms }
-                })
-                .select("targeting matchType status keywordType campaignId adGroupId")
-                .lean();
+            const asinTerms = uniqueTerms.filter(t => /^[a-z0-9]{10}$/i.test(t));
+            const targetingPromises = [
+                adTypeTargetingSchema
+                    .find({
+                        configId: typedConfigId,
+                        profileId: numericProfileId,
+                        reportDate: lastDate,
+                        campaignId: { $in: uniqueCampaignIds },
+                        adGroupId: { $in: uniqueAdGroupIds },
+                        targeting: { $in: uniqueTerms }
+                    })
+                    .select("targeting matchType status keywordType campaignId adGroupId")
+                    .lean()
+            ];
 
-            const targetingProductList = await adTypeTargetingSchema
-                .find({
-                    configId: typedConfigId,
-                    profileId: numericProfileId,
-                    reportDate: lastDate,
-                    campaignId: { $in: uniqueCampaignIds },
-                    adGroupId: { $in: uniqueAdGroupIds },
-                    keywordType: "TARGETING_EXPRESSION"
-                })
-                .select("targeting matchType status keywordType campaignId adGroupId")
-                .lean();
+            if (asinTerms.length > 0) {
+                const asinRegexes = asinTerms.map(a => new RegExp(RegExp.escape(a), "i"));
+                targetingPromises.push(
+                    adTypeTargetingSchema
+                        .find({
+                            configId: typedConfigId,
+                            profileId: numericProfileId,
+                            reportDate: lastDate,
+                            campaignId: { $in: uniqueCampaignIds },
+                            adGroupId: { $in: uniqueAdGroupIds },
+                            keywordType: "TARGETING_EXPRESSION",
+                            $or: asinRegexes.map(r => ({ targeting: r }))
+                        })
+                        .select("targeting matchType status keywordType campaignId adGroupId")
+                        .lean()
+                );
+            }
+
+            const [targetingList = [], targetingProductList = []] = await Promise.all(targetingPromises);
 
             targetingList.forEach(t => {
                 const key = `${normalize(t.targeting)}_${t.campaignId}_${t.adGroupId}`;
@@ -2187,6 +2485,9 @@ exports.getSearchTermsProductView = async (req, res) => {
         return res.status(200).send({
             isSuccess: true,
             products,
+            getSearchTerm: products,
+            totalProducts: totalRecords,
+            totalSearchTerm: totalRecords,
             currentPageNo: pageNo,
             totalRecords,
             totalPages: Math.ceil(totalRecords / perPage),
@@ -2267,7 +2568,9 @@ exports.addToNegative = async (req, res) => {
 
         const keywordsWithNames = negativeKeywordList.map((item) => ({ ...item, campaignName: campaignMap[item?.campaignId] || null, adGroupName: adGroupMap[item?.adGroupId] || null }));
 
-        await logAudit("SEARCH_TERM_ADD_AS_NEGATIVE_KEYWORD", `Search term added as negative keyword successfully.`, { negativeKeywords: keywordsWithNames, result: keywordResult }, req?.user?.id);
+        await logAudit("SEARCH_TERM_ADD_AS_NEGATIVE_KEYWORD", "Search terms added as negative keywords", {
+            configId, profileId, exclusionScope: "ad group", negativeKeywords: keywordsWithNames, result: keywordResult
+        }, req?.user?.id);
 
         return res.status(200).send({
             isSuccess: true,
@@ -2353,7 +2656,9 @@ exports.addToNegativeProduct = async (req, res) => {
 
         const keywordsWithNames = negativeTargetingList.map((item) => ({ ...item, campaignName: campaignMap[item?.campaignId] || null, adGroupName: adGroupMap[item?.adGroupId] || null }));
 
-        await logAudit("SEARCH_TERM_ADD_AS_NEGATIVE_KEYWORD", `Search term added as negative product successfully.`, { negativeProducts: keywordsWithNames, result: productResult }, req?.user?.id);
+        await logAudit("SEARCH_TERM_ADD_AS_NEGATIVE_PRODUCT", "Search terms added as negative products", {
+            configId, profileId, exclusionScope: "ad group", negativeProducts: keywordsWithNames, result: productResult
+        }, req?.user?.id);
 
         return res.status(200).send({
             isSuccess: true,
@@ -2440,7 +2745,9 @@ exports.addNegativeToCampaign = async (req, res) => {
 
         const keywordsWithNames = negativeKeywordList.map((item) => ({ ...item, campaignName: campaignMap[item?.campaignId] || null, adGroupName: adGroupMap[item?.adGroupId] || null }));
 
-        await logAudit("SEARCH_TERM_ADD_AS_NEGATIVE_KEYWORD", `Search term added as campaign negative keyword successfully.`, { negativeKeywords: keywordsWithNames, result: keywordResult }, req?.user?.id);
+        await logAudit("SEARCH_TERM_ADD_AS_NEGATIVE_KEYWORD", "Search terms added as campaign negative keywords", {
+            configId, profileId, exclusionScope: "campaign", negativeKeywords: keywordsWithNames, result: keywordResult
+        }, req?.user?.id);
 
         return res.status(200).send({
             isSuccess: true,
@@ -2465,6 +2772,7 @@ exports.addNegativeToCampaign = async (req, res) => {
 }
 
 exports.ruleHistory = async (req, res) => {
+  if (req.user?.isMockUser || req.isMockTestingUser) return mockTestingDataService.getSearchTermRuleHistory(req, res);
     const configId = req?.config?.configId;
     // const userId = req.user._id;
     let { profileId, pageNo, perPage, search, fromDate, toDate, affectedFilter } = req.body;
@@ -2863,6 +3171,7 @@ exports.searchTermPipeline = (query, lastDate, type, actionName, valueType) => {
 
 
 exports.getSearchTermRule = async (req, res) => {
+  if (req.user?.isMockUser || req.isMockTestingUser) return mockTestingDataService.getSearchTermRules(req, res);
     const configId = req?.config?.configId;
     const profileId = req.body.profileId;
     const pageNo = req.body.pageNo ? req.body.pageNo : 1;
@@ -2977,6 +3286,13 @@ exports.createSearchTermRule = async (req, res) => {
         const assignment = validateCampaignAssignment(req.body.campaignIds);
         if (assignment.error) return res.status(400).send({ isSuccess: false, message: assignment.error });
 
+        const noConditionError = validateNoConditionSearchTermCampaigns({
+            conditions,
+            query,
+            campaignIds: assignment.campaignIds,
+        });
+        if (noConditionError) return res.status(400).send({ isSuccess: false, message: noConditionError });
+
         const getAccount = await getProfile(configId, profileId);
         if (!getAccount) {
             return res.status(203).send({ message: "Please select valid account!", isSuccess: false });
@@ -3067,14 +3383,23 @@ exports.updateSearchTermRule = async (req, res) => {
         // }
 
         const updateData = { ...req.body };
+        const effectiveCampaignIds = updateData.campaignIds || (await searchTermRuleSchema.findById(ruleId).select("campaignIds").lean())?.campaignIds;
+        const noConditionError = validateNoConditionSearchTermCampaigns({
+            conditions,
+            query: updateData.query,
+            campaignIds: effectiveCampaignIds,
+        });
+        if (noConditionError) return res.status(400).send({ isSuccess: false, message: noConditionError });
         delete updateData.userId;
         delete updateData.configId;
         delete updateData.profileId;
         delete updateData._id;
         delete updateData.isActive;
 
+        const ruleFilter = { _id: ruleId, ...(configId && { configId }) };
+        const previousValue = await readAuditValues(searchTermRuleSchema, ruleFilter, ruleAuditFields);
         await searchTermRuleSchema
-            .findOneAndUpdate({ _id: ruleId, ...(configId && { configId }) }, updateData, { new: true })
+            .findOneAndUpdate(ruleFilter, updateData, { new: true })
             .then(async (rule) => {
                 if (!rule) {
                     return res
@@ -3107,6 +3432,8 @@ exports.updateSearchTermRule = async (req, res) => {
                 };
 
                 await logAudit("SEARCH_TERM_RULE_UPDATE", `Updated search term rule: ${rule.ruleName}`, {
+                    configId: rule.configId, profileId: rule.profileId, resourceType: "rule", resourceId: String(rule._id),
+                    previousValue, newValue: auditValues(rule, ruleAuditFields),
                     ruleName: rule?.ruleName,
                     conditions: rule?.conditions,
                     actionType: rule?.actionType,
@@ -3278,16 +3605,38 @@ const getTypeBasedRuleData = async (rule, type, model, capture = false) => {
     }
 
     let pipeline = this.searchTermPipeline(query, toDate, type, rule?.actionType?.actionName, rule?.actionType?.actionValueType);
+    if (rule?.actionType?.actionName === "TARGETING" && ["SP"].includes(type)) {
+        pipeline.push({ $match: { campaignTargetingType: "MANUAL" } });
+    }
+
+    if (isNoConditionRule(rule) && !capture) {
+        const searchTermList = await aggregateNoConditionCampaignChunks({
+            model,
+            campaignIds: targetCampaignIds,
+            chunkSize: MAX_NO_CONDITION_SEARCH_TERM_CAMPAIGNS,
+            buildPipeline: (campaignIds) => {
+                const chunkPipeline = this.searchTermPipeline(
+                    { ...query, campaignId: { $in: campaignIds } },
+                    toDate,
+                    type,
+                    rule?.actionType?.actionName,
+                    rule?.actionType?.actionValueType
+                );
+                if (rule?.actionType?.actionName === "TARGETING" && type === "SP") {
+                    chunkPipeline.push({ $match: { campaignTargetingType: "MANUAL" } });
+                }
+                return chunkPipeline;
+            },
+        });
+        searchTermList.forEach((st) => { st.addToNegative = false; });
+        return searchTermList;
+    }
 
     const conditionStages = [];
 
   if (rule.query && rule?.query?.[type]) {
         let parsedQuery = sanitizeQueryObject(safeJsonParse(rule?.query?.[type]));
         conditionStages.push({ $match: parsedQuery });
-    }
-
-    if (rule?.actionType?.actionName === "TARGETING" && ["SP"].includes(type)) {
-        pipeline.push({ $match: { campaignTargetingType: "MANUAL" } });
     }
 
     const searchTermList = await getConditionRows({ rule, ruleType: "searchTerm", adType: type, model, pipeline, conditionStages, capture, ruleModel: searchTermRuleSchema });
@@ -4106,8 +4455,8 @@ exports.removeSearchTerm = async (req, res) => {
 
         await Promise.all(
             items.map(async item => {
-                const campaign = await campaignSchema.findOne({ campaignId: item?.campaignId });
-                const adGroup = await adGroupSchema.findOne({ adGroupId: item?.adGroupId });
+                const campaign = await campaignSchema.findOne({ configId, profileId, campaignId: item?.campaignId }).lean();
+                const adGroup = await adGroupSchema.findOne({ configId, profileId, adGroupId: item?.adGroupId }).lean();
 
                 await logAudit("SEARCH_TERM_REMOVED", `Search term removed successfully.`, {
                     type: type === "NEVER_RECOMMANDED" ? "Never Recommanded" : "Remove from List",
@@ -5261,6 +5610,8 @@ const createProductAds = async ({ profileId, getAccount, checkConfigAds, campaig
 };
 
 exports.getKeywordAnalysisData = async (req, res) => {
+    const isMock = Boolean(req.user?.isMockUser || req.isMockTestingUser || String(req.body?.profileId) === "99999901");
+    if (isMock) return require("../services/mockTestingData.service").getKeywordAnalysisData(req, res);
     try {
         const configId = req?.config?.configId;
 
@@ -5299,13 +5650,28 @@ exports.getKeywordAnalysisData = async (req, res) => {
         const sortingField = fieldName || "targeting";
         const sortingOrder = sortType?.toUpperCase() === "DESC" ? -1 : 1;
 
-        const lastSearchTermDoc = await targetingSchema.findOne({ configId, profileId: Number(profileId) }, { reportDate: 1 }).sort({ reportDate: -1 }).lean();
+        // Check Redis cache for instant sub-20ms response
+        const cacheKey = `kw_analysis:${profileId}_${fromDate}_${toDate}_${searchTermPageNo}_${searchTermPerPage}_${sortingField}_${sortingOrder}_${(campaignStatus || []).slice().sort().join(",")}_${targeting || "all"}`;
+        try {
+            const cached = await getCacheWithLog(cacheKey);
+            if (cached) {
+                return res.status(200).send(JSON.parse(cached));
+            }
+        } catch (_) { }
+
+        const configIdObj = configId && mongoose.Types.ObjectId.isValid(configId) ? new mongoose.Types.ObjectId(configId) : null;
+        const configQuery = configIdObj ? { $in: [configId, configIdObj] } : configId;
+
+        const lastSearchTermDoc = await targetingSchema.findOne({
+            ...(configQuery ? { configId: configQuery } : {}),
+            profileId: Number(profileId)
+        }, { reportDate: 1 }).sort({ reportDate: -1 }).lean();
         const lastDate = lastSearchTermDoc?.reportDate ?? (toDate || moment().tz(profile.timezone).format("YYYY-MM-DD"));
 
         const basePipeline = [
             {
                 $match: {
-                    configId,
+                    ...(configQuery ? { configId: configQuery } : {}),
                     profileId: Number(profileId),
                     reportDate: { $gte: fromDate, $lte: toDate },
                     keywordType: { $nin: ["TARGETING_EXPRESSION_PREDEFINED", "TARGETING_EXPRESSION"] },
@@ -5325,8 +5691,6 @@ exports.getKeywordAnalysisData = async (req, res) => {
                     spend: { $sum: "$spend" },
                     sales: { $sum: "$sales" },
                     orders: { $sum: "$orders" },
-                    targeting: { $last: "$targeting" },
-                    keywordType: { $last: "$keywordType" },
                     isTargetEnabledToday: { $max: { $cond: [{ $and: [{ $eq: ["$reportDate", lastDate] }, { $eq: ["$status", "ENABLED"] }] }, 1, 0] } }
                 }
             },
@@ -5335,7 +5699,19 @@ exports.getKeywordAnalysisData = async (req, res) => {
                     from: "campaigns",
                     let: { cId: "$campaignId", campaignStatuses: campaignStatus },
                     pipeline: [
-                        { $match: { $expr: { $and: [{ $eq: ["$campaignId", "$$cId"] }, { $eq: ["$reportDate", lastDate] }, ...(campaignStatus?.length ? [{ $in: ["$status", "$$campaignStatuses"] }] : [])] } } },
+                        {
+                            $match: {
+                                ...(configQuery ? { configId: configQuery } : {}),
+                                profileId: Number(profileId),
+                                reportDate: lastDate,
+                                $expr: {
+                                    $and: [
+                                        { $eq: ["$campaignId", "$$cId"] },
+                                        ...(campaignStatus?.length ? [{ $in: ["$status", "$$campaignStatuses"] }] : [])
+                                    ]
+                                }
+                            }
+                        },
                         { $project: { _id: 0, campaignId: 1, campaignName: "$name", status: "$status" } }
                     ],
                     as: "activeCampaign"
@@ -5479,14 +5855,20 @@ exports.getKeywordAnalysisData = async (req, res) => {
         const getKeywordAnalysisData = result?.[0]?.data || [];
         const totalCount = result?.[0]?.totalCount?.[0]?.count || 0;
 
-        return res.status(200).send({
+        const responsePayload = {
             isSuccess: true,
             getKeywordAnalysisData,
             totalKeywordAnalysisData: totalCount,
             searchTermCurrentPageNo: searchTermPageNo,
             searchTermTotalPages: Math.ceil(totalCount / searchTermPerPage),
             message: "Get keyword analysis data successfully."
-        });
+        };
+
+        try {
+            await setCacheWithLog(cacheKey, JSON.stringify(responsePayload), 600);
+        } catch (_) { }
+
+        return res.status(200).send(responsePayload);
     } catch (error) {
         write_logs({ message: `[getKeywordAnalysisData Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
         return res.status(203).send({

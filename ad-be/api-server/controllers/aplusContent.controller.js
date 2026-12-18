@@ -10,6 +10,7 @@ const asinAPlusContentModel = require("../models/asinAPlusContent.model");
 const aPlusBatchJobModel = require("../models/aPlusBatchJob.model");
 const adNotificationSchema = require("../models/adNotification.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
+const { reportRequestFailureReason, syncNotCompletedReason } = require("../helpers/cronHistoryError.helper");
 const marketPlaceConfigSchema = require("../models/marketPlaceConfig.model");
 
 const { cron_logs } = require("../../winston/cronAutomation/logger");
@@ -21,7 +22,40 @@ const { buildAmazonAPlusPayload } = require("../helper/aplusContent.helper");
 const { generateAndUploadModuleImages, getAllVariationAsins, addAsinsToAPlusContent, uploadImageToAmazon } = require("../helper/generateAPlusImages");
 const { sendNotificationToUser } = require("../helper/sendNotification");
 const { submitAPlusImageBatchJob, checkBatchJobStatus, saveBatchImageToDisk } = require("../helper/geminiBatch.helper");
+const { AiCreditsError } = require("../services/aiCredits/aiCredit.service");
+const { reserveAiCredits, creditErrorBody } = require("../services/aiCredits/withAiCredits");
+const { imageCredits, holdForBackgroundJob, settleBackgroundHold, releaseBackgroundHold, moveHoldToRequest } = require("../services/aiCredits/backgroundHolds");
+const aiKeys = require("../services/aiKeys/aiKey.service");
+const { keyError, sendAiAccessError, platformKey } = require("../services/aiKeys/aiKeyRouting");
+
+// Images generated per A+ document (matches generateAPlusModulesAI: 5 basic, 7 premium)
+const expectedAPlusImages = (type) => (type === "premium" ? 7 : 5);
 const axios = require("axios");
+const { writeAuditEvent } = require("../helpers/auditHelper");
+
+// Claim only an existing status transition. Initial imports are baselines, and
+// overlapping polling runs must not emit the same transition twice.
+const recordImportedApprovalTransitions = async (bulkOps, configId, profileId) => {
+    for (const { updateOne } of bulkOps) {
+        const contentStatus = updateOne.update.$set.contentStatus;
+        if (typeof contentStatus !== "string" || !contentStatus) continue;
+        const previous = await asinAPlusContentModel.findOneAndUpdate(
+            { ...updateOne.filter, contentStatus: { $ne: contentStatus } },
+            { $set: { contentStatus } },
+            { new: false }
+        ).select("_id contentStatus").lean();
+        if (!previous?.contentStatus || previous.contentStatus === contentStatus) continue;
+        await writeAuditEvent({
+            event: "APLUS_APPROVAL_STATUS_CHANGED", actorType: "system", source: "worker",
+            configId, profileId, resourceType: "aplus_content", resourceId: updateOne.filter.contentReferenceKey,
+            outcome: "SUCCESS", message: "Amazon A+ content approval status changed",
+            previousValue: { contentStatus: previous.contentStatus }, newValue: { contentStatus },
+            metadata: { asin: updateOne.filter.asin, locale: updateOne.filter.locale,
+                contentReferenceKey: updateOne.filter.contentReferenceKey,
+                marketplaceId: updateOne.update.$set.marketplaceId },
+        });
+    }
+};
 
 exports.cronFetchAPlusContentFromAmazon = async (pastSyncData = null) => {
 
@@ -43,7 +77,7 @@ exports.cronFetchAPlusContentFromAmazon = async (pastSyncData = null) => {
             if (cronjobid) {
                 await cronJobHistorySchema.findByIdAndUpdate(
                     cronjobid,
-                    { status: "FAILED" },
+                    { status: "FAILED", error: syncNotCompletedReason("SELLER_CATALOG", "seller") },
                     { new: true }
                 );
             }
@@ -250,6 +284,7 @@ const fetchAPlusContentData = async (profile, currentDate, checkSPConfig) => {
                                 message: `Stored ${bulkOps.length} A+ records for ASIN ${asin}`,
                                 log_type: "info",
                             });
+                            await recordImportedApprovalTransitions(bulkOps, configId, profileId);
                             await parallelBulkWrite(asinAPlusContentModel, bulkOps);
                         }
 
@@ -319,9 +354,50 @@ function buildContentModulesFromImages(generatedImages) {
     });
 }
 
+const APLUS_MARKETPLACE_LOCALES = new Map(Object.entries({
+    AE: "en-AE", AU: "en-AU", BE: "fr-BE", BR: "pt-BR", CA: "en-CA",
+    DE: "de-DE", EG: "ar-AE", ES: "es-ES", FR: "fr-FR", GB: "en-GB",
+    IE: "en-IE", IN: "en-IN", IT: "it-IT", JP: "ja-JP", MX: "es-MX",
+    NL: "nl-NL", PL: "pl-PL", SA: "en-AE", SE: "sv-SE", SG: "en-SG",
+    TR: "tr-TR", UK: "en-GB", US: "en-US", ZA: "en-ZA",
+}));
+
+function marketplaceAPlusLocale(marketplace, profile) {
+    const countryCode = marketplace?.countryCode || profile?.countryCode;
+    const locale = APLUS_MARKETPLACE_LOCALES.get(countryCode);
+    if (!locale) throw new Error("A+ Content locale is not configured for this marketplace.");
+    return locale;
+}
+
+function buildGeneratedAPlusPayload(asin, locale, images) {
+    return {
+        contentDocument: {
+            name: `AI A+ ${asin} (${locale})`,
+            contentType: "EBC",
+            locale,
+            contentModuleList: buildContentModulesFromImages(images),
+        },
+    };
+}
+
+async function getExistingAPlusLocale({ endPoint, marketplaceId, contentReferenceKey, token, configId, profileId }) {
+    const response = await retryWithBackoff(() => amazonAxios({
+        method: "get",
+        url: `${endPoint}/aplus/2020-11-01/contentDocuments/${encodeURIComponent(contentReferenceKey)}`,
+        params: { marketplaceId, includedDataSet: "CONTENTS" },
+        headers: { "x-amz-access-token": token },
+        meta: { configId, tokenKey: "spAccessToken", sp: true, profileId },
+    }));
+    const locale = response?.data?.contentRecord?.contentDocument?.locale?.replace("_", "-");
+    if (!locale) throw new Error("Amazon did not return the existing A+ Content locale.");
+    return locale;
+}
+
 exports.createAIAPlusContent = async (req, res) => {
+    // AI credits held for batch images; returned in the catch below unless a batch job takes it over
+    let aiCreditHold = null;
     try {
-        const { asin, prompt = "", generateImageOption = false, type = "basic", useBatch = true } = req.body;
+        const { asin, prompt = "", generateImageOption = false, type = "basic", useBatch = false } = req.body;
 
         const configId = req?.config?.configId;
         const profileId = Number(req?.body?.profileId);
@@ -340,6 +416,8 @@ exports.createAIAPlusContent = async (req, res) => {
         const marketplaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: profile?.marketplaceStringId }).lean();
         if (!marketplaceConfig) return res.status(203).json({ isSuccess: false, message: "Marketplace config not found" });
         const { endPoint, marketPlaceId } = marketplaceConfig;
+        const locale = marketplaceAPlusLocale(marketplaceConfig, profile);
+        const storedLocale = locale.replace("-", "_");
 
         // FETCH PRODUCT DATA
         const productConfig = {
@@ -360,12 +438,28 @@ exports.createAIAPlusContent = async (req, res) => {
 
         const productData = { title: summary?.itemName || "", brand: summary?.brand || "", description, bullets, images };
 
+        // AI credits: hold everything before any AI runs — the text, plus the images (5 basic / 7 premium).
+        // Direct images are held on the request; batch images on their own hold, settled when Google
+        // returns them. Not enough credits = nothing is generated.
+        const isGenerateImage = generateImageOption === true || generateImageOption === "true";
+        const useBatchImages = Boolean(useBatch) && isGenerateImage;
+        const imageHold = await imageCredits(isGenerateImage ? expectedAPlusImages(type) : 0);
+        // Own API keys: nothing is held now; the full amount is only used if the wallet has to step in
+        if (!(await reserveAiCredits(req, res, { extraCredits: useBatchImages && !req.aiMeter?.personal ? 0 : imageHold }))) return;
+        if (useBatchImages) {
+            try {
+                aiCreditHold = await holdForBackgroundJob(req, "APLUS_CONTENT", imageHold, { provider: "gemini" });
+            } catch (creditErr) {
+                if (!(creditErr instanceof AiCreditsError)) throw creditErr;
+                return res.status(200).json(creditErrorBody(creditErr));
+            }
+        }
+
         // GEMINI AI — generate image prompts (5 for basic, 7 for premium)
         const aiResult = await generateAPlusModulesAI({ asin, prompt, productData, type });
         const imageModules = aiResult?._imageModules || [];
 
         // If useBatch is requested, submit via Batch API (50% discount) and process in background
-        const isGenerateImage = generateImageOption === true || generateImageOption === "true";
         if (useBatch && isGenerateImage && imageModules.length > 0) {
             let productRef = null;
             const mains = images.filter((i) => i?.variant === "MAIN" && i?.link);
@@ -386,11 +480,27 @@ exports.createAIAPlusContent = async (req, res) => {
                 }
             }
 
+            // The batch runs on the organization's own Gemini key when the hold says so, else the platform's
+            const personalBatch = aiCreditHold?.keySource === "PERSONAL";
+            let batchApiKey = platformKey("gemini");
+            if (personalBatch) {
+                try {
+                    batchApiKey = aiKeys.personalKeyFor(req.aiMeter.keyConfig, "gemini");
+                } catch (_) {
+                    batchApiKey = null;
+                }
+                if (!batchApiKey) {
+                    await releaseBackgroundHold(aiCreditHold, "No Gemini key");
+                    aiCreditHold = null;
+                    throw keyError("gemini", "MISSING");
+                }
+            }
             try {
                 const batchSubmission = await submitAPlusImageBatchJob({
                     imageModules,
                     productRef,
                     type,
+                    apiKey: batchApiKey,
                 });
 
                 const batchJobDoc = await aPlusBatchJobModel.create({
@@ -403,7 +513,11 @@ exports.createAIAPlusContent = async (req, res) => {
                     status: "PENDING",
                     imageModules,
                     productData: { title: productData.title, brand: productData.brand },
+                    aiCreditHold,
+                    keySource: personalBatch ? "PERSONAL" : "PLATFORM",
+                    organizationId: req.aiMeter?.organizationId || null,
                 });
+                aiCreditHold = null; // the batch job settles it now
 
                 return res.status(200).json({
                     isSuccess: true,
@@ -419,15 +533,33 @@ exports.createAIAPlusContent = async (req, res) => {
                 });
             } catch (batchErr) {
                 const apiErrMsg = batchErr?.response?.data?.error?.message || batchErr.message || "";
-                write_logs({ message: `Batch submission failed: ${apiErrMsg}`, log_type: "warn" });
+                write_logs({ message: `Batch submission failed: ${aiKeys.scrub(apiErrMsg)}`, log_type: "warn" });
 
-                if (apiErrMsg.includes("spending cap") || apiErrMsg.includes("quota") || batchErr?.response?.status === 429) {
+                // The organization's own Gemini key was refused: record it and stop (nothing is charged).
+                const keyProblem = personalBatch ? aiKeys.classifyProviderError(batchErr) : null;
+                if (keyProblem) {
+                    await aiKeys.markKeyProblem(req.aiMeter.organizationId, "gemini", keyProblem.kind, keyProblem.message).catch(() => {});
+                    await releaseBackgroundHold(aiCreditHold, "Own Gemini key refused");
+                    aiCreditHold = null;
+                    throw keyError("gemini", keyProblem.kind);
+                }
+
+                if (!keyProblem && (apiErrMsg.includes("spending cap") || apiErrMsg.includes("quota") || batchErr?.response?.status === 429)) {
+                    await releaseBackgroundHold(aiCreditHold, "Batch submission failed");
+                    aiCreditHold = null;
                     return res.status(203).json({
                         isSuccess: false,
                         message: `Google AI Studio spending cap exceeded: ${apiErrMsg || "Please check your project spend cap at https://ai.studio/spend"}`,
                     });
                 }
             }
+        }
+
+        // AI credits: images are generated right here after all (batch not used or not accepted):
+        // move the image hold onto this request so the images below stay covered.
+        if (aiCreditHold) {
+            await moveHoldToRequest(aiCreditHold, req);
+            aiCreditHold = null;
         }
 
         // DIRECT GENERATION FALLBACK
@@ -443,15 +575,7 @@ exports.createAIAPlusContent = async (req, res) => {
             type,
         });
 
-        // CREATE PAYLOAD WITH ZERO CONTENT (PURE IMAGES)
-        const payload = {
-            contentDocument: {
-                name: `AI A+ ${asin} (en-IN)`,
-                contentType: "EBC",
-                locale: "en-IN",
-                contentModuleList: buildContentModulesFromImages(generatedImages)
-            }
-        };
+        const payload = buildGeneratedAPlusPayload(asin, locale, generatedImages);
 
         // AMAZON CREATE API
         const createConfig = {
@@ -476,7 +600,7 @@ exports.createAIAPlusContent = async (req, res) => {
                     profileId,
                     asin: singleAsin,
                     contentReferenceKey,
-                    locale: "en_IN",
+                    locale: storedLocale,
                     marketplaceId: marketPlaceId,
                 },
                 update: {
@@ -485,7 +609,7 @@ exports.createAIAPlusContent = async (req, res) => {
                         profileId,
                         marketplaceId: marketPlaceId,
                         asin: singleAsin,
-                        locale: "en_IN",
+                        locale: storedLocale,
                         contentType: payload?.contentDocument?.contentType || "EBC",
                         contentSubType: payload?.contentDocument?.contentSubType || "",
                         contentReferenceKey,
@@ -517,6 +641,9 @@ exports.createAIAPlusContent = async (req, res) => {
         });
 
     } catch (error) {
+        await releaseBackgroundHold(aiCreditHold, "A+ request failed"); // AI credits: nothing charged
+        // Own API key refused / missing, or no credits: say exactly that
+        if (sendAiAccessError(res, error)) return;
         const detailedError =
             error?.response?.data?.errors?.[0]?.message ||
             error?.response?.data?.errors?.[0]?.description ||
@@ -568,6 +695,10 @@ exports.editAIAPlusContent = async (req, res) => {
         const marketplaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: profile?.marketplaceStringId }).lean();
         if (!marketplaceConfig) return res.status(203).json({ isSuccess: false, message: "Marketplace config not found" });
         const { endPoint, marketPlaceId } = marketplaceConfig;
+        const locale = await getExistingAPlusLocale({
+            endPoint, marketplaceId: marketPlaceId, contentReferenceKey, token, configId, profileId,
+        });
+        const storedLocale = locale.replace("-", "_");
 
         // FETCH PRODUCT DATA
         const productConfig = {
@@ -589,6 +720,10 @@ exports.editAIAPlusContent = async (req, res) => {
         const productData = { title: summary?.itemName || "", brand: summary?.brand || "", description, bullets, images }
 
         // GEMINI AI — generate image prompts (5 for basic, 7 for premium)
+        // AI credits: hold credits for the text and the images generated in this request
+        const editImages = generateImageOption === true || generateImageOption === "true" ? expectedAPlusImages(type) : 0;
+        if (!(await reserveAiCredits(req, res, { extraCredits: await imageCredits(editImages) }))) return;
+
         const aiResult = await generateAPlusModulesAI({ asin, prompt, productData, type });
 
         // GENERATE IMAGES
@@ -604,15 +739,7 @@ exports.editAIAPlusContent = async (req, res) => {
             type
         });
 
-        // CREATE PAYLOAD WITH ZERO CONTENT (PURE IMAGES)
-        const payload = {
-            contentDocument: {
-                name: `AI A+ ${asin} (en-IN)`,
-                contentType: "EBC",
-                locale: "en-IN",
-                contentModuleList: buildContentModulesFromImages(generatedImages)
-            }
-        };
+        const payload = buildGeneratedAPlusPayload(asin, locale, generatedImages);
 
         // AMAZON UPDATE API
         const updateConfig = {
@@ -636,7 +763,7 @@ exports.editAIAPlusContent = async (req, res) => {
                     profileId,
                     asin: singleAsin,
                     contentReferenceKey,
-                    locale: "en_IN",
+                    locale: storedLocale,
                     marketplaceId: marketPlaceId,
                 },
                 update: {
@@ -645,7 +772,7 @@ exports.editAIAPlusContent = async (req, res) => {
                         profileId,
                         marketplaceId: marketPlaceId,
                         asin: singleAsin,
-                        locale: "en_IN",
+                        locale: storedLocale,
                         contentReferenceKey,
                         contentName: payload?.contentDocument?.name || "",
                         contentStatus: updateRes?.data?.status || "DRAFT",
@@ -674,6 +801,7 @@ exports.editAIAPlusContent = async (req, res) => {
         });
 
     } catch (error) {
+        if (sendAiAccessError(res, error)) return; // own API key refused / missing, or no credits
         write_logs({ message: `editAIAPlusContent: Error: ${error.message} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
 
         let errorMessage = "AI analysis failed. Please try again later.";
@@ -761,6 +889,11 @@ exports.submitAPlusContentForApproval = async (req, res) => {
         const { endPoint, marketPlaceId } = marketplaceConfig;
 
         // AMAZON APPROVAL API
+        const target = { configId, profileId: Number(profileId), marketplaceId: marketPlaceId, contentReferenceKey };
+        req.auditChange = { resourceType: "aplus_content", resourceId: contentReferenceKey,
+            configId, profileId: Number(profileId), metadata: { contentReferenceKey, marketplaceId: marketPlaceId } };
+        const previousRows = await asinAPlusContentModel.find(target).select("contentStatus").lean();
+        req.auditChange.previousValue = { contentStatuses: [...new Set(previousRows.map(row => row.contentStatus).filter(Boolean))] };
         const config = {
             method: "post",
             url: `${endPoint}/aplus/2020-11-01/contentDocuments/${contentReferenceKey}/approvalSubmissions`,
@@ -772,10 +905,23 @@ exports.submitAPlusContentForApproval = async (req, res) => {
 
         const response = await retryWithBackoff(() => amazonAxios(config));
 
+        if (!response || response.status < 200 || response.status >= 300) {
+            req.auditChange.outcome = "FAILURE";
+            req.auditChange.metadata.providerStatus = response?.status;
+            return res.status(203).json({ isSuccess: false, message: "Amazon did not accept the A+ approval submission" });
+        }
+        req.auditChange.outcome = "PENDING";
+        req.auditChange.newValue = { approvalSubmission: "ACCEPTED" };
+        req.auditChange.metadata.providerStatus = response.status;
+        req.auditChange.metadata.providerAccepted = true;
+        const providerRequestId = response.headers?.["x-amzn-requestid"] || response.headers?.["x-amzn-request-id"];
+        if (typeof providerRequestId === "string") req.auditChange.metadata.providerRequestId = providerRequestId.slice(0, 200);
+
         await asinAPlusContentModel.updateMany(
-            { configId, profileId: Number(profileId), marketplaceId: marketPlaceId, contentReferenceKey },
-            { $set: { contentStatus: "APPROVED", updateTime: new Date() } }
+            target,
+            { $set: { contentStatus: "SUBMITTED", updateTime: new Date() } }
         );
+        req.auditChange.newValue = { contentStatus: "SUBMITTED" };
 
         return res.status(200).json({
             isSuccess: true,
@@ -783,7 +929,12 @@ exports.submitAPlusContentForApproval = async (req, res) => {
             data: response?.data
         });
     } catch (error) {
-        write_logs({ message: `submitAPlusContentForApproval: ${error.message} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+        if (req.auditChange) {
+            req.auditChange.outcome = req.auditChange.metadata.providerAccepted ? "PARTIAL" : "FAILURE";
+            req.auditChange.metadata.reasonCode = req.auditChange.metadata.providerAccepted ? "LOCAL_STATUS_UPDATE_FAILED" : "APPROVAL_SUBMISSION_FAILED";
+            if (Number.isInteger(error?.response?.status)) req.auditChange.metadata.providerStatus = error.response.status;
+        }
+        write_logs({ message: "submitAPlusContentForApproval: APLUS_APPROVAL_SUBMISSION_FAILED", log_type: "error" });
         return res.status(203).json({
             isSuccess: false,
             message: error?.response?.data?.errors?.[0]?.message || error?.message || "Failed to submit A+ Content for approval"
@@ -811,13 +962,31 @@ exports.cronProcessPendingAPlusBatchJobs = async () => {
             try {
                 const { configId, profileId, marketplaceId, asin, type, batchJobName, imageModules, productData } = job;
 
-                // 1. Check Batch Status with Google
-                const statusRes = await checkBatchJobStatus(batchJobName);
+                // 1. Check Batch Status with Google, with the key the job was submitted with
+                let pollKey = platformKey("gemini");
+                if (job.keySource === "PERSONAL") {
+                    const orgId = job.organizationId || job.aiCreditHold?.organizationId;
+                    try {
+                        pollKey = orgId ? aiKeys.personalKeyFor(await aiKeys.getOrgKeyConfig(orgId, { fresh: true }), "gemini") : null;
+                    } catch (_) {
+                        pollKey = null;
+                    }
+                    if (!pollKey) {
+                        job.status = "FAILED";
+                        job.error = "The organization's Google Gemini key was removed, so the batch result can't be fetched. Generate the A+ content again.";
+                        await job.save();
+                        await releaseBackgroundHold(job.aiCreditHold, job.error);
+                        cron_logs({ message: `A+ Batch Job ${job._id} failed: own Gemini key no longer available`, log_type: "error" });
+                        continue;
+                    }
+                }
+                const statusRes = await checkBatchJobStatus(batchJobName, pollKey);
 
                 if (statusRes.isFailed) {
                     job.status = "FAILED";
                     job.error = statusRes.error || "Batch generation failed at Google";
                     await job.save();
+                    await releaseBackgroundHold(job.aiCreditHold, job.error); // AI credits: nothing charged
                     cron_logs({ message: `A+ Batch Job ${job._id} failed: ${job.error}`, log_type: "error" });
                     continue;
                 }
@@ -837,16 +1006,21 @@ exports.cronProcessPendingAPlusBatchJobs = async () => {
 
                 const marketplaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: marketplaceId }).lean();
                 const endPoint = marketplaceConfig?.endPoint;
+                const locale = job.contentReferenceKey
+                    ? await getExistingAPlusLocale({ endPoint, marketplaceId, contentReferenceKey: job.contentReferenceKey, token, configId, profileId })
+                    : marketplaceAPlusLocale(marketplaceConfig);
+                const storedLocale = locale.replace("-", "_");
 
                 const generatedImages = [];
+                let imagesFromGoogle = 0;
                 for (let i = 0; i < imageModules.length; i++) {
                     const mod = imageModules[i];
                     const rawResponse = responses[i];
                     const candParts = rawResponse?.response?.candidates?.[0]?.content?.parts || rawResponse?.candidates?.[0]?.content?.parts || [];
                     const img = candParts.find((p) => p?.inlineData?.data);
-
                     let localPath = null;
                     if (img?.inlineData?.data) {
+                        imagesFromGoogle += 1;
                         try {
                             localPath = await saveBatchImageToDisk({
                                 base64Data: img.inlineData.data,
@@ -882,15 +1056,16 @@ exports.cronProcessPendingAPlusBatchJobs = async () => {
                     });
                 }
 
-                // 3. Build and Publish Amazon A+ Document
-                const payload = {
-                    contentDocument: {
-                        name: `AI A+ ${asin} (en-IN)`,
-                        contentType: "EBC",
-                        locale: "en-IN",
-                        contentModuleList: buildContentModulesFromImages(generatedImages),
-                    },
-                };
+                if (imagesFromGoogle === 0) {
+                    job.status = "FAILED";
+                    job.error = "Google Gemini batch completed without image data";
+                    await job.save();
+                    await releaseBackgroundHold(job.aiCreditHold, job.error);
+                    cron_logs({ message: `A+ Batch Job ${job._id} failed: ${job.error}`, log_type: "error" });
+                    continue;
+                }
+
+                const payload = buildGeneratedAPlusPayload(asin, locale, generatedImages);
 
                 let contentReferenceKey = job.contentReferenceKey;
                 let amazonRes;
@@ -927,7 +1102,7 @@ exports.cronProcessPendingAPlusBatchJobs = async () => {
                             profileId,
                             asin: singleAsin,
                             contentReferenceKey,
-                            locale: "en_IN",
+                            locale: storedLocale,
                             marketplaceId,
                         },
                         update: {
@@ -936,7 +1111,7 @@ exports.cronProcessPendingAPlusBatchJobs = async () => {
                                 profileId,
                                 marketplaceId,
                                 asin: singleAsin,
-                                locale: "en_IN",
+                                locale: storedLocale,
                                 contentType: "EBC",
                                 contentReferenceKey,
                                 contentName: payload.contentDocument.name,
@@ -955,6 +1130,9 @@ exports.cronProcessPendingAPlusBatchJobs = async () => {
                 job.generatedImages = generatedImages;
                 job.contentReferenceKey = contentReferenceKey;
                 await job.save();
+
+                // AI credits: charge for the images Google produced; the rest of the hold is returned
+                await settleBackgroundHold(job.aiCreditHold, [{ provider: "gemini", model: "gemini-image-batch", images: imagesFromGoogle }]);
 
                 // 5. 🔔 Send In-App & Push Notification to User
                 const notifTitle = "A+ Content Generated & Ready!";
@@ -979,9 +1157,19 @@ exports.cronProcessPendingAPlusBatchJobs = async () => {
                 });
             } catch (jobErr) {
                 cron_logs({
-                    message: `Error processing A+ batch job ${job._id}: ${jobErr.message}`,
+                    message: `Error processing A+ batch job ${job._id}: ${aiKeys.scrub(jobErr.message)}`,
                     log_type: "error",
                 });
+                // The organization's own key now refuses access (revoked / expired): the job can't finish
+                const keyProblem = job.keySource === "PERSONAL" ? aiKeys.classifyProviderError(jobErr) : null;
+                if (keyProblem?.kind === "AUTH") {
+                    const orgId = job.organizationId || job.aiCreditHold?.organizationId;
+                    if (orgId) await aiKeys.markKeyProblem(orgId, "gemini", keyProblem.kind, keyProblem.message).catch(() => {});
+                    job.status = "FAILED";
+                    job.error = "The organization's Google Gemini key was rejected, so the batch result can't be fetched. Update the key and generate the A+ content again.";
+                    await job.save();
+                    await releaseBackgroundHold(job.aiCreditHold, job.error);
+                }
             }
         }
     } catch (err) {

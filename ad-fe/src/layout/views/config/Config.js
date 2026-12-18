@@ -51,7 +51,7 @@ const ProfileBadge = ({ profile, isDark }) => (
 );
 
 // ── Modal that lists ALL profiles for a config ────────────────────────────────
-const ProfilesModal = ({ show, onHide, profiles = [], companyName, configId, onOpenSyncModal, isDark, onRefreshList }) => {
+export const ProfilesModal = ({ show, onHide, profiles = [], companyName, configId, onOpenSyncModal, isDark, onRefreshList }) => {
   const { t } = useTranslation();
   const [profileSyncRecords, setProfileSyncRecords] = useState([]);
   const [loadingSync, setLoadingSync] = useState(false);
@@ -79,6 +79,7 @@ const ProfilesModal = ({ show, onHide, profiles = [], companyName, configId, onO
   useEffect(() => {
     if (show) {
       setSearchQuery("");
+      setLocalProfileStates({});
       if (configId) {
         loadSyncDetails();
       }
@@ -101,6 +102,7 @@ const ProfilesModal = ({ show, onHide, profiles = [], companyName, configId, onO
           [targetProfileId]: { ...prev[targetProfileId], isAdsSyncEnabled: newStatus }
         }));
         if (typeof onRefreshList === "function") onRefreshList();
+        window.dispatchEvent(new CustomEvent("profileAvailabilityChanged"));
       } else {
         Toast.error(res?.message || "Failed to update sync settings");
       }
@@ -201,7 +203,7 @@ const ProfilesModal = ({ show, onHide, profiles = [], companyName, configId, onO
 
                       const isAdsSyncActive = localProfileStates[targetProfileId]?.isAdsSyncEnabled !== undefined
                         ? localProfileStates[targetProfileId].isAdsSyncEnabled
-                        : p.isAdsSyncEnabled !== false;
+                        : (pRecords.find(r => typeof r.isAdsSyncEnabled === "boolean")?.isAdsSyncEnabled ?? p.isAdsSyncEnabled) !== false;
 
                       return (
                         <tr key={p._id || idx} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/50 transition-colors">
@@ -340,6 +342,11 @@ const Config = () => {
         const flow = params.get("flow");
         const sellerId = params.get("sellerId") || localStorage.getItem("appstore_seller_id") || sessionStorage.getItem("appstore_seller_id");
         const configId = params.get("configId");
+        if (status === "error" && params.get("tab") !== "seller-config" && !oauthHandledRef.current) {
+          oauthHandledRef.current = true;
+          Toast.error(params.get("message") || t("Amazon Ads authorization failed"));
+          window.history.replaceState({}, "", window.location.pathname);
+        }
         const isStoredAppstoreFlow = flow === "amazon_appstore_seller" || localStorage.getItem("amazon_appstore_flow") === "true" || sessionStorage.getItem("amazon_appstore_flow") === "true";
 
         if (status === "success" && configId && !oauthHandledRef.current) {
@@ -451,7 +458,7 @@ const Config = () => {
         return;
       }
 
-      window.open(authUrl, "_blank");
+      window.location.assign(authUrl);
     } catch {
       Toast.error(t("Something went wrong"));
     }
@@ -810,7 +817,11 @@ const Config = () => {
           forcedFlow={isForcedFlow}
           sellerId={appstoreSellerId}
           existingConfigs={configList}
-          onSuccess={(linkedConfigId) => {
+          onSuccess={(linkedConfigId, matchedSellerId) => {
+            if (typeof matchedSellerId === "string" && /^[a-z0-9]+$/i.test(matchedSellerId)) {
+              window.location.assign(`/settings?tab=seller-config&autoOpenSync=${encodeURIComponent(matchedSellerId)}`);
+              return;
+            }
             ApiListing();
             if (linkedConfigId) {
               setManageConfigId(linkedConfigId);
@@ -873,14 +884,13 @@ const Config = () => {
               open={showManageProfilesModal}
               onClose={(matchedSellerId) => {
                 setShowManageProfilesModal(false);
-                const currentConfigId = manageConfigId;
                 setManageConfigId(null);
                 setIsOAuthFlow(false);
                 ApiListing();
 
                 localStorage.removeItem("appstore_seller_id");
                 sessionStorage.removeItem("appstore_seller_id");
-                if (matchedSellerId) {
+                if (typeof matchedSellerId === "string" && /^[a-z0-9]+$/i.test(matchedSellerId)) {
                   window.location.href = `/settings?tab=seller-config&autoOpenSync=${encodeURIComponent(matchedSellerId)}`;
                 }
               }}

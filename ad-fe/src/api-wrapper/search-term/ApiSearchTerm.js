@@ -7,9 +7,12 @@ const headers = {
   "Content-Type": "application/json",
 };
 
-const ApiSearchTermCampaign = (profileId, data) => {
+const ApiSearchTermCampaign = (profileId, data, options = {}) => {
   return axios
-    .post(`${searchTermapi}getSearchTermIdData/${profileId}`, data, { headers: { ...headers, "x-skip-loader": true }, skipLoader: true })
+    .post(`${searchTermapi}getSearchTermIdData/${profileId}`, data, {
+      headers: { ...headers, "x-skip-loader": true, ...(options.headers || {}) },
+      skipLoader: true,
+    })
     .then((res) => res.data)
     .catch((res) => res.data);
 };
@@ -20,6 +23,20 @@ const ApiGetAllSearchTerms = (data) => {
     .then((res) => res.data)
     .catch((res) => res.data);
 };
+
+const targetSearchTermRequest = (path, data, signal) => axios.post(`${searchTermapi}${path}`, data, {
+  headers: {
+    ...headers,
+    Authorization: `Bearer ${localStorage.getItem("sellerToken")}`,
+    "x-skip-loader": true,
+  },
+  skipLoader: true,
+  signal,
+}).then((response) => response.data);
+
+export const ApiGetTargetSearchTerms = (data, signal) => targetSearchTermRequest("getTargetSearchTerms", data, signal);
+
+export const ApiNegateTargetSearchTerms = (data) => targetSearchTermRequest("negateTargetSearchTerms", data);
 
 const ApiGetSearchTermsProductView = (data) => {
   return axios

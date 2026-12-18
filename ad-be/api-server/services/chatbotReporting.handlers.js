@@ -1,7 +1,66 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
+const { Types } = require('mongoose');
 const moment = require('moment-timezone');
+
+const CAMPAIGN_COLLECTIONS = { SP: 'campaigns', SB: 'sbcampaigns', SD: 'sdcampaigns' };
+
+// Users name campaigns ("A-2073-Men-Raincoat-Fri"), but the report entity filter needs
+// the numeric campaignId. Resolve any non-numeric campaign ids to their id (clear
+// "not found" error otherwise), AND look up the display name for every campaign id so
+// the report can show which campaign it is scoped to.
+async function resolveCampaignEntity(database, scope, request) {
+  const entity = request.entity;
+  if (!entity || entity.dimension !== 'campaign') {
+    return request;
+  }
+  let configId;
+  try {
+    configId = new Types.ObjectId(String(scope.configId));
+  } catch (_) {
+    return request;
+  }
+
+  const idByInput = new Map(); // original input -> resolved campaignId (string)
+  const nameById = new Map(); // campaignId (string) -> display name
+  for (const input of entity.ids) {
+    const isNumeric = /^[1-9]\d*$/.test(String(input));
+    for (const profile of scope.profiles) {
+      if (idByInput.has(input)) break;
+      for (const adType of request.adTypes) {
+        const collection = CAMPAIGN_COLLECTIONS[adType];
+        if (!collection) continue;
+        const query = isNumeric
+          ? { configId, profileId: Number(profile.profileId), campaignId: Number(input) }
+          : { configId, profileId: Number(profile.profileId), name: input };
+        // eslint-disable-next-line no-await-in-loop
+        const doc = await database.collection(collection).findOne(
+          query, { projection: { campaignId: 1, name: 1 }, maxTimeMS: 5000 },
+        );
+        if (doc && Number.isSafeInteger(doc.campaignId) && doc.campaignId > 0) {
+          idByInput.set(input, String(doc.campaignId));
+          if (typeof doc.name === 'string' && doc.name) {
+            nameById.set(String(doc.campaignId), doc.name);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  // A typed campaign NAME that resolves to nothing is a clear user-facing error.
+  // A numeric id that isn't found still passes through (it may be a valid id with no
+  // rows in this period); it just won't have a display name.
+  const unresolved = entity.ids.filter(input => !/^[1-9]\d*$/.test(String(input)) && !idByInput.has(input));
+  if (unresolved.length) {
+    throw reportError(400, 'CAMPAIGN_NOT_FOUND', `No campaign named "${unresolved[0]}" was found in the selected profile`);
+  }
+
+  const ids = entity.ids.map(input => idByInput.get(input) || String(input));
+  const entityLabels = ids.map(id => nameById.get(id) || id);
+  return { ...request, entity: { ...entity, ids }, entityLabels };
+}
 const { validateReportSelection } = require('../contracts/chatbotReporting.contract');
 const { resolveReportPeriods } = require('../helper/chatbotReporting.dates');
 const { resolveReportScope, checkReportPagePermission } = require('./chatbotReporting.scope');
@@ -27,6 +86,15 @@ const {
 } = require('./chatbotReporting/reportResponse');
 const { analyzeReport, appendAnalysis } = require('./chatbotReporting/reportAnalysis');
 const { readKeywordInventory } = require('./chatbotReporting/keywordInventory');
+const {
+  isInventoryRequest,
+  isTacosRequest,
+  needsSellerData,
+  anyProfileSellerConnected,
+  buildSellerNotConnectedReport,
+  buildProductInsightReport,
+} = require('./chatbotReporting/productInsights');
+const { isBudgetRequest, buildBudgetReport } = require('./chatbotReporting/budgetInsights');
 
 function requireAuthenticatedIdentity(authContext) {
   const identity = value => typeof value === 'string' ? value : value?.toHexString?.();
@@ -289,7 +357,9 @@ function createReportService({
   makeReportId = randomUUID,
 } = {}) {
   return async function executeReport(input, authContext) {
-    const { request, handler } = prepareRequest(input);
+    const prepared = prepareRequest(input);
+    let request = prepared.request;
+    const handler = prepared.handler;
 
     requireAuthenticatedIdentity(authContext);
 
@@ -315,8 +385,35 @@ function createReportService({
 
     validateSelection(request, scope);
 
+    // Resolve any campaign names the user typed into campaign ids before reads.
+    request = await resolveCampaignEntity(database, scope, request);
+
     const capturedNow = now();
     const { periods, warnings: periodWarnings } = resolvePeriods(request, scope, handler, capturedNow);
+
+    // Product/seller metrics (TACOS, profit, stock) need an active Amazon Seller
+    // (SP-API) connection. When no profile in scope has one, say so clearly instead
+    // of returning a generic "data unavailable" — the data simply isn't synced.
+    if (needsSellerData(request) && !(await anyProfileSellerConnected(database, scope))) {
+      return buildSellerNotConnectedReport({ request, scope, periods, reportId: makeReportId() });
+    }
+
+    // Low-stock and TACOS live outside the generic ad-metric pipeline; they are
+    // assembled from inventory / total-ordered-sales collections and handed to the
+    // same contract-validated response builder.
+    if (isInventoryRequest(request) || isTacosRequest(request)) {
+      const insight = await buildProductInsightReport({ db: database, request, scope, periods, reportId: makeReportId() });
+      if (insight) {
+        return insight;
+      }
+    }
+
+    // Budget utilisation ("which campaigns run out of budget") is assembled from
+    // the daily campaign documents' budget / spend fields, not the ad-metric pipeline.
+    if (isBudgetRequest(request)) {
+      return buildBudgetReport({ db: database, request, scope, periods, reportId: makeReportId() });
+    }
+
     const state = createReportState();
     periodWarnings.forEach(warning => state.warnings.add(warning));
 
@@ -327,6 +424,7 @@ function createReportService({
         profile: scope.profiles[0],
         configId: scope.configId,
         userId: authContext.userId,
+        now: capturedNow,
       });
     }
 

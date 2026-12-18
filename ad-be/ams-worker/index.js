@@ -1,8 +1,12 @@
-import * as dotenv from "dotenv";
-dotenv.config();
+import "dotenv/config";
 
 import mongoose from "mongoose";
-import { SQSClient, ReceiveMessageCommand, DeleteMessageBatchCommand } from "@aws-sdk/client-sqs";
+import {
+    SQSClient,
+    ReceiveMessageCommand,
+    DeleteMessageBatchCommand,
+    ChangeMessageVisibilityBatchCommand,
+} from "@aws-sdk/client-sqs";
 import campaignsSchema from "../api-server/models/campaign.model.js";
 import sbCampaignsSchema from "../api-server/models/sbCampaign.model.js";
 import sdCampaignsSchema from "../api-server/models/sdCampaign.model.js";
@@ -117,13 +121,46 @@ async function deleteMessagesBatchInChunks(receipts, buffer) {
     return failed;
 }
 
+// SQS accepts at most ten receipt handles per visibility-extension request.
+async function extendVisibilityInChunks(receipts, buffer, visibilitySeconds = 120) {
+    for (let index = 0; index < receipts.length; index += 10) {
+        const chunk = receipts.slice(index, index + 10);
+        try {
+            await buffer.sqsClient.send(new ChangeMessageVisibilityBatchCommand({
+                QueueUrl: buffer.sqsQueueUrl,
+                Entries: chunk.map((receiptHandle, entry) => ({
+                    Id: String(entry),
+                    ReceiptHandle: receiptHandle,
+                    VisibilityTimeout: visibilitySeconds,
+                })),
+            }));
+        } catch (error) {
+            write_logs({
+                message: `[${buffer.regionName}] SQS visibility extension note: ${error?.message || error}`,
+                log_type: "warn",
+            });
+        }
+    }
+}
+
 // Save first. Only committed messages are eligible for SQS deletion.
 async function saveAndAcknowledgeBatch(buffer, batch) {
+    const uniqueReceipts = [...new Set(batch.map((item) => item.receiptHandle).filter(Boolean))];
+    const heartbeat = uniqueReceipts.length
+        ? setInterval(() => { void extendVisibilityInChunks(uniqueReceipts, buffer, 120); }, 45_000)
+        : null;
     try {
-        const receipts = await persistBatch(batch, buffer.sqsQueueUrl, models, mongoose.connection);
-        const failedDeletes = await deleteMessagesBatchInChunks(receipts, buffer);
+        const receipts = await persistBatch(batch, buffer.sqsQueueUrl, models, mongoose.connection, {
+            onPartialFailure: (errors) => {
+                write_logs({
+                    message: `[${buffer.regionName}] Partial batch failure (${errors.length} message(s) left in SQS for retry): ${errors[0]?.message || errors[0]}`,
+                    log_type: "error",
+                });
+            },
+        });
+        const failedDeletes = receipts.length ? await deleteMessagesBatchInChunks(receipts, buffer) : 0;
         write_logs({
-            message: `[${buffer.regionName}] committed ${batch.length} messages; SQS delete failures: ${failedDeletes}`,
+            message: `[${buffer.regionName}] committed ${receipts.length}/${batch.length} messages; SQS delete failures: ${failedDeletes}`,
             log_type: failedDeletes ? "error" : "info",
         });
     } catch (error) {
@@ -132,6 +169,8 @@ async function saveAndAcknowledgeBatch(buffer, batch) {
             message: `[${buffer.regionName}] Batch processing failed: ${error?.stack || error}`,
             log_type: "error",
         });
+    } finally {
+        if (heartbeat) clearInterval(heartbeat);
     }
 }
 
@@ -178,10 +217,12 @@ async function prepareMessage(message) {
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Invalid JSON object");
     if (!message.MessageId || !message.ReceiptHandle) throw new Error("Missing SQS identity");
 
+    const sentTimestamp = Number(message.Attributes?.SentTimestamp);
     const item = {
         body,
         messageId: message.MessageId,
         receiptHandle: message.ReceiptHandle,
+        sentAt: Number.isFinite(sentTimestamp) && sentTimestamp > 0 ? new Date(sentTimestamp) : null,
     };
     if (TRAFFIC_DATASETS.has(body.dataset_id)) {
         const profile = await findActiveProfile(body);
@@ -203,6 +244,7 @@ async function receiveAndBufferMessages(buffer, workerId) {
         MaxNumberOfMessages: 10,
         WaitTimeSeconds: 20,
         VisibilityTimeout: 120,
+        MessageSystemAttributeNames: ["SentTimestamp"],
     }), { abortSignal: buffer.abortController.signal });
 
     const validItems = [];
@@ -248,17 +290,29 @@ async function prepareDatabase() {
     }
 
     try {
+        await SQSMessageSchema.collection.createIndex(
+            { status: 1, nextRetryAt: 1, createdAt: 1 },
+            { name: "sqs_stage_claim" },
+        );
+    } catch (err) {
+        write_logs({
+            message: `[ams-worker] sqsMessages index note: ${err?.message || err}`,
+            log_type: "info",
+        });
+    }
+
+    try {
         // Concurrent upserts benefit from a unique hourly identity
         await keywordsHourlyPerformanceSchema.collection.createIndex({
             configId: 1, profileId: 1, reportDate: 1, campaignId: 1,
             adGroupId: 1, keywordId: 1, placement: 1, startTime: 1, type: 1,
         }, { unique: true, name: "unique_stream_hourly_identity" });
     } catch (err) {
-        // If historical data contains duplicate keys, log warning and fall back to a non-unique compound index
+        // If historical data contains duplicate keys, log error and fall back to a non-unique compound index
         // so that ams-worker startup is not blocked and live ingestion continues.
         write_logs({
-            message: `[ams-worker] Warning: unique_stream_hourly_identity unique index could not be created due to historical duplicates (${err?.message || err}). Creating non-unique index instead.`,
-            log_type: "warn",
+            message: `[ams-worker] Error: unique_stream_hourly_identity unique index could not be created due to historical duplicates (${err?.message || err}). Creating non-unique index instead; clean up historical duplicates before V2 cutover.`,
+            log_type: "error",
         });
         try {
             await keywordsHourlyPerformanceSchema.collection.createIndex({

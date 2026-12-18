@@ -59,6 +59,7 @@ const targetingRuleSchema = new mongoose.Schema(
     ruleType: { type: String, trim: true, default: null },
     startDate: { type: String, trim: true, default: null },
     endDate: { type: String, trim: true, default: null },
+    autoRevertOnEnd: { type: Boolean, default: false },
     allowMultiTimeChanges: { type: Boolean, trim: true, default: true },
     pausedBy: { type: String, trim: true },
     countryCode: {
@@ -81,7 +82,7 @@ const targetingRuleSchema = new mongoose.Schema(
     },
     hourlyConfig: {
       frequency: { type: String, enum: ["DAILY", "WEEKDAY", "WEEKEND"], default: "DAILY" },
-      slotType: { type: String, enum: ["1_HOUR", "2_HOUR", "3_HOUR", "4_HOUR", "6_HOUR"], default: "2_HOUR" },
+      slotType: { type: String, enum: ["1_HOUR", "2_HOUR", "3_HOUR", "4_HOUR", "6_HOUR", "CUSTOM"], default: "2_HOUR" },
       targetingType: { type: String, enum: ["TARGETS", "KEYWORDS"], default: "TARGETS" },
       targetingIds: {
         SP: { type: [String], default: [] },

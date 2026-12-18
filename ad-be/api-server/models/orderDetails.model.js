@@ -5,18 +5,15 @@ const orderDetailsSchema = new mongoose.Schema(
     configId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "config",
-      index: true,
     },
 
     profileId: {
       type: Number,
-      index: true,
     },
 
     marketplaceId: {
       type: String,
       trim: true,
-      index: true,
     },
 
     // =========================
@@ -26,18 +23,15 @@ const orderDetailsSchema = new mongoose.Schema(
       type: String,
       trim: true,
       required: true,
-      index: true,
     },
 
     orderStatus: {
       type: String,
       trim: true,
-      index: true,
     },
 
     orderCreatedTime: {
       type: Date,
-      index: true,
     },
 
     orderLastUpdatedTime: {
@@ -185,7 +179,6 @@ const orderDetailsSchema = new mongoose.Schema(
           asin: {
             type: String,
             trim: true,
-            index: true,
           },
 
           title: {
@@ -208,6 +201,30 @@ const orderDetailsSchema = new mongoose.Schema(
             default: 0,
           },
         },
+
+        netCost: {
+          currencyCode: { type: String, trim: true },
+          amount: { type: String, trim: true },
+        },
+        listPrice: {
+          currencyCode: { type: String, trim: true },
+          amount: { type: String, trim: true },
+        },
+        orderedQuantityDetails: {
+          amount: { type: Number, default: 0 },
+          unitOfMeasure: { type: String, trim: true },
+          unitSize: { type: Number, default: 1 },
+        },
+        acknowledgementStatusDetails: [
+          {
+            acknowledgementCode: { type: String, trim: true },
+            acceptingParty: { partyId: { type: String, trim: true } },
+            acknowledgedQuantity: {
+              amount: { type: Number, default: 0 },
+              unitOfMeasure: { type: String, trim: true },
+            },
+          },
+        ],
 
         proceeds: {
           breakdowns: [
@@ -281,6 +298,61 @@ const orderDetailsSchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+
+    // =========================
+    // VENDOR CENTRAL PO FIELDS
+    // =========================
+    accountType: {
+      type: String,
+      enum: ["SELLER", "VENDOR"],
+      default: "SELLER",
+    },
+
+    vendorId: {
+      type: String,
+      trim: true,
+    },
+    vendorImportRunId: {
+      type: String,
+    },
+    vendorImportSourceVersion: {
+      type: Number,
+      default: 0,
+    },
+
+    purchaseOrderNumber: {
+      type: String,
+      trim: true,
+    },
+
+    purchaseOrderState: {
+      type: String,
+      trim: true,
+    },
+
+    sellingParty: {
+      type: mongoose.Schema.Types.Mixed,
+    },
+
+    shipToParty: {
+      type: mongoose.Schema.Types.Mixed,
+    },
+
+    billToParty: {
+      type: mongoose.Schema.Types.Mixed,
+    },
+
+    shipWindow: {
+      type: mongoose.Schema.Types.Mixed,
+    },
+
+    deliveryWindow: {
+      type: mongoose.Schema.Types.Mixed,
+    },
+
+    vendorDetails: {
+      type: mongoose.Schema.Types.Mixed,
+    },
   },
   {
     timestamps: true,
@@ -302,7 +374,9 @@ orderDetailsSchema.index(
 );
 
 // --- Performance Indexing ---
-orderDetailsSchema.index({ configId: 1, profileId: 1, orderCreatedTime: -1 });
+orderDetailsSchema.index({ configId: 1, profileId: 1, orderCreatedTime: -1, orderStatus: 1 });
 orderDetailsSchema.index({ configId: 1, profileId: 1, "orderItems.product.sellerSku": 1 });
+orderDetailsSchema.index({ configId: 1, profileId: 1, accountType: 1, orderCreatedTime: -1 });
+orderDetailsSchema.index({ configId: 1, profileId: 1, purchaseOrderNumber: 1 });
 
 module.exports = mongoose.model("orderDetails", orderDetailsSchema);

@@ -9,7 +9,7 @@ import AgTable from "../../../common/grid/AgTable";
 import { ProfileContext } from "../../../helper/usecontext/useContext";
 import useSpConnection from "../../../helper/hooks/useSpConnection";
 import SpAccountNotConnected from "../../../common/components/SpAccountNotConnected";
-import { ApiGetInventoryCards, ApiGetInventoryGraph, ApiGetInventoryGrid, ApiGetAgingConfig, ApiSaveAgingConfig } from "../../../api-wrapper/inventoryManagement/ApiInventoryManagement";
+import { ApiGetInventoryCards, ApiGetInventoryGraph, ApiGetInventoryGrid, ApiGetAgingConfig, ApiSaveAgingConfig, ApiSyncVendorInventory } from "../../../api-wrapper/inventoryManagement/ApiInventoryManagement";
 import { Input } from "../../../components/ui/input";
 import { Button } from "../../../components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
@@ -103,7 +103,7 @@ function Inventory() {
   const location = useLocation();
   const queryParams = new URLSearchParams(location.search);
   const searchParam = queryParams.get("search") || "";
-  const { isConnected: isSpConnected, isLoaded: isSpLoaded } = useSpConnection();
+  const { isConnected: isSpConnected, isLoaded: isSpLoaded, isVendor } = useSpConnection();
 
   const [isDark, setIsDark] = useState(document.documentElement.getAttribute("data-theme") === "dark");
 
@@ -154,6 +154,72 @@ function Inventory() {
   const [loadingGraph, setLoadingGraph] = useState(true);
 
   const [activeTab, setActiveTab] = useState("ALL");
+  const [reportPeriod, setReportPeriod] = useState("DAY"); // "DAY" | "WEEK" | "MONTH" | "YEAR"
+  const [periodDate, setPeriodDate] = useState("");
+  const activeProfileIdRef = useRef(profileId?.value);
+
+  const periodOptions = useMemo(() => {
+    if (reportPeriod === "WEEK") {
+      const weeks = [];
+      for (let i = 1; i <= 12; i++) {
+        const sun = moment().subtract(i, "week").startOf("week");
+        const sat = sun.clone().endOf("week");
+        weeks.push({
+          value: sun.format("YYYY-MM-DD"),
+          label: `${sun.format("YYYY")} | ${sun.format("D MMM")} - ${sat.format("D MMM")}`,
+        });
+      }
+      return weeks;
+    }
+    if (reportPeriod === "MONTH") {
+      const months = [];
+      for (let i = 1; i <= 12; i++) {
+        const m = moment().subtract(i, "month").startOf("month");
+        months.push({
+          value: m.format("YYYY-MM-DD"),
+          label: m.format("MMM YYYY"),
+        });
+      }
+      return months;
+    }
+    if (reportPeriod === "YEAR") {
+      const currY = moment().year();
+      return [
+        { value: `${currY}-01-01`, label: `${currY}` },
+        { value: `${currY - 1}-01-01`, label: `${currY - 1}` },
+      ];
+    }
+    return [];
+  }, [reportPeriod]);
+
+  const handleReportPeriodChange = (nextPeriod) => {
+    setReportPeriod(nextPeriod);
+    if (nextPeriod === "WEEK") {
+      setPeriodDate(moment().subtract(1, "week").startOf("week").format("YYYY-MM-DD"));
+    } else if (nextPeriod === "MONTH") {
+      const defaultMonthsBack = moment().date() <= 5 ? 2 : 1;
+      setPeriodDate(moment().subtract(defaultMonthsBack, "month").startOf("month").format("YYYY-MM-DD"));
+    } else if (nextPeriod === "YEAR") {
+      setPeriodDate(`${moment().year()}-01-01`);
+    } else {
+      setPeriodDate("");
+    }
+  };
+
+  const currentTabs = useMemo(() => {
+    if (isVendor) {
+      return [
+        { key: "ALL", label: t("All"), fulfillmentType: "" },
+        { key: "VENDOR", label: t("Vendor"), fulfillmentType: "VENDOR" },
+        { key: "DIRECT_FULFILLMENT", label: t("Direct"), fulfillmentType: "DIRECT_FULFILLMENT" },
+      ];
+    }
+    return [
+      { key: "ALL", label: t("All"), fulfillmentType: "" },
+      { key: "FBA", label: t("FBA"), fulfillmentType: "FBA" },
+      { key: "FBM", label: t("FBM"), fulfillmentType: "FBM" },
+    ];
+  }, [isVendor, t]);
 
   const gridRef = useRef(null);
 
@@ -248,9 +314,13 @@ function Inventory() {
         const config = isDark ? {
           FBA: { color: "#2374F2", bg: "rgba(60, 187, 242, 0.15)", border: "rgba(60, 187, 242, 0.3)" },
           FBM: { color: "#a78bfa", bg: "rgba(124, 58, 237, 0.15)", border: "rgba(124, 58, 237, 0.3)" },
+          VENDOR: { color: "#10b981", bg: "rgba(16, 185, 129, 0.15)", border: "rgba(16, 185, 129, 0.3)" },
+          DIRECT_FULFILLMENT: { color: "#f59e0b", bg: "rgba(245, 158, 11, 0.15)", border: "rgba(245, 158, 11, 0.3)" },
         } : {
           FBA: { color: "#1A9FD4", bg: "#E0F4FD", border: "#c5d8f5" },
           FBM: { color: "#7c3aed", bg: "#f5f3ff", border: "#e9e3ff" },
+          VENDOR: { color: "#059669", bg: "#ecfdf5", border: "#a7f3d0" },
+          DIRECT_FULFILLMENT: { color: "#d97706", bg: "#fffbeb", border: "#fde68a" },
         };
         const cfg = config[type] || { color: isDark ? "rgba(255, 255, 255, 0.6)" : "#475569", bg: isDark ? "rgba(255, 255, 255, 0.05)" : "#f1f5f9", border: isDark ? "rgba(255, 255, 255, 0.1)" : "#e2e8f0" };
         return (
@@ -269,13 +339,24 @@ function Inventory() {
 
     // ── Current Stock ────────────────────────────────────────────────────
     {
-      headerName: t("Current Stock"),
+      headerName: isVendor ? t("Sellable On Hand") : t("Current Stock"),
       field: "currentStock",
-      title: "Current Stock",
+      title: isVendor ? "Sellable On Hand" : "Current Stock",
       headerComponent: CustomHeader,
       sortable: true,
       resizable: true,
-      cellRenderer: (params) => <>{CurrencyFormat(params.value ?? 0)}</>,
+      cellRenderer: (params) => {
+        if (!isVendor) return <>{CurrencyFormat(params.value ?? 0)}</>;
+        const vm = params.data?.vendorMetrics;
+        const units = Number(params.value ?? 0);
+        const cost = Number(vm?.sellableOnHandCost ?? 0);
+        return (
+          <div className="flex flex-col justify-center h-full leading-tight">
+            <span className="font-semibold">{units.toLocaleString()} {t("units")}</span>
+            <span style={{ fontSize: 11, color: "#64748b" }}>{CurrencyFormat(cost, vm?.currencyCode || "INR")}</span>
+          </div>
+        );
+      },
     },
 
     // ── Inbound Stock ────────────────────────────────────────────────────
@@ -287,6 +368,30 @@ function Inventory() {
       sortable: true,
       resizable: true,
       cellRenderer: (params) => <>{CurrencyFormat(params.value ?? 0)}</>,
+    },
+
+    // ── Unsellable / Reserved Stock (Vendor) ───────────────────────────────
+    {
+      headerName: t("Unsellable On Hand"),
+      field: "reservedStock",
+      title: "Unsellable On Hand",
+      hide: !isVendor,
+      headerComponent: CustomHeader,
+      headerComponentParams: { tooltipText: t("Unsellable on-hand inventory units and wholesale cost from Amazon Vendor Central.") },
+      sortable: true,
+      resizable: true,
+      width: 155,
+      cellRenderer: (params) => {
+        const vm = params.data?.vendorMetrics;
+        const units = Number(params.value ?? 0);
+        const cost = Number(vm?.unsellableOnHandCost ?? 0);
+        return (
+          <div className="flex flex-col justify-center h-full leading-tight">
+            <span className="font-semibold">{units.toLocaleString()} {t("units")}</span>
+            <span style={{ fontSize: 11, color: "#64748b" }}>{CurrencyFormat(cost, vm?.currencyCode || "INR")}</span>
+          </div>
+        );
+      },
     },
 
     // ── Sales / Day ──────────────────────────────────────────────────────
@@ -373,11 +478,12 @@ function Inventory() {
       },
     },
 
-    // ── Aging Bucket ─────────────────────────────────────────────────────
+    // ── Aging Bucket (FBA only) ───────────────────────────────────────────
     {
       headerName: t("Aging Bucket"),
       field: "agingBucket",
       title: "Aging Bucket",
+      hide: isVendor,
       isDisplay: true,
       sortable: true,
       resizable: true,
@@ -441,11 +547,12 @@ function Inventory() {
       },
     },
 
-    // ── Dead Inventory Health ─────────────────────────────────────────────
+    // ── Dead Inventory Health (FBA only) ──────────────────────────────────
     {
       headerName: t("Inventory Health"),
       field: "deadInventoryStatus",
       title: "Inventory Health",
+      hide: isVendor,
       headerComponent: CustomHeader,
       isDisplay: true,
       sortable: true,
@@ -488,18 +595,130 @@ function Inventory() {
       },
     },
 
+    // ── Vendor Retail Analytics Columns (Vendor profiles only) ────────────────
+    {
+      headerName: t("Net Received"),
+      field: "vendorMetrics.netReceivedUnits",
+      title: "Net Received",
+      hide: !isVendor,
+      sortable: false,
+      resizable: true,
+      width: 145,
+      headerComponent: CustomHeader,
+      headerComponentParams: { tooltipText: t("Net received inventory units and wholesale cost from Amazon Vendor Central.") },
+      cellRenderer: (params) => {
+        const vm = params.data?.vendorMetrics;
+        if (!vm) return <span style={{ color: "#94a3b8", fontSize: 12 }}>—</span>;
+        const units = Number(vm.netReceivedUnits || 0);
+        const cost = Number(vm.netReceivedCost || 0);
+        return (
+          <div className="flex flex-col justify-center h-full leading-tight">
+            <span className="font-semibold">{units.toLocaleString()} {t("units")}</span>
+            <span style={{ fontSize: 11, color: "#64748b" }}>{CurrencyFormat(cost, vm.currencyCode || "INR")}</span>
+          </div>
+        );
+      },
+    },
+    {
+      headerName: t("Aged 90+ Days"),
+      field: "vendorMetrics.aged90PlusDaysUnits",
+      title: "Aged 90+ Days",
+      hide: !isVendor,
+      sortable: false,
+      resizable: true,
+      width: 145,
+      headerComponent: CustomHeader,
+      headerComponentParams: { tooltipText: t("Sellable inventory aged 90+ days in Amazon fulfillment centers.") },
+      cellRenderer: (params) => {
+        const vm = params.data?.vendorMetrics;
+        if (!vm) return <span style={{ color: "#94a3b8", fontSize: 12 }}>—</span>;
+        const units = Number(vm.aged90PlusDaysUnits || 0);
+        const cost = Number(vm.aged90PlusDaysCost || 0);
+        return (
+          <div className="flex flex-col justify-center h-full leading-tight">
+            <span className="font-semibold">{units.toLocaleString()} {t("units")}</span>
+            <span style={{ fontSize: 11, color: "#64748b" }}>{CurrencyFormat(cost, vm.currencyCode || "INR")}</span>
+          </div>
+        );
+      },
+    },
+    {
+      headerName: t("Confirm / Fill %"),
+      field: "vendorMetrics.vendorConfirmationRate",
+      title: "Confirm / Fill %",
+      hide: !isVendor,
+      sortable: false,
+      resizable: true,
+      width: 145,
+      headerComponent: CustomHeader,
+      headerComponentParams: { tooltipText: t("Vendor Confirmation % and Receive Fill % from Vendor Central.") },
+      cellRenderer: (params) => {
+        const vm = params.data?.vendorMetrics;
+        if (!vm) return <span style={{ color: "#94a3b8", fontSize: 12 }}>—</span>;
+        const fmtPct = (v) => (v != null ? `${(Number(v) * (Number(v) <= 1 ? 100 : 1)).toFixed(1)}%` : "—");
+        return (
+          <div className="flex flex-col justify-center h-full leading-tight" style={{ fontSize: 12 }}>
+            <span>{t("Conf:")} <strong>{fmtPct(vm.vendorConfirmationRate)}</strong></span>
+            <span style={{ color: "#64748b", fontSize: 11 }}>{t("Fill:")} {fmtPct(vm.receiveFillRate)}</span>
+          </div>
+        );
+      },
+    },
+    {
+      headerName: t("Lead Time / OOS %"),
+      field: "vendorMetrics.averageVendorLeadTimeDays",
+      title: "Lead Time / OOS %",
+      hide: !isVendor,
+      sortable: false,
+      resizable: true,
+      width: 150,
+      headerComponent: CustomHeader,
+      headerComponentParams: { tooltipText: t("Overall Vendor Lead Time (days) and Sourceable Product OOS %.") },
+      cellRenderer: (params) => {
+        const vm = params.data?.vendorMetrics;
+        if (!vm) return <span style={{ color: "#94a3b8", fontSize: 12 }}>—</span>;
+        const lt = vm.averageVendorLeadTimeDays != null ? `${Number(vm.averageVendorLeadTimeDays).toFixed(1)}d` : "—";
+        const oos = vm.sourceableProductOutOfStockRate != null
+          ? `${(Number(vm.sourceableProductOutOfStockRate) * (Number(vm.sourceableProductOutOfStockRate) <= 1 ? 100 : 1)).toFixed(2)}%`
+          : "—";
+        return (
+          <div className="flex flex-col justify-center h-full leading-tight" style={{ fontSize: 12 }}>
+            <span>{t("Lead:")} <strong>{lt}</strong></span>
+            <span style={{ color: "#64748b", fontSize: 11 }}>{t("OOS:")} {oos}</span>
+          </div>
+        );
+      },
+    },
+    {
+      headerName: t("Unfilled Orders"),
+      field: "vendorMetrics.unfilledCustomerOrders",
+      title: "Unfilled Orders",
+      hide: !isVendor,
+      sortable: false,
+      resizable: true,
+      width: 125,
+      headerComponent: CustomHeader,
+      headerComponentParams: { tooltipText: t("Unfilled customer ordered units.") },
+      cellRenderer: (params) => {
+        const vm = params.data?.vendorMetrics;
+        if (!vm) return <span style={{ color: "#94a3b8", fontSize: 12 }}>—</span>;
+        return <span className="font-semibold">{Number(vm.unfilledCustomerOrders || 0).toLocaleString()}</span>;
+      },
+    },
+
     // ── Min Orders (inline editable, FBA only) ────────────────────────
     {
-      headerName: "Min Orders",
+      headerName: "Min Purchases",
       field: "agingMinOrders",
-      title: "Min Orders",
+      title: "Min Purchases",
+      hide: isVendor,
       isDisplay: true,
       sortable: false,
       resizable: true,
       width: 140,
       headerComponent: CustomHeader,
       headerComponentParams: {
-        tooltipText: t("Minimum number of orders required within the selected lookback period to consider inventory healthy.")
+        tooltipText: t("Minimum number of purchases required within the selected lookback period to consider inventory healthy.")
       },
       cellRenderer: (params) => {
         const row = params.data;
@@ -507,8 +726,8 @@ function Inventory() {
         return (
           <InlineEditPopup
             value={row?.agingMinOrders ?? 10}
-            title={t("Min Orders")}
-            append="orders"
+            title={t("Min Purchases")}
+            append="purchases"
             onSave={async (v) => await handleSaveAgingThreshold(row.sku, row.asin, v, row.agingLookbackDays, row.agingEnabled)}
             disabled={!PermissionCheck(SYSTEM_PAGES.INVENTORY, PAGE_ACTIONS.UPDATE)}
           />
@@ -521,6 +740,7 @@ function Inventory() {
       headerName: "Lookback Days",
       field: "agingLookbackDays",
       title: "Lookback Days",
+      hide: isVendor,
       isDisplay: true,
       sortable: false,
       resizable: true,
@@ -550,6 +770,7 @@ function Inventory() {
       headerName: "Monitoring",
       field: "agingEnabled",
       title: "Monitoring",
+      hide: isVendor,
       isDisplay: true,
       sortable: false,
       resizable: true,
@@ -592,7 +813,7 @@ function Inventory() {
         );
       },
     },
-  ], [isDark, isMobile, date, t, handleSaveAgingThreshold]);
+  ], [isDark, isMobile, isVendor, date, t, handleSaveAgingThreshold]);
 
   const lastCardsParamsRef = useRef("");
   const lastGraphParamsRef = useRef("");
@@ -604,14 +825,16 @@ function Inventory() {
       setLoadingCards(false);
       return;
     }
+    const reqProfileId = profileId.value;
     try {
       const payload = {
-        profileId: profileId.value,
+        profileId: reqProfileId,
         searchName: debouncedSearchName,
         status: status,
         fromDate: moment(date?.[0]).format("YYYY-MM-DD"),
         toDate: moment(date?.[1]).format("YYYY-MM-DD"),
-        fulfillmentType: TABS.find(t => t.key === activeTab)?.fulfillmentType ?? "",
+        fulfillmentType: currentTabs.find(t => t.key === activeTab)?.fulfillmentType ?? "",
+        ...(isVendor ? { reportPeriod, ...(reportPeriod !== "DAY" && periodDate ? { periodDate } : {}) } : {}),
       };
       const sig = JSON.stringify(payload);
       if (lastCardsParamsRef.current === sig) return;
@@ -619,9 +842,12 @@ function Inventory() {
 
       setLoadingCards(true);
       const res = await ApiGetInventoryCards(payload);
+      if (activeProfileIdRef.current !== reqProfileId) return;
       if (res?.isSuccess) setSummaryData(res?.summaryData ?? {});
     } catch { Toast.error(t("Something went wrong loading summary cards")); }
-    finally { setLoadingCards(false); }
+    finally {
+      if (activeProfileIdRef.current === reqProfileId) setLoadingCards(false);
+    }
   };
 
   const loadGraph = async () => {
@@ -631,14 +857,16 @@ function Inventory() {
       setLoadingGraph(false);
       return;
     }
+    const reqProfileId = profileId.value;
     try {
       const payload = {
-        profileId: profileId.value,
+        profileId: reqProfileId,
         searchName: debouncedSearchName,
         status: status,
         fromDate: moment(date?.[0]).format("YYYY-MM-DD"),
         toDate: moment(date?.[1]).format("YYYY-MM-DD"),
-        fulfillmentType: TABS.find(t => t.key === activeTab)?.fulfillmentType ?? "",
+        fulfillmentType: currentTabs.find(t => t.key === activeTab)?.fulfillmentType ?? "",
+        ...(isVendor ? { reportPeriod, ...(reportPeriod !== "DAY" && periodDate ? { periodDate } : {}) } : {}),
       };
       const sig = JSON.stringify(payload);
       if (lastGraphParamsRef.current === sig) return;
@@ -646,12 +874,18 @@ function Inventory() {
 
       setLoadingGraph(true);
       const res = await ApiGetInventoryGraph(payload);
+      if (activeProfileIdRef.current !== reqProfileId) return;
       if (res?.isSuccess) setChartData(res?.chartData ?? []);
     } catch { Toast.error(t("Something went wrong loading chart data")); }
-    finally { setLoadingGraph(false); }
+    finally {
+      if (activeProfileIdRef.current === reqProfileId) setLoadingGraph(false);
+    }
   };
 
   const [loading, setLoading] = useState(true);
+  const [syncInProgress, setSyncInProgress] = useState(false);
+  const [reportUnavailable, setReportUnavailable] = useState(false);
+  const [syncingVendor, setSyncingVendor] = useState(false);
   const lastFetchParamsRef = useRef("");
 
   const loadGrid = async (argOverride = {}) => {
@@ -663,10 +897,11 @@ function Inventory() {
       return;
     }
 
+    const reqProfileId = profileId.value;
     const isReload = !!argOverride?.isReload;
-    const activeFulfillmentType = TABS.find(t => t.key === activeTab)?.fulfillmentType ?? "";
+    const activeFulfillmentType = currentTabs.find(t => t.key === activeTab)?.fulfillmentType ?? "";
     const data = {
-      profileId: profileId.value,
+      profileId: reqProfileId,
       searchName: argOverride?.hasOwnProperty("searchName") ? argOverride.searchName : debouncedSearchName,
       status: status,
       fulfillmentType: activeFulfillmentType,
@@ -674,6 +909,7 @@ function Inventory() {
       toDate: moment(date?.[1]).format("YYYY-MM-DD"),
       fieldName: fieldName,
       sortType: conditionObj?.sortType,
+      ...(isVendor ? { reportPeriod, ...(reportPeriod !== "DAY" && periodDate ? { periodDate } : {}) } : {}),
       ...arg,
       ...argOverride,
     };
@@ -688,9 +924,11 @@ function Inventory() {
 
     try {
       const res = await ApiGetInventoryGrid(data);
+      if (activeProfileIdRef.current !== reqProfileId) return;
       if (res?.isSuccess) {
         // Fetch aging configs in parallel and merge into rows (FBA only)
-        const cfgRes = await ApiGetAgingConfig({ profileId: profileId.value }).catch(() => null);
+        const cfgRes = isVendor ? null : await ApiGetAgingConfig({ profileId: reqProfileId }).catch(() => null);
+        if (activeProfileIdRef.current !== reqProfileId) return;
         const cfgMap = {};
         (cfgRes?.data || []).forEach(c => { cfgMap[c.sku] = c; });
         const merged = (res.data || []).map(row => ({
@@ -701,13 +939,17 @@ function Inventory() {
         }));
         setTableData(merged);
         setGroupsData(res);
+        setSyncInProgress(Boolean(res?.syncInProgress));
+        setReportUnavailable(Boolean(res?.reportUnavailable));
         if (res?.message) Toast.success(res?.message);
       } else if (res?.message) {
         Toast.error(res?.message);
       }
       setCustomFilterFlag(false);
     } catch { Toast.error(t("Something went wrong loading grid data")); }
-    finally { setLoading(false); }
+    finally {
+      if (activeProfileIdRef.current === reqProfileId) setLoading(false);
+    }
   };
 
   const refreshAllAction = (isReload = false) => {
@@ -717,16 +959,65 @@ function Inventory() {
     setArg(prev => ({ ...prev, pageNo: 1 }));
   };
 
+  const handleSyncVendorInventory = async () => {
+    if (!profileId?.value || syncingVendor) return;
+    const reqProfileId = profileId.value;
+    setSyncingVendor(true);
+    try {
+      const res = await ApiSyncVendorInventory({
+        profileId: reqProfileId,
+        reportPeriod,
+        ...(reportPeriod !== "DAY" && periodDate ? { periodDate } : {}),
+      });
+      if (activeProfileIdRef.current !== reqProfileId) return;
+      if (res?.isSuccess) {
+        Toast.success(res?.message || t("Vendor inventory synced"));
+        lastFetchParamsRef.current = "";
+        lastCardsParamsRef.current = "";
+        lastGraphParamsRef.current = "";
+        refreshAllAction(true);
+      } else {
+        Toast.error(res?.message || t("Vendor inventory sync failed"));
+      }
+    } catch {
+      Toast.error(t("Failed to sync vendor inventory"));
+    } finally {
+      setSyncingVendor(false);
+    }
+  };
+
   useEffect(() => {
+    activeProfileIdRef.current = profileId?.value;
     lastFetchParamsRef.current = "";
     lastCardsParamsRef.current = "";
     lastGraphParamsRef.current = "";
+    setTableData([]);
+    setSummaryData({});
+    setChartData([]);
+    setSyncInProgress(false);
+    setReportUnavailable(false);
+    setActiveTab("ALL");
+    setReportPeriod("DAY");
+    setPeriodDate("");
   }, [profileId?.value]);
 
   useEffect(() => {
     refreshAllAction();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profileId?.value, selectedAdType, date, status, activeTab, debouncedSearchName]);
+  }, [profileId?.value, selectedAdType, date, status, activeTab, debouncedSearchName, reportPeriod, periodDate, isVendor]);
+
+  // Auto-poll when Amazon SP-API report generation is running in background
+  useEffect(() => {
+    if (!isVendor || !syncInProgress || !profileId?.value) return;
+    const timer = setInterval(() => {
+      lastFetchParamsRef.current = "";
+      lastCardsParamsRef.current = "";
+      lastGraphParamsRef.current = "";
+      refreshAllAction(true);
+    }, 10000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isVendor, syncInProgress, profileId?.value, reportPeriod, periodDate]);
 
   useEffect(() => {
     if (customFilterFlag) loadGrid(arg);
@@ -769,7 +1060,7 @@ function Inventory() {
 
   useEffect(() => {
     const firstDate = new Date(moment().subtract(7, "days").format("YYYY-MM-DD"));
-    const lastDate = new Date();
+    const lastDate = moment().subtract(1, "days").toDate();
     setDate([firstDate, lastDate]);
   }, []);
 
@@ -785,6 +1076,7 @@ function Inventory() {
               <InventorySummaryCards
                 summaryData={summaryData}
                 loading={loadingCards || !profileId?.value || date.length === 0}
+                isVendor={isVendor}
               />
             )}
 
@@ -792,6 +1084,7 @@ function Inventory() {
               <InventoryChart
                 chartData={chartData}
                 loading={loadingGraph || !profileId?.value || date.length === 0}
+                isVendor={isVendor}
               />
             )}
 
@@ -864,22 +1157,78 @@ function Inventory() {
                     </Select>
                   </div>
 
-                  <div id="inventory-date-picker" style={{ flex: "1 1 auto", minWidth: 240, maxWidth: isNarrow ? "100%" : 260, width: isNarrow ? "100%" : undefined }}>
-                    <DateRangePicker
-                      className="w-full"
-                      style={{ width: "100%", height: "40px" }}
-                      ranges={predefinedRanges}
-                      value={date}
-                      placeholder={t("Select Date")}
-                      onChange={(e) => setDate(e)}
-                      placement="bottomEnd"
-                      format="yyyy-MM-dd"
-                      cleanable={false}
-                      align="end"
-                    />
-                  </div>
+                  {isVendor && (
+                    <div style={{ flex: "0 0 auto", minWidth: 135 }}>
+                      <Select value={reportPeriod} onValueChange={handleReportPeriodChange}>
+                        <SelectTrigger className="h-10 text-[13px] font-medium bg-white dark:bg-transparent border-slate-300 dark:border-slate-700 rounded-md shadow-sm w-full min-w-[135px]">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="DAY">{t("Daily")}</SelectItem>
+                          <SelectItem value="WEEK">{t("Weekly")}</SelectItem>
+                          <SelectItem value="MONTH">{t("Monthly")}</SelectItem>
+                          <SelectItem value="YEAR">{t("Yearly")}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+
+                  {isVendor && reportPeriod !== "DAY" && periodOptions.length > 0 && (
+                    <div style={{ flex: "0 0 auto", minWidth: 195 }}>
+                      <Select value={periodDate} onValueChange={(val) => setPeriodDate(val)}>
+                        <SelectTrigger className="h-10 text-[13px] font-medium bg-white dark:bg-transparent border-slate-300 dark:border-slate-700 rounded-md shadow-sm w-full min-w-[195px]">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {periodOptions.map((opt) => (
+                            <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+
+                  {!isVendor && (
+                    <div id="inventory-date-picker" style={{ flex: "1 1 auto", minWidth: 240, maxWidth: isNarrow ? "100%" : 260, width: isNarrow ? "100%" : undefined }}>
+                      <DateRangePicker
+                        className="w-full"
+                        style={{ width: "100%", height: "40px" }}
+                        ranges={predefinedRanges}
+                        value={date}
+                        placeholder={t("Select Date")}
+                        onChange={(e) => setDate(e)}
+                        placement="bottomEnd"
+                        format="yyyy-MM-dd"
+                        cleanable={false}
+                        align="end"
+                      />
+                    </div>
+                  )}
+                  {isVendor && PermissionCheck(SYSTEM_PAGES.INVENTORY, PAGE_ACTIONS.UPDATE) && (
+                    <Button
+                      onClick={handleSyncVendorInventory}
+                      disabled={syncingVendor}
+                      className="h-10 px-4"
+                      style={{ whiteSpace: "nowrap" }}
+                    >
+                      <i className={`fa-solid fa-rotate mr-2 ${syncingVendor ? "fa-spin" : ""}`} />
+                      {syncingVendor ? t("Syncing...") : t("Sync Inventory")}
+                    </Button>
+                  )}
                 </div>
               </div>
+              {isVendor && syncInProgress && (
+                <div style={{ margin: "24px 12px", padding: "8px 14px", borderRadius: 8, background: isDark ? "rgba(35,116,242,0.12)" : "#E0F4FD", color: isDark ? "#93c5fd" : "#0369a1", fontSize: 12, fontWeight: 500 }}>
+                  <i className="fa-solid fa-spinner fa-spin mr-2" />
+                  {t("Syncing Vendor Inventory from Amazon SP-API in the background. Click Refresh or Sync Inventory shortly.")}
+                </div>
+              )}
+              {isVendor && !syncInProgress && reportUnavailable && (
+                <div style={{ margin: "0 24px 12px", padding: "8px 14px", borderRadius: 8, background: isDark ? "rgba(245,158,11,0.12)" : "#fef3c7", color: isDark ? "#fcd34d" : "#92400e", fontSize: 12, fontWeight: 500 }}>
+                  <i className="fa-solid fa-circle-info mr-2" />
+                  {t("Amazon SP-API has not published the Vendor Inventory report for this period yet. Please try an earlier period or click Sync Inventory later.")}
+                </div>
+              )}
 
               {/* 2026 Fluid Elastic Sliding Capsule Tabs */}
               <div
@@ -906,16 +1255,26 @@ function Inventory() {
                     background: "linear-gradient(135deg, #1A9FD4 0%, #2374F2 100%)",
                     borderRadius: "26px",
                     transition: "transform 0.4s cubic-bezier(0.34, 1.56, 0.64, 1)",
-                    transform: `translateX(${activeTab === "ALL" ? 0 : activeTab === "FBA" ? 120 : 240}px)`,
+                    transform: `translateX(${Math.max(0, currentTabs.findIndex(t => t.key === activeTab)) * 120}px)`,
                     boxShadow: "0 4px 12px rgba(2, 70, 139, 0.25)",
                     zIndex: 1,
                   }}
                 />
 
-                {TABS.map(tab => {
+                {currentTabs.map(tab => {
                   const isActive = activeTab === tab.key;
-                  const count = tab.key === "ALL" ? (summaryData?.totalSKUs ?? "") : tab.key === "FBA" ? (summaryData?.totalFBASkus ?? "") : tab.key === "FBM" ? (summaryData?.totalFBMSkus ?? "") : "";
-                  let iconClass = tab.key === "FBA" ? "fa fa-cube" : tab.key === "FBM" ? "fa fa-truck" : "fa fa-list-ul";
+                  const count = tab.key === "ALL"
+                    ? (summaryData?.totalSKUs ?? "")
+                    : tab.key === "VENDOR"
+                      ? (summaryData?.totalVendorSkus ?? "")
+                      : tab.key === "DIRECT_FULFILLMENT"
+                        ? (summaryData?.totalDfSkus ?? "")
+                        : tab.key === "FBA"
+                          ? (summaryData?.totalFBASkus ?? "")
+                          : tab.key === "FBM"
+                            ? (summaryData?.totalFBMSkus ?? "")
+                            : "";
+                  let iconClass = tab.key === "FBA" || tab.key === "VENDOR" ? "fa fa-cube" : tab.key === "FBM" || tab.key === "DIRECT_FULFILLMENT" ? "fa fa-truck" : "fa fa-list-ul";
 
                   return (
                     <Button

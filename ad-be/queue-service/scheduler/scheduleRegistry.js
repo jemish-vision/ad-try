@@ -23,9 +23,12 @@ const CRON_NAME_MAP = Object.freeze({
   "weeklyreport": { queue: QUEUES.HOURLY_SYNC, task: SYNC_TASKS.WEEKLY_REPORT, family: "sync" },
   "reportbatchwriter": { queue: QUEUES.HOURLY_SYNC, task: SYNC_TASKS.REPORT_BATCH_WRITER, family: "sync" },
   "hourlydataconsolidation": { queue: QUEUES.HOURLY_SYNC, task: SYNC_TASKS.HOURLY_DATA_CONSOLIDATION, family: "sync" },
+  "adblackoutmonitor": { queue: QUEUES.HOURLY_SYNC, task: SYNC_TASKS.AD_BLACKOUT_MONITOR, family: "sync" },
 
   // SP-API tasks (heavy / periodic)
   "syncorder": { queue: QUEUES.SP_API, task: SP_API_TASKS.SYNC_ORDER, family: "sp-api" },
+  "transactionreport": { queue: QUEUES.SP_API, task: SP_API_TASKS.SYNC_ORDER, family: "sp-api" },
+  "refundreport": { queue: QUEUES.SP_API, task: SP_API_TASKS.SYNC_ORDER, family: "sp-api" },
   "orderlisting": { queue: QUEUES.SP_API, task: SP_API_TASKS.ORDER_LISTING, family: "sp-api" },
   "syncinventory": { queue: QUEUES.SP_API, task: SP_API_TASKS.SYNC_INVENTORY, family: "sp-api" },
   "detectdeadinventory": { queue: QUEUES.SP_API, task: SP_API_TASKS.DETECT_DEAD_INVENTORY, family: "sp-api" },
@@ -34,7 +37,10 @@ const CRON_NAME_MAP = Object.freeze({
   "brandanalyticsreport": { queue: QUEUES.SP_API, task: SP_API_TASKS.BRAND_ANALYTICS_REPORT, family: "sp-api" },
   "brandanalytics": { queue: QUEUES.SP_API, task: SP_API_TASKS.BRAND_ANALYTICS_REPORT, family: "sp-api" },
   "competitoranalysis": { queue: QUEUES.SP_API, task: SP_API_TASKS.COMPETITOR_ANALYSIS, family: "sp-api" },
+  "vendorcompetitoranalysis": { queue: QUEUES.SP_API, task: SP_API_TASKS.VENDOR_COMPETITOR_ANALYSIS, family: "sp-api" },
   "apluscontentsync": { queue: QUEUES.SP_API, task: SP_API_TASKS.APLUS_CONTENT_SYNC, family: "sp-api" },
+  "aplusbatchpoll": { queue: QUEUES.SP_API, task: SP_API_TASKS.APLUS_BATCH_POLL, family: "sp-api" },
+  "aplusbatchjobs": { queue: QUEUES.SP_API, task: SP_API_TASKS.APLUS_BATCH_POLL, family: "sp-api" },
   "accountdatacleanup": { queue: QUEUES.SP_API, task: SP_API_TASKS.ACCOUNT_DATA_CLEANUP, family: "sp-api" },
   "reportfilecleanup": { queue: QUEUES.SP_API, task: SP_API_TASKS.REPORT_FILE_CLEANUP, family: "sp-api" },
   "transactionsreconciliation": { queue: QUEUES.SP_API, task: SP_API_TASKS.TRANSACTIONS_RECONCILIATION, family: "sp-api" },
@@ -52,6 +58,25 @@ const CRON_NAME_MAP = Object.freeze({
   "productslisting": { queue: QUEUES.SP_API, task: SP_API_TASKS.PRODUCTS_LISTING, family: "sp-api" },
   "productsmetalisting": { queue: QUEUES.SP_API, task: SP_API_TASKS.PRODUCTS_META_LISTING, family: "sp-api" },
   "syncpastdata": { queue: QUEUES.SP_API, task: SP_API_TASKS.SYNC_PAST_DATA, family: "sp-api" },
+  "asinsnapshot": { queue: QUEUES.ASIN_SNAPSHOT, task: SP_API_TASKS.ASIN_SNAPSHOT, family: "sp-api" },
+  "fcinventoryledger": { queue: QUEUES.FC_INVENTORY_LEDGER, task: SP_API_TASKS.FC_INVENTORY_LEDGER, family: "sp-api" },
+  "fcstoragefee": { queue: QUEUES.SP_API, task: SP_API_TASKS.FC_STORAGE_FEE, family: "sp-api" },
+  "outofstockads": { queue: QUEUES.OUT_OF_STOCK_ADS, task: SP_API_TASKS.OUT_OF_STOCK_ADS, family: "sp-api" },
+  // Monthly AI credit reset (+ returns holds left by unfinished AI requests); cheap, runs hourly
+  "aicreditmaintenance": { queue: QUEUES.SP_API, task: SP_API_TASKS.AI_CREDIT_MAINTENANCE, family: "sp-api" },
+  // Combine AI usage logs older than the Super Admin retention setting into daily totals; daily
+  "aiusagelogretention": { queue: QUEUES.SP_API, task: SP_API_TASKS.AI_USAGE_LOG_RETENTION, family: "sp-api" },
+  "amazonvendorcatalogbsrsync": { queue: QUEUES.SP_API, task: SP_API_TASKS.VENDOR_CATALOG_SYNC, family: "sp-api" },
+  "vendorcatalogsync": { queue: QUEUES.SP_API, task: SP_API_TASKS.VENDOR_CATALOG_SYNC, family: "sp-api" },
+  "amazonvendorpurchaseorderssync": { queue: QUEUES.SP_API, task: SP_API_TASKS.VENDOR_ORDER_SYNC, family: "sp-api" },
+  "vendorordersync": { queue: QUEUES.SP_API, task: SP_API_TASKS.VENDOR_ORDER_SYNC, family: "sp-api" },
+  "amazonvendorsalessync": { queue: QUEUES.SP_API, task: SP_API_TASKS.VENDOR_SALES_SYNC, family: "sp-api" },
+  "syncvendorsales": { queue: QUEUES.SP_API, task: SP_API_TASKS.VENDOR_SALES_SYNC, family: "sp-api" },
+  "vendorremittancesync": { queue: QUEUES.SP_API, task: SP_API_TASKS.VENDOR_REMITTANCE_SYNC, family: "sp-api" },
+  "amazonvendorremittancesync": { queue: QUEUES.SP_API, task: SP_API_TASKS.VENDOR_REMITTANCE_SYNC, family: "sp-api" },
+  "syncvendorinventory": { queue: QUEUES.SP_API, task: SP_API_TASKS.SYNC_VENDOR_INVENTORY, family: "sp-api" },
+  "syncvendorcoupons": { queue: QUEUES.SP_API, task: SP_API_TASKS.SYNC_VENDOR_COUPONS, family: "sp-api" },
+  "vendorcoupons": { queue: QUEUES.SP_API, task: SP_API_TASKS.SYNC_VENDOR_COUPONS, family: "sp-api" },
 });
 
 /**

@@ -1,12 +1,22 @@
+const { runHistoricalSellerReport, aggregateSellerReportStatus, saveHistoricalSellerHistory, sellerReportStreamHandler } = require("../services/historicalSellerReport.service");
+const { withDownloadedReportFile } = require("../helper/reportFile.helper");
 
 const mongoose = require("mongoose");
 const moment = require("moment-timezone");
 const { retryWithBackoff } = require("../helper/retryHelper");
+const axios = require("axios");
+const { getCacheWithLog, setCacheWithLog } = require("../services/redis.service");
+const {
+    getVendorSalesDashboard,
+    getVendorSalesTrendGraph,
+    getVendorTopProductsGrid,
+    getVendorProductDecisionMatrix,
+    getVendorDashboardInsights,
+} = require("../services/vendorDashboard.service");
 
 const pLimit = require("p-limit").default;
 const limit = pLimit(Number(process.env.PROCESS_LIMIT));
 const fs = require("fs");
-const path = require("path");
 const { chain } = require("stream-chain");
 const { parser } = require("stream-json");
 const { pick } = require("stream-json/filters/Pick");
@@ -17,6 +27,8 @@ const sbCampaignSchema = require("../models/sbCampaign.model");
 const sdCampaignSchema = require("../models/sdCampaign.model");
 
 const inventorySchema = require("../models/inventory.model");
+const vendorInventorySchema = require("../models/vendorInventory.model");
+const vendorConfigSchema = require("../models/vendorConfig.model");
 const productListingSchema = require("../models/productListing.model");
 const productAdsSchema = require("../models/productAds.model");
 const businessProductSalesSchema = require("../models/businessProductSales.model");
@@ -39,14 +51,16 @@ const reportsSchema = require("../models/report.model");
 
 const marketPlaceConfigSchema = require("../models/marketPlaceConfig.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
+const { reportRequestFailureReason, syncNotCompletedReason } = require("../helpers/cronHistoryError.helper");
+const { settleTerminalReportStatus, SETTLED_REPORT_STATUSES } = require("../helpers/spReportStatus.helper");
 
 const {
     getSPAccessToken,
+    getVendorAccessToken,
     buildFieldFilter,
     getActivePlanProfiles,
     parallelBulkWrite,
     downloadFile,
-    unzipReport,
     safeJSON,
     getDatesBetween,
     getAllowedSyncProfiles
@@ -56,6 +70,8 @@ const { cron_logs } = require("../../winston/cronAutomation/logger");
 const { write_logs } = require("../../winston/inventory/logger");
 const amazonAxios = require("../helper/amazonAxios");
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
+const { distinctCampaignIdsForAdType, productAdsLookupStages, adsModelsForAdType, aggregateCampaignsAcrossAdTypes } = require("../helper/dashboardAdType");
+const { mergeNumericById } = require("../helper/dashboardMerge");
 const { buildInventoryForecastAlertEmail } = require("../../emailTemplate/buildInventoryForecastAlertEmail");
 const { sanitizeQueryObject } = require("../helper/sanitizeQuery");
 
@@ -90,7 +106,7 @@ exports.cronGenerateInvetoryReport = async (customParam1 = null, customParam2 = 
             if (cronjobid) {
                 await cronJobHistorySchema.findByIdAndUpdate(
                     cronjobid,
-                    { status: "FAILED" },
+                    { status: "FAILED", error: syncNotCompletedReason("SELLER_CATALOG", "seller") },
                     { new: true }
                 );
             }
@@ -105,6 +121,7 @@ exports.cronGenerateInvetoryReport = async (customParam1 = null, customParam2 = 
             const checkSPConfig = await getSPAccessToken(profile.configId, profile.profileId);
 
             if (!checkSPConfig) {
+                if (!recurring && cronjobid) await saveHistoricalSellerHistory(cronJobHistorySchema, cronjobid, ["ERROR"]);
                 return cron_logs({
                     message: `Account disconnected ${profile.profileId}`,
                     log_type: "info",
@@ -149,11 +166,17 @@ exports.cronGenerateInvetoryReport = async (customParam1 = null, customParam2 = 
 
         await Promise.all(promises);
 
+        // Also trigger vendor inventory sync
+        await exports.cronGenerateVendorInventoryReport(customParam1, customParam2).catch(e => {
+            cron_logs({ message: `Vendor inventory sync in main cron error: ${e?.message || e}`, log_type: "error" });
+        });
+
         return cron_logs({
             message: "Inventory sync completed.",
             log_type: "info",
         });
     } catch (error) {
+        if (customParam1?.cronjobid && !customParam1?.recurring) await saveHistoricalSellerHistory(cronJobHistorySchema, customParam1.cronjobid, ["ERROR"]);
         return cron_logs({
             message: `Inventory cron err: ${error}`,
             log_type: "error",
@@ -302,6 +325,979 @@ const syncFBMInventory = async (profile, checkSPConfig) => {
     }
 };
 
+/* ════════════════════════════════════════════════════════════════════════════
+   VENDOR INVENTORY SYNC (SEPARATE VENDOR INVENTORY TABLE + UNIFIED INVENTORY)
+════════════════════════════════════════════════════════════════════════════ */
+
+const inFlightVendorInventorySyncs = new Map();
+
+function isVendorInventorySyncInFlight(configId, profileId, vendorId = "", reportPeriod = "DAY", reportDate = "") {
+    if (reportPeriod === "DAY" && !reportDate) {
+        const prefix = `${String(configId)}_${Number(profileId)}_${String(vendorId || "")}_DAY_`;
+        for (const k of inFlightVendorInventorySyncs.keys()) {
+            if (k.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+    return inFlightVendorInventorySyncs.has(`${String(configId)}_${Number(profileId)}_${String(vendorId || "")}_${reportPeriod}_${reportDate}`);
+}
+
+function resolveVendorPeriodWindow(reportPeriod = "DAY", periodDate = null, timezone = "America/Los_Angeles") {
+    const tz = timezone || "America/Los_Angeles";
+    const period = ["DAY", "WEEK", "MONTH", "YEAR"].includes(String(reportPeriod || "").toUpperCase())
+        ? String(reportPeriod).toUpperCase()
+        : "DAY";
+
+    let startMoment;
+    let endMoment;
+
+    if (period === "WEEK") {
+        const base = periodDate
+            ? moment.utc(periodDate, "YYYY-MM-DD")
+            : moment.utc().subtract(1, "week");
+        startMoment = base.clone().startOf("week"); // Sunday 00:00:00Z
+        endMoment = base.clone().endOf("week");     // Saturday 23:59:59Z
+    } else if (period === "MONTH") {
+        const base = periodDate
+            ? moment.utc(periodDate, "YYYY-MM-DD")
+            : moment.utc().subtract(1, "month");
+        startMoment = base.clone().startOf("month");
+        endMoment = base.clone().endOf("month");
+    } else if (period === "YEAR") {
+        const base = periodDate
+            ? moment.utc(periodDate, "YYYY-MM-DD")
+            : moment.utc();
+        startMoment = base.clone().startOf("year");
+        const maxEnd = moment.utc().subtract(2, "days").endOf("day");
+        endMoment = moment.min(base.clone().endOf("year"), maxEnd);
+    } else {
+        const base = periodDate
+            ? moment.tz(periodDate, "YYYY-MM-DD", tz)
+            : moment().tz(tz).subtract(2, "days");
+        startMoment = base.clone().startOf("day");
+        endMoment = base.clone().endOf("day");
+    }
+
+    return {
+        reportPeriod: period,
+        date: startMoment.format("YYYY-MM-DD"),
+        endDate: endMoment.format("YYYY-MM-DD"),
+        dataStartTime: startMoment.toISOString(),
+        dataEndTime: endMoment.toISOString(),
+        targetDateMoment: startMoment,
+    };
+}
+
+async function resolveVendorInventoryContext(configId, profileId) {
+    if (!profileId) return { isVendor: false, profile: null, activeVendorCfg: null, vendorId: null, allowedAsins: null };
+    const configObjectId = configId && mongoose.Types.ObjectId.isValid(configId)
+        ? new mongoose.Types.ObjectId(configId)
+        : configId;
+
+    const profile = await profilesSchema.findOne({
+        ...(configObjectId ? { configId: configObjectId } : {}),
+        profileId: Number(profileId),
+        isActive: true,
+    }).lean();
+
+    const isVendor = (profile?.type || "").toLowerCase() === "vendor";
+    if (!isVendor) {
+        return { isVendor: false, profile, activeVendorCfg: null, vendorId: null, allowedAsins: null };
+    }
+
+    const activeVendorCfg = await vendorConfigSchema.findOne({
+        ...(configObjectId ? { configId: configObjectId } : {}),
+        profileId: Number(profileId),
+        isActive: true,
+    }).sort({ updatedAt: -1 }).lean();
+
+    const vendorId = activeVendorCfg?.vendorId || null;
+
+    // Resolve allowedBrands for shared vendorId multi-profile isolation
+    const explicitBrands = [
+        ...(Array.isArray(profile?.allowedBrands) ? profile.allowedBrands : []),
+        ...(Array.isArray(activeVendorCfg?.allowedBrands) ? activeVendorCfg.allowedBrands : []),
+    ].map((b) => String(b || "").trim()).filter(Boolean);
+
+    let allowedBrands = explicitBrands;
+    if (allowedBrands.length === 0 && vendorId && profile?.name) {
+        const sharedCount = await vendorConfigSchema.countDocuments({ vendorId, isActive: true });
+        if (sharedCount > 1) {
+            const normalizedName = String(profile.name)
+                .replace(/\b(ams|in|us|uk|eu|retail|vendor)\b/gi, "")
+                .replace(/[-_]+/g, " ")
+                .trim()
+                .toLowerCase();
+            if (normalizedName) {
+                const profileBrands = await productListingSchema.distinct("brandName", {
+                    ...(configObjectId ? { configId: configObjectId } : {}),
+                    profileId: Number(profileId),
+                    accountType: "VENDOR",
+                    vendorId,
+                });
+                allowedBrands = profileBrands.filter((b) => {
+                    const nb = String(b || "").trim().toLowerCase();
+                    return nb && (normalizedName.includes(nb) || nb.includes(normalizedName));
+                });
+            }
+        }
+    }
+
+    let allowedAsins = null;
+    if (allowedBrands.length > 0) {
+        const regexes = allowedBrands.map((b) => new RegExp(`^${escapeInventoryRegex(b)}$`, "i"));
+        allowedAsins = await productListingSchema.distinct("asin", {
+            ...(configObjectId ? { configId: configObjectId } : {}),
+            profileId: Number(profileId),
+            accountType: "VENDOR",
+            ...(vendorId ? { vendorId } : {}),
+            brandName: { $in: regexes },
+        });
+    }
+
+    return { isVendor: true, profile, activeVendorCfg, vendorId, allowedAsins };
+}
+
+async function fetchVendorReportItems({
+    endPoint,
+    accessToken,
+    marketplaceId,
+    profile,
+    vendorId,
+    date,
+    dataStartTime,
+    dataEndTime,
+    reportType,
+    reportOptions,
+    reportTypeTag,
+}) {
+    const vendorScope = vendorId || "VENDOR_INVENTORY";
+    let existingReport = await reportsSchema.findOne({
+        profileId: profile.profileId,
+        configId: profile.configId,
+        reportTypeId: reportTypeTag,
+        adProduct: vendorScope,
+        startDate: date,
+        status: { $in: ["PENDING", "IN_QUEUE", "IN_PROGRESS", "PROCESSING"] },
+    }).sort({ createdAt: -1 });
+
+    if (!existingReport) {
+        const alreadyCompleted = await reportsSchema.findOne({
+            profileId: profile.profileId,
+            configId: profile.configId,
+            reportTypeId: reportTypeTag,
+            adProduct: vendorScope,
+            startDate: date,
+            status: "COMPLETED",
+        });
+        if (alreadyCompleted) {
+            return { status: "ALREADY_COMPLETED", items: [] };
+        }
+        if (reportTypeTag === "VENDOR_REAL_TIME_INVENTORY") {
+            const rtCooldownCutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
+            const recentRtFatal = await reportsSchema.findOne({
+                profileId: profile.profileId,
+                configId: profile.configId,
+                reportTypeId: reportTypeTag,
+                adProduct: vendorScope,
+                status: "FATAL",
+                updatedAt: { $gte: rtCooldownCutoff },
+            }).lean();
+            if (recentRtFatal) {
+                return { status: "FATAL_COOLDOWN", items: [] };
+            }
+        }
+    }
+
+    if (!existingReport) {
+        try {
+            const createResp = await axios({
+                method: "POST",
+                url: `${endPoint}/reports/2021-06-30/reports`,
+                headers: {
+                    "x-amz-access-token": accessToken,
+                    "Content-Type": "application/json",
+                },
+                data: {
+                    reportType,
+                    marketplaceIds: [marketplaceId],
+                    ...(dataStartTime ? { dataStartTime } : {}),
+                    ...(dataEndTime ? { dataEndTime } : {}),
+                    ...(reportOptions ? { reportOptions } : {}),
+                },
+                timeout: 30000,
+            });
+            if (createResp?.data?.reportId) {
+                cron_logs({
+                    message: `[Vendor Inventory] Created ${reportType} Report ID: ${createResp.data.reportId} for profile ${profile.profileId}`,
+                    log_type: "info",
+                });
+                existingReport = await reportsSchema.create({
+                    profileId: profile.profileId,
+                    configId: profile.configId,
+                    reportId: createResp.data.reportId,
+                    startDate: date,
+                    endDate: date,
+                    adProduct: vendorScope,
+                    reportTypeId: reportTypeTag,
+                    reportName: reportTypeTag,
+                    status: "IN_QUEUE",
+                });
+            }
+        } catch (repErr) {
+            const statusCode = repErr?.response?.status;
+            cron_logs({
+                message: `[Vendor Inventory] ${reportType} request skipped/failed: ${repErr?.response?.data?.errors?.[0]?.message || repErr?.response?.data?.message || repErr.message}`,
+                log_type: "warn",
+            });
+            if (reportTypeTag === "VENDOR_REAL_TIME_INVENTORY" && (statusCode === 400 || statusCode === 403 || statusCode === 401)) {
+                await reportsSchema.create({
+                    profileId: profile.profileId,
+                    configId: profile.configId,
+                    reportId: `FATAL_RT_${Date.now()}`,
+                    startDate: date,
+                    endDate: date,
+                    adProduct: vendorScope,
+                    reportTypeId: reportTypeTag,
+                    reportName: reportTypeTag,
+                    status: "FATAL",
+                }).catch(() => {});
+            }
+            return { status: "REQUEST_FAILED", items: [] };
+        }
+    }
+
+    if (existingReport && existingReport.status !== "COMPLETED") {
+        let processingStatus = existingReport.status;
+        let reportDocumentId = null;
+
+        for (let attempt = 0; attempt < 8; attempt++) {
+            const statusRes = await axios.get(`${endPoint}/reports/2021-06-30/reports/${existingReport.reportId}`, {
+                headers: { "x-amz-access-token": accessToken },
+                timeout: 15000,
+            });
+            processingStatus = statusRes?.data?.processingStatus;
+            reportDocumentId = statusRes?.data?.reportDocumentId;
+
+            if (processingStatus === "DONE" || processingStatus === "FATAL" || processingStatus === "CANCELLED") {
+                break;
+            }
+            await new Promise((r) => setTimeout(r, 4000));
+        }
+
+        if (processingStatus === "DONE" && reportDocumentId) {
+            const docRes = await axios.get(`${endPoint}/reports/2021-06-30/documents/${reportDocumentId}`, {
+                headers: { "x-amz-access-token": accessToken },
+                timeout: 15000,
+            });
+            if (docRes?.data?.url) {
+                const fileResp = await axios.get(docRes.data.url, { responseType: "arraybuffer", timeout: 30000 });
+                let fileContent = fileResp.data;
+                if (docRes.data.compressionAlgorithm === "GZIP") {
+                    const zlib = require("zlib");
+                    fileContent = zlib.gunzipSync(fileContent);
+                }
+                const parsedData = JSON.parse(fileContent.toString("utf-8"));
+                const items = parsedData?.inventoryByAsin || parsedData?.reportData || parsedData?.data || (Array.isArray(parsedData) ? parsedData : []);
+                await reportsSchema.updateOne({ _id: existingReport._id }, { $set: { status: "COMPLETED" } });
+                cron_logs({
+                    message: `[Vendor Inventory] Downloaded ${reportType} report ${existingReport.reportId}. Found ${items.length} ASIN(s).`,
+                    log_type: "info",
+                });
+                return { status: "DONE", items };
+            }
+        } else if (processingStatus === "FATAL" || processingStatus === "CANCELLED") {
+            await reportsSchema.updateOne({ _id: existingReport._id }, { $set: { status: "FATAL" } });
+            return { status: "FATAL", items: [] };
+        } else {
+            await reportsSchema.updateOne({ _id: existingReport._id }, { $set: { status: processingStatus } });
+            return { status: processingStatus, items: [] };
+        }
+    }
+
+    return { status: "NONE", items: [] };
+}
+
+const syncVendorInventory = async (profile, checkVendorConfig, currentDate = null, options = {}) => {
+    const tz = profile.timezone || "America/Los_Angeles";
+    const currentVendorId = checkVendorConfig?.vendorId || "";
+    const periodWin = resolveVendorPeriodWindow(options?.reportPeriod || "DAY", currentDate, tz);
+    const reportPeriod = periodWin.reportPeriod;
+    const date = periodWin.date;
+    const dataStartTime = periodWin.dataStartTime;
+    const dataEndTime = periodWin.dataEndTime;
+    const targetDateMoment = periodWin.targetDateMoment;
+
+    const syncKey = `${String(profile.configId)}_${Number(profile.profileId)}_${currentVendorId}_${reportPeriod}_${date}`;
+    if (inFlightVendorInventorySyncs.has(syncKey)) {
+        return inFlightVendorInventorySyncs.get(syncKey);
+    }
+
+    const runPromise = (async () => {
+        try {
+            cron_logs({
+                message: `[Vendor Inventory] Sync check for Profile: ${profile.profileId} (${profile.name}), Period: ${reportPeriod}, Target Date: ${date} to ${periodWin.endDate}`,
+                log_type: "info",
+            });
+
+            const marketPlaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: profile.marketplaceStringId }).lean()
+                || { endPoint: "https://sellingpartnerapi-na.amazon.com" };
+
+            let inventoryItems = [];
+            const sourcingTag = reportPeriod === "DAY" ? "VENDOR_INVENTORY" : `VENDOR_INVENTORY_${reportPeriod}`;
+            const mfgTag = reportPeriod === "DAY" ? "VENDOR_INVENTORY_MFG" : `VENDOR_INVENTORY_${reportPeriod}_MFG`;
+
+            // 1. Primary: GET_VENDOR_INVENTORY_REPORT (SOURCING) — for DAY try T-2, and fall back to T-3 if T-2 is FATAL
+            let sourcingRes = await fetchVendorReportItems({
+                endPoint: marketPlaceConfig.endPoint,
+                accessToken: checkVendorConfig.vendorAccessToken,
+                marketplaceId: profile.marketplaceStringId,
+                profile,
+                vendorId: currentVendorId,
+                date,
+                dataStartTime,
+                dataEndTime,
+                reportType: "GET_VENDOR_INVENTORY_REPORT",
+                reportOptions: { reportPeriod, distributorView: "SOURCING", sellingProgram: "RETAIL" },
+                reportTypeTag: sourcingTag,
+            });
+            inventoryItems.push(...(sourcingRes.items || []));
+
+            if (reportPeriod === "DAY" && inventoryItems.length === 0 && !currentDate && sourcingRes.status === "FATAL") {
+                const fallbackMoment = targetDateMoment.clone().subtract(1, "day");
+                const fbDate = fallbackMoment.format("YYYY-MM-DD");
+                cron_logs({
+                    message: `[Vendor Inventory] T-2 (${date}) FATAL for profile ${profile.profileId}; falling back to T-3 (${fbDate})`,
+                    log_type: "info",
+                });
+                const fbRes = await fetchVendorReportItems({
+                    endPoint: marketPlaceConfig.endPoint,
+                    accessToken: checkVendorConfig.vendorAccessToken,
+                    marketplaceId: profile.marketplaceStringId,
+                    profile,
+                    vendorId: currentVendorId,
+                    date: fbDate,
+                    dataStartTime: fallbackMoment.clone().startOf("day").toISOString(),
+                    dataEndTime: fallbackMoment.clone().endOf("day").toISOString(),
+                    reportType: "GET_VENDOR_INVENTORY_REPORT",
+                    reportOptions: { reportPeriod: "DAY", distributorView: "SOURCING", sellingProgram: "RETAIL" },
+                    reportTypeTag: sourcingTag,
+                });
+                inventoryItems.push(...(fbRes.items || []));
+                if (fbRes.status === "DONE" || fbRes.status === "ALREADY_COMPLETED") {
+                    sourcingRes = fbRes;
+                }
+            }
+
+            // 1b. For DAY syncs, also fetch last completed MONTH report (SOURCING) to capture ASINs with monthly receipts/aged stock
+            let ytdItems = [];
+            if (reportPeriod === "DAY") {
+                const ytdStartMoment = moment().tz(tz).subtract(1, "month").startOf("month");
+                const ytdEndMoment = moment().tz(tz).subtract(1, "month").endOf("month");
+                if (ytdStartMoment.isBefore(ytdEndMoment)) {
+                    const ytdRes = await fetchVendorReportItems({
+                        endPoint: marketPlaceConfig.endPoint,
+                        accessToken: checkVendorConfig.vendorAccessToken,
+                        marketplaceId: profile.marketplaceStringId,
+                        profile,
+                        vendorId: currentVendorId,
+                        date: `${ytdStartMoment.format("YYYY-MM-DD")}_${ytdEndMoment.format("YYYY-MM-DD")}`,
+                        dataStartTime: ytdStartMoment.toISOString(),
+                        dataEndTime: ytdEndMoment.toISOString(),
+                        reportType: "GET_VENDOR_INVENTORY_REPORT",
+                        reportOptions: { reportPeriod: "MONTH", distributorView: "SOURCING", sellingProgram: "RETAIL" },
+                        reportTypeTag: "VENDOR_INVENTORY_YTD",
+                    });
+                    ytdItems = ytdRes.items || [];
+                }
+            }
+
+            // Merge DAY snapshot (authoritative for current on-hand) with YTD MONTH items (authoritative for full ASIN list & cumulative metrics)
+            if (ytdItems.length > 0) {
+                const mergedByAsin = new Map();
+                for (const yItem of ytdItems) {
+                    const asin = String(yItem.asin || yItem.buyerProductIdentifier || "").trim();
+                    if (!asin) continue;
+                    const existing = mergedByAsin.get(asin);
+                    if (!existing) {
+                        mergedByAsin.set(asin, {
+                            ...yItem,
+                            netReceivedInventoryUnits: Number(yItem.netReceivedInventoryUnits || 0),
+                            netReceivedInventoryCost: {
+                                amount: Number(yItem.netReceivedInventoryCost?.amount || 0),
+                                currencyCode: yItem.netReceivedInventoryCost?.currencyCode || "INR",
+                            },
+                            unfilledCustomerOrderedUnits: Number(yItem.unfilledCustomerOrderedUnits || 0),
+                            _monthCount: 1,
+                        });
+                    } else {
+                        existing.netReceivedInventoryUnits += Number(yItem.netReceivedInventoryUnits || 0);
+                        existing.netReceivedInventoryCost.amount += Number(yItem.netReceivedInventoryCost?.amount || 0);
+                        existing.unfilledCustomerOrderedUnits += Number(yItem.unfilledCustomerOrderedUnits || 0);
+                        if (yItem.aged90PlusDaysSellableInventoryUnits != null) existing.aged90PlusDaysSellableInventoryUnits = yItem.aged90PlusDaysSellableInventoryUnits;
+                        if (yItem.aged90PlusDaysSellableInventoryCost != null) existing.aged90PlusDaysSellableInventoryCost = yItem.aged90PlusDaysSellableInventoryCost;
+                        if (yItem.vendorConfirmationRate != null) existing.vendorConfirmationRate = yItem.vendorConfirmationRate;
+                        if (yItem.receiveFillRate != null) existing.receiveFillRate = yItem.receiveFillRate;
+                        if (yItem.averageVendorLeadTimeDays != null) existing.averageVendorLeadTimeDays = yItem.averageVendorLeadTimeDays;
+                        if (yItem.sourceableProductOutOfStockRate != null) existing.sourceableProductOutOfStockRate = yItem.sourceableProductOutOfStockRate;
+                        if (yItem.procurableProductOutOfStockRate != null) existing.procurableProductOutOfStockRate = yItem.procurableProductOutOfStockRate;
+                        if (yItem.sellThroughRate != null) existing.sellThroughRate = yItem.sellThroughRate;
+                        if (yItem.unhealthyInventoryUnits != null) existing.unhealthyInventoryUnits = yItem.unhealthyInventoryUnits;
+                        if (yItem.sellableOnHandInventoryUnits != null) existing.sellableOnHandInventoryUnits = yItem.sellableOnHandInventoryUnits;
+                        if (yItem.openPurchaseOrderUnits != null) existing.openPurchaseOrderUnits = yItem.openPurchaseOrderUnits;
+                        if (yItem.unsellableOnHandInventoryUnits != null) existing.unsellableOnHandInventoryUnits = yItem.unsellableOnHandInventoryUnits;
+                    }
+                }
+                for (const dItem of inventoryItems) {
+                    const asin = String(dItem.asin || dItem.buyerProductIdentifier || "").trim();
+                    if (!asin) continue;
+                    const ytd = mergedByAsin.get(asin);
+                    if (ytd) {
+                        mergedByAsin.set(asin, {
+                            ...ytd,
+                            ...dItem,
+                            netReceivedInventoryUnits: ytd.netReceivedInventoryUnits || Number(dItem.netReceivedInventoryUnits || 0),
+                            netReceivedInventoryCost: (ytd.netReceivedInventoryCost?.amount || 0) !== 0
+                                ? ytd.netReceivedInventoryCost
+                                : dItem.netReceivedInventoryCost,
+                            aged90PlusDaysSellableInventoryUnits: dItem.aged90PlusDaysSellableInventoryUnits ?? ytd.aged90PlusDaysSellableInventoryUnits,
+                            aged90PlusDaysSellableInventoryCost: dItem.aged90PlusDaysSellableInventoryCost ?? ytd.aged90PlusDaysSellableInventoryCost,
+                        });
+                    } else {
+                        mergedByAsin.set(asin, dItem);
+                    }
+                }
+                inventoryItems = Array.from(mergedByAsin.values());
+            }
+
+            // 2. Also fetch GET_VENDOR_INVENTORY_REPORT (MANUFACTURING) for this reportPeriod and merge by ASIN
+            if (sourcingRes.status !== "ALREADY_COMPLETED") {
+                const mfgRes = await fetchVendorReportItems({
+                    endPoint: marketPlaceConfig.endPoint,
+                    accessToken: checkVendorConfig.vendorAccessToken,
+                    marketplaceId: profile.marketplaceStringId,
+                    profile,
+                    vendorId: currentVendorId,
+                    date,
+                    dataStartTime,
+                    dataEndTime,
+                    reportType: "GET_VENDOR_INVENTORY_REPORT",
+                    reportOptions: { reportPeriod, distributorView: "MANUFACTURING", sellingProgram: "RETAIL" },
+                    reportTypeTag: mfgTag,
+                });
+                let mfgItems = mfgRes.items || [];
+                if (reportPeriod === "DAY" && mfgItems.length === 0 && !currentDate && mfgRes.status === "FATAL") {
+                    const fallbackMoment = targetDateMoment.clone().subtract(1, "day");
+                    const fbDate = fallbackMoment.format("YYYY-MM-DD");
+                    const mfgFbRes = await fetchVendorReportItems({
+                        endPoint: marketPlaceConfig.endPoint,
+                        accessToken: checkVendorConfig.vendorAccessToken,
+                        marketplaceId: profile.marketplaceStringId,
+                        profile,
+                        vendorId: currentVendorId,
+                        date: fbDate,
+                        dataStartTime: fallbackMoment.clone().startOf("day").toISOString(),
+                        dataEndTime: fallbackMoment.clone().endOf("day").toISOString(),
+                        reportType: "GET_VENDOR_INVENTORY_REPORT",
+                        reportOptions: { reportPeriod: "DAY", distributorView: "MANUFACTURING", sellingProgram: "RETAIL" },
+                        reportTypeTag: mfgTag,
+                    });
+                    mfgItems = mfgFbRes.items || [];
+                }
+                if (mfgItems.length > 0) {
+                    const seenAsins = new Set(
+                        inventoryItems.map((it) => String(it.asin || it.buyerProductIdentifier || "").trim()).filter(Boolean)
+                    );
+                    for (const mItem of mfgItems) {
+                        const mAsin = String(mItem.asin || mItem.buyerProductIdentifier || "").trim();
+                        if (mAsin && !seenAsins.has(mAsin)) {
+                            seenAsins.add(mAsin);
+                            inventoryItems.push(mItem);
+                        }
+                    }
+                }
+            }
+
+            // 3. Optional: GET_VENDOR_REAL_TIME_INVENTORY_REPORT (recent 24h window for DAY view if permitted)
+            if (reportPeriod === "DAY") {
+                const rtEnd = moment().utc().toISOString();
+                const rtStart = moment().utc().subtract(24, "hours").toISOString();
+                const rtRes = await fetchVendorReportItems({
+                    endPoint: marketPlaceConfig.endPoint,
+                    accessToken: checkVendorConfig.vendorAccessToken,
+                    marketplaceId: profile.marketplaceStringId,
+                    profile,
+                    vendorId: currentVendorId,
+                    date: moment().utc().format("YYYY-MM-DD"),
+                    dataStartTime: rtStart,
+                    dataEndTime: rtEnd,
+                    reportType: "GET_VENDOR_REAL_TIME_INVENTORY_REPORT",
+                    reportOptions: null,
+                    reportTypeTag: "VENDOR_REAL_TIME_INVENTORY",
+                });
+                const rtItems = rtRes.items || [];
+                if (rtItems.length > 0) {
+                    if (inventoryItems.length > 0) {
+                        const rtByAsin = new Map();
+                        for (const rItem of rtItems) {
+                            const rAsin = String(rItem.asin || "").trim();
+                            if (!rAsin) continue;
+                            const units = rItem.highlyAvailableInventory ?? rItem.highlyAvailableInventoryUnits ?? rItem.sellableOnHandUnits;
+                            if (units != null) rtByAsin.set(rAsin, Number(units));
+                        }
+                        for (const item of inventoryItems) {
+                            const asin = String(item.asin || item.buyerProductIdentifier || "").trim();
+                            if (asin && rtByAsin.has(asin)) {
+                                item.highlyAvailableInventoryUnits = rtByAsin.get(asin);
+                            }
+                        }
+                    } else if (sourcingRes.status !== "ALREADY_COMPLETED") {
+                        inventoryItems.push(...rtItems);
+                    }
+                }
+            }
+
+            // 4. Fallback: Direct Fulfillment Inventory (GET warehouses & GET items with nextToken)
+            if (inventoryItems.length === 0 && sourcingRes.status !== "ALREADY_COMPLETED") {
+                try {
+                    const dfResp = await axios.get(`${marketPlaceConfig.endPoint}/vendor/directFulfillment/inventory/v1/warehouses`, {
+                        headers: { "x-amz-access-token": checkVendorConfig.vendorAccessToken, "Content-Type": "application/json" },
+                        timeout: 20000,
+                    }).catch(() => null);
+                    const warehouses = dfResp?.data?.payload?.warehouses || [];
+                    for (const wh of warehouses) {
+                        if (!wh.warehouseId) continue;
+                        let nextToken = null;
+                        do {
+                            const url = `${marketPlaceConfig.endPoint}/vendor/directFulfillment/inventory/v1/warehouses/${wh.warehouseId}/items${nextToken ? `?nextToken=${encodeURIComponent(nextToken)}` : ""}`;
+                            const itemsResp = await axios.get(url, {
+                                headers: { "x-amz-access-token": checkVendorConfig.vendorAccessToken, "Content-Type": "application/json" },
+                                timeout: 20000,
+                            }).catch(() => null);
+                            const whItems = itemsResp?.data?.payload?.items || [];
+                            nextToken = itemsResp?.data?.payload?.pagination?.nextToken || null;
+                            for (const it of whItems) {
+                                inventoryItems.push({
+                                    asin: it.buyerProductIdentifier || it.vendorProductIdentifier,
+                                    sku: it.vendorProductIdentifier || it.buyerProductIdentifier,
+                                    productTitle: it.title || "",
+                                    sellableOnHandUnits: it.availableQuantity?.amount || 0,
+                                    openPurchaseOrderQuantity: 0,
+                                    unsellableOnHandUnits: 0,
+                                    fulfillmentType: "DIRECT_FULFILLMENT",
+                                });
+                            }
+                        } while (nextToken);
+                    }
+                } catch {
+                    // Ignore if not a DF account
+                }
+            }
+
+            // 5. Enforce multi-profile allowedBrands isolation if applicable
+            if (inventoryItems.length > 0) {
+                const { allowedAsins } = await resolveVendorInventoryContext(profile.configId, profile.profileId);
+                if (Array.isArray(allowedAsins) && allowedAsins.length > 0) {
+                    const allowedSet = new Set(allowedAsins.map((a) => String(a).trim()));
+                    const filtered = inventoryItems.filter((it) => {
+                        const asin = String(it.asin || it.buyerProductIdentifier || "").trim();
+                        return asin && allowedSet.has(asin);
+                    });
+                    if (filtered.length > 0) {
+                        inventoryItems = filtered;
+                    }
+                }
+            }
+
+            // 6. Upsert into vendorInventorySchema AND unified inventorySchema
+            let syncedCount = 0;
+            if (inventoryItems.length > 0) {
+                const vendorBulkOps = [];
+                const standardBulkOps = [];
+                const sellerKey = currentVendorId || String(profile.profileId);
+
+                for (const item of inventoryItems) {
+                    const asin = String(item.asin || item.buyerProductIdentifier || "").trim();
+                    if (!asin) continue;
+
+                    const sku = String(item.vendorProductIdentifier || item.vendorSku || item.sku || asin).trim();
+                    const name = item.productTitle || item.title || item.name || asin;
+                    const fulfillmentType = item.fulfillmentType || "VENDOR";
+
+                    const currentStock = Number(item.highlyAvailableInventoryUnits ?? item.highlyAvailableInventory ?? item.sellableOnHandInventoryUnits ?? item.sellableOnHandUnits ?? item.currentStock ?? 0);
+                    const inboundStock = Number(item.openPurchaseOrderUnits ?? item.openPurchaseOrderQuantity ?? item.inboundStock ?? 0);
+                    const reservedStock = Number(item.unsellableOnHandInventoryUnits ?? item.unsellableOnHandUnits ?? item.reservedStock ?? 0);
+                    const totalStock = currentStock + inboundStock - reservedStock;
+
+                    let status = "HEALTHY";
+                    if (totalStock <= 0) status = "OUT_OF_STOCK";
+                    else if (totalStock <= 10) status = "LOW";
+                    else if (totalStock <= 30) status = "MEDIUM";
+
+                    const reportDate = reportPeriod === "DAY" ? (item.startDate || date) : date;
+
+                    vendorBulkOps.push({
+                        updateOne: {
+                            filter: {
+                                profileId: profile.profileId,
+                                vendorId: currentVendorId,
+                                asin,
+                                reportDate,
+                                reportPeriod,
+                            },
+                            update: {
+                                $set: {
+                                    configId: profile.configId,
+                                    profileId: profile.profileId,
+                                    vendorId: currentVendorId,
+                                    asin,
+                                    sku,
+                                    name,
+                                    fulfillmentType,
+                                    currentStock,
+                                    inboundStock,
+                                    reservedStock,
+                                    totalStock,
+                                    netReceived: Number(item.netReceivedInventoryUnits ?? item.netReceived ?? 0),
+                                    aged90PlusDaysUnits: Number(item.aged90PlusDaysSellableInventoryUnits ?? item.aged90PlusDaysUnits ?? 0),
+                                    unfilledCustomerOrders: Number(item.unfilledCustomerOrderedUnits ?? 0),
+                                    status,
+                                    reportDate,
+                                    reportPeriod,
+                                    inventoryDetails: item,
+                                },
+                            },
+                            upsert: true,
+                        },
+                    });
+
+                    if (reportPeriod === "DAY") {
+                        standardBulkOps.push({
+                        updateOne: {
+                            filter: {
+                                profileId: profile.profileId,
+                                sellerId: sellerKey,
+                                sku,
+                            },
+                            update: {
+                                $set: {
+                                    configId: profile.configId,
+                                    profileId: profile.profileId,
+                                    sellerId: sellerKey,
+                                    vendorId: currentVendorId,
+                                    accountType: "VENDOR",
+                                    asin,
+                                    sku,
+                                    name,
+                                    fulfillmentType,
+                                    currentStock,
+                                    inboundStock,
+                                    reservedStock,
+                                    totalStock,
+                                    status,
+                                    vendorMetrics: {
+                                        sellableOnHandUnits: Number(item.sellableOnHandInventoryUnits ?? item.sellableOnHandUnits ?? currentStock),
+                                        netReceivedUnits: Number(item.netReceivedInventoryUnits ?? item.netReceived ?? 0),
+                                        netReceivedCost: Number(item.netReceivedInventoryCost?.amount ?? 0),
+                                        sellableOnHandCost: Number(item.sellableOnHandInventoryCost?.amount ?? 0),
+                                        unsellableOnHandCost: Number(item.unsellableOnHandInventoryCost?.amount ?? 0),
+                                        currencyCode: item.netReceivedInventoryCost?.currencyCode || item.sellableOnHandInventoryCost?.currencyCode || item.aged90PlusDaysSellableInventoryCost?.currencyCode || "INR",
+                                        aged90PlusDaysUnits: Number(item.aged90PlusDaysSellableInventoryUnits ?? item.aged90PlusDaysUnits ?? 0),
+                                        aged90PlusDaysCost: Number(item.aged90PlusDaysSellableInventoryCost?.amount ?? 0),
+                                        unfilledCustomerOrders: Number(item.unfilledCustomerOrderedUnits ?? 0),
+                                        unhealthyUnits: Number(item.unhealthyInventoryUnits ?? 0),
+                                        vendorConfirmationRate: item.vendorConfirmationRate ?? null,
+                                        receiveFillRate: item.receiveFillRate ?? null,
+                                        averageVendorLeadTimeDays: item.averageVendorLeadTimeDays ?? null,
+                                        sourceableProductOutOfStockRate: item.sourceableProductOutOfStockRate ?? null,
+                                        procurableProductOutOfStockRate: item.procurableProductOutOfStockRate ?? null,
+                                        sellThroughRate: item.sellThroughRate ?? null,
+                                        reportDate,
+                                    },
+                                },
+                            },
+                            upsert: true,
+                        },
+                    });
+                    }
+                }
+
+                if (vendorBulkOps.length > 0) {
+                    const vendorCount = vendorBulkOps.length;
+                    await parallelBulkWrite(vendorInventorySchema, vendorBulkOps);
+                    if (reportPeriod !== "DAY") {
+                        syncedCount = vendorCount;
+                    }
+                }
+                if (standardBulkOps.length > 0) {
+                    const itemCount = standardBulkOps.length;
+                    await parallelBulkWrite(inventorySchema, standardBulkOps);
+                    syncedCount = itemCount;
+                }
+                cron_logs({
+                    message: `[Vendor Inventory] Synced ${syncedCount} items for profile ${profile.profileId} (vendorId=${currentVendorId})`,
+                    log_type: "info",
+                });
+            }
+
+            return { isSuccess: true, count: syncedCount, status: sourcingRes.status };
+        } catch (err) {
+            cron_logs({
+                message: `[Vendor Inventory] syncVendorInventory Error: ${err?.message || err}`,
+                log_type: "error",
+            });
+            return { isSuccess: false, count: 0, message: err?.message || "Sync failed" };
+        }
+    })();
+
+    inFlightVendorInventorySyncs.set(syncKey, runPromise);
+    try {
+        return await runPromise;
+    } finally {
+        inFlightVendorInventorySyncs.delete(syncKey);
+    }
+};
+
+/**
+ * Incrementally backfill missing recent completed WEEK/MONTH/YEAR Vendor inventory periods
+ * during daily cron execution so historical periods load instantly without hitting SP-API on click.
+ */
+async function backfillVendorInventoryPeriods(profile, checkVendorConfig, { maxPeriods = 2 } = {}) {
+    try {
+        const { activeVendorCfg } = await resolveVendorInventoryContext(profile.configId, profile.profileId);
+        const vendorId = activeVendorCfg?.vendorId || "VENDOR_INVENTORY";
+        const tz = profile.timezone || "America/Los_Angeles";
+        const candidates = [];
+
+        // 1. Latest completed MONTH & previous 5 months
+        for (let m = 1; m <= 6; m++) {
+            const monthStart = moment().tz(tz).startOf("month").subtract(m, "months").format("YYYY-MM-DD");
+            candidates.push({ reportPeriod: "MONTH", date: monthStart });
+        }
+        // 2. Last 4 completed WEEKs (Sunday start)
+        for (let w = 1; w <= 4; w++) {
+            const weekStart = moment().tz(tz).startOf("week").subtract(w, "weeks").format("YYYY-MM-DD");
+            candidates.push({ reportPeriod: "WEEK", date: weekStart });
+        }
+        // 3. Current YEAR (if past Jan 3) or prior YEAR
+        const nowTz = moment().tz(tz);
+        const yearStart = nowTz.month() === 0 && nowTz.date() <= 3
+            ? nowTz.clone().subtract(1, "year").startOf("year").format("YYYY-MM-DD")
+            : nowTz.clone().startOf("year").format("YYYY-MM-DD");
+        candidates.push({ reportPeriod: "YEAR", date: yearStart });
+
+        const candidateDates = [...new Set(candidates.map((c) => c.date))];
+        const fatalCutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
+        const existingReports = await reportsSchema.find({
+            profileId: profile.profileId,
+            configId: profile.configId,
+            adProduct: vendorId,
+            startDate: { $in: candidateDates },
+        }).select("reportTypeId startDate status updatedAt").lean();
+
+        const reportMap = new Map();
+        for (const r of existingReports) {
+            reportMap.set(`${r.reportTypeId}::${r.startDate}`, r);
+        }
+
+        let syncedPeriods = 0;
+        for (const cand of candidates) {
+            if (syncedPeriods >= maxPeriods) break;
+            const srcRep = reportMap.get(`VENDOR_INVENTORY_${cand.reportPeriod}::${cand.date}`);
+            const mfgRep = reportMap.get(`VENDOR_INVENTORY_${cand.reportPeriod}_MFG::${cand.date}`);
+
+            const srcDone = srcRep?.status === "COMPLETED";
+            const mfgDone = mfgRep?.status === "COMPLETED";
+            const recentFatal = (srcRep?.status === "FATAL" && new Date(srcRep.updatedAt) >= fatalCutoff)
+                || (mfgRep?.status === "FATAL" && new Date(mfgRep.updatedAt) >= fatalCutoff);
+
+            if ((srcDone && mfgDone) || recentFatal) continue;
+
+            await syncVendorInventory(profile, checkVendorConfig, cand.date, { reportPeriod: cand.reportPeriod });
+            syncedPeriods++;
+        }
+    } catch (err) {
+        cron_logs({
+            message: `[Vendor Inventory] Backfill warning for profile ${profile?.profileId}: ${err?.message || err}`,
+            log_type: "warn",
+        });
+    }
+}
+
+exports.cronGenerateVendorInventoryReport = async (customParam1 = null, customParam2 = null) => {
+    // Support direct Express POST /sync-vendor-inventory calls cleanly
+    if (customParam2 && typeof customParam2.status === "function" && typeof customParam2.send === "function") {
+        const req = customParam1;
+        const res = customParam2;
+        try {
+            const configId = req?.config?.configId || req?.body?.configId;
+            const profileId = req?.body?.profileId;
+            if (!profileId) {
+                return res.status(200).send({ isSuccess: false, message: "Profile id required!" });
+            }
+            const { isVendor, profile, activeVendorCfg } = await resolveVendorInventoryContext(configId, profileId);
+            if (!profile) {
+                return res.status(200).send({ isSuccess: false, message: "Profile not found or inactive!" });
+            }
+            if (!isVendor) {
+                return res.status(200).send({ isSuccess: false, message: "Selected profile is not a Vendor profile." });
+            }
+            const checkVendorConfig = await getVendorAccessToken(profile.configId, profile.profileId);
+            if (!checkVendorConfig || !checkVendorConfig.vendorAccessToken || !activeVendorCfg) {
+                return res.status(200).send({ isSuccess: false, message: "Vendor account not connected or token inactive." });
+            }
+            const result = await syncVendorInventory(
+                profile,
+                checkVendorConfig,
+                req?.body?.periodDate || req?.body?.date || null,
+                { reportPeriod: req?.body?.reportPeriod || "DAY" }
+            );
+            return res.status(200).send({
+                isSuccess: Boolean(result?.isSuccess),
+                count: result?.count || 0,
+                message: result?.isSuccess
+                    ? `Synced ${result?.count || 0} vendor inventory item(s).`
+                    : (result?.message || "Vendor inventory sync failed."),
+            });
+        } catch (err) {
+            write_logs({ message: `[sync-vendor-inventory Error] ${err?.message || err}`, log_type: "error" });
+            return res.status(500).send({ isSuccess: false, message: err?.message || "Internal server error" });
+        }
+    }
+
+    cron_logs({
+        message: `India Time = ${moment().tz("Asia/Kolkata").format("HH:mm")} cronGenerateVendorInventoryReport`,
+        log_type: "info",
+    });
+
+    try {
+        let pastSyncObj = null;
+        let cronjobid = null;
+        let recurring = true;
+
+        if (customParam1 && typeof customParam1 === "object") {
+            pastSyncObj = customParam1;
+            cronjobid = pastSyncObj.cronjobid;
+            recurring = pastSyncObj.recurring ?? true;
+        }
+
+        const targetProfileId = pastSyncObj?.profileId;
+        const targetConfigId = pastSyncObj?.configId;
+
+        let profiles = await getActivePlanProfiles(targetProfileId || "ALL", "vendor", targetConfigId);
+
+        if (!profiles || profiles.length === 0) {
+            const vendorConfigs = await vendorConfigSchema.find({ isActive: true }).lean();
+            if (vendorConfigs.length > 0) {
+                const profileIds = vendorConfigs.map((v) => Number(v.profileId)).filter(Boolean);
+                profiles = await profilesSchema.find({
+                    profileId: { $in: profileIds },
+                    isActive: true,
+                    ...(targetProfileId && targetProfileId !== "ALL" && { profileId: Number(targetProfileId) }),
+                    ...(targetConfigId && { configId: targetConfigId }),
+                }).lean();
+            }
+        }
+
+        if (!profiles || profiles.length === 0) {
+            if (cronjobid) {
+                await cronJobHistorySchema.findByIdAndUpdate(cronjobid, { status: "FAILED" }, { new: true });
+            }
+            return cron_logs({
+                message: `Cron Sync Vendor Inventory: No active vendor profiles found for configId: ${targetConfigId || "any"}, profileId: ${targetProfileId || "any"}.`,
+                log_type: "warn",
+            });
+        }
+
+        const promises = profiles.map((profile) => limit(async () => {
+            if (global.updateTaskProgress) global.updateTaskProgress("Sync Vendor Inventory");
+            let cronData;
+            try {
+                const now = moment().tz(profile.timezone || "America/Los_Angeles");
+                const currentDate = now.format("YYYY-MM-DD");
+                if (recurring) {
+                    cronData = await cronJobHistorySchema.findOneAndUpdate(
+                        {
+                            configId: profile.configId,
+                            profileId: profile.profileId,
+                            cronName: "Sync Vendor Inventory",
+                            historyDate: currentDate,
+                        },
+                        { $set: { status: "PENDING", error: null } },
+                        { upsert: true, new: true }
+                    ).lean();
+                }
+
+                const checkVendorConfig = await getVendorAccessToken(profile.configId, profile.profileId);
+                if (!checkVendorConfig || !checkVendorConfig.vendorAccessToken) {
+                    throw new Error(`Vendor account disconnected or token missing for profile ${profile.profileId}`);
+                }
+
+                const syncResult = await syncVendorInventory(profile, checkVendorConfig, pastSyncObj?.date || null);
+                if (!syncResult?.isSuccess) {
+                    throw new Error(syncResult?.message || `Vendor inventory sync failed for profile ${profile.profileId}`);
+                }
+
+                if (!pastSyncObj?.date) {
+                    await backfillVendorInventoryPeriods(profile, checkVendorConfig, { maxPeriods: 2 });
+                    const { activeVendorCfg, allowedAsins } = await resolveVendorInventoryContext(profile.configId, profile.profileId);
+                    const { syncVendorSalesForRange } = require("../services/vendorSales.service");
+                    const salesEnd = moment().tz(profile.timezone || "America/Los_Angeles").format("YYYY-MM-DD");
+                    const salesStart = moment().tz(profile.timezone || "America/Los_Angeles").subtract(30, "days").format("YYYY-MM-DD");
+                    await syncVendorSalesForRange(profile, checkVendorConfig, salesStart, salesEnd, {
+                        vendorId: activeVendorCfg?.vendorId || "",
+                        allowedAsins: Array.isArray(allowedAsins) && allowedAsins.length > 0 ? allowedAsins : null,
+                    });
+                }
+
+                if (recurring && cronData?._id) {
+                    await cronJobHistorySchema.findByIdAndUpdate(cronData._id, {
+                        status: "COMPLETED",
+                        recordsCount: syncResult.count || 0,
+                        error: null,
+                    });
+                } else if (!recurring && cronjobid) {
+                    await cronJobHistorySchema.findByIdAndUpdate(cronjobid, { status: "COMPLETED", error: null }, { new: true });
+                }
+                return { isSuccess: true, profileId: profile.profileId };
+            } catch (error) {
+                const message = error?.message || String(error);
+                if (recurring && cronData?._id) {
+                    await cronJobHistorySchema.findByIdAndUpdate(cronData._id, {
+                        status: "FAILED",
+                        error: message,
+                    });
+                } else if (!recurring && cronjobid) {
+                    await cronJobHistorySchema.findByIdAndUpdate(cronjobid, {
+                        status: "FAILED",
+                        error: message,
+                    }, { new: true });
+                }
+                cron_logs({
+                    message: `[Vendor Inventory] Sync failed for profile ${profile.profileId}: ${message}`,
+                    log_type: "error",
+                });
+                return { isSuccess: false, profileId: profile.profileId, message };
+            }
+        }));
+
+        const results = await Promise.all(promises);
+        const failedProfiles = results.filter((result) => !result?.isSuccess);
+
+        return cron_logs({
+            message: failedProfiles.length
+                ? `Vendor Inventory sync failed for ${failedProfiles.length} of ${results.length} profile(s).`
+                : "Vendor Inventory sync completed for all profiles.",
+            log_type: failedProfiles.length ? "error" : "info",
+        });
+    } catch (error) {
+        return cron_logs({
+            message: `Vendor inventory cron error: ${error?.message || error}`,
+            log_type: "error",
+        });
+    }
+};
+
 exports.cronGenerateSalesReport = async (customStartDate = null, customEndDate = null) => {
     try {
         cron_logs({
@@ -340,7 +1336,7 @@ exports.cronGenerateSalesReport = async (customStartDate = null, customEndDate =
             if (cronjobid) {
                 await cronJobHistorySchema.findByIdAndUpdate(
                     cronjobid,
-                    { status: "FAILED" },
+                    { status: "FAILED", error: syncNotCompletedReason("ORDERS_AND_FINANCE", "seller") },
                     { new: true }
                 );
             }
@@ -354,6 +1350,7 @@ exports.cronGenerateSalesReport = async (customStartDate = null, customEndDate =
                 if (global.updateTaskProgress) global.updateTaskProgress("Sales Report");
                 const token = await getSPAccessToken(profile?.configId, profile?.profileId);
                 if (!token) {
+                    if (pastSyncObj?.reportPhase) await saveHistoricalSellerHistory(cronJobHistorySchema, cronjobid, ["ERROR"]);
                     return cron_logs({ message: `Account disconnected in report for profile ${profile.name}` });
                 }
 
@@ -383,15 +1380,21 @@ exports.cronGenerateSalesReport = async (customStartDate = null, customEndDate =
                     }
                 }
                 let allCompleted = true;
+                const phaseResults = [];
                 for (const date of datesToSync) {
-                    const reportResponse = await generateSalesReportForDate(profile, date, token, recurring);
+                    const reportResponse = await generateSalesReportForDate(profile, date, token, recurring, pastSyncObj?.reportPhase);
                     cron_logs({
                         message: `Sales Report: Profile: ${profile.name}, Date: ${date} - ${reportResponse}`
                         , log_type: "info"
                     });
+                    phaseResults.push(reportResponse);
                     if (reportResponse !== "COMPLETED") {
                         allCompleted = false;
                     }
+                }
+                if (pastSyncObj?.reportPhase) {
+                    await saveHistoricalSellerHistory(cronJobHistorySchema, cronjobid, phaseResults);
+                    return;
                 }
                 if (recurring && getCronData?._id) {
                     await cronJobHistorySchema.findByIdAndUpdate(
@@ -407,6 +1410,7 @@ exports.cronGenerateSalesReport = async (customStartDate = null, customEndDate =
                     );
                 }
             } catch (profileErr) {
+                if (pastSyncObj?.reportPhase) await saveHistoricalSellerHistory(cronJobHistorySchema, cronjobid, ["ERROR"]);
                 cron_logs({
                     message: `Error syncing sales report for profile ${profile?.name || profile?.profileId}: ${profileErr.stack || profileErr.message}`,
                     log_type: "error",
@@ -419,14 +1423,58 @@ exports.cronGenerateSalesReport = async (customStartDate = null, customEndDate =
         cron_logs({ message: "Business Sales cron completed", log_type: "info" });
 
     } catch (e) {
+        if (customStartDate?.reportPhase && customStartDate.cronjobid) await saveHistoricalSellerHistory(cronJobHistorySchema, customStartDate.cronjobid, ["ERROR"]);
         cron_logs({ message: `Business Sales cron error ${e}`, log_type: "error" });
     }
 };
 
-async function generateSalesReportForDate(profile, date, token, recurring = true) {
-    let existing = null;
+async function generateSalesReportForDate(profile, date, token, recurring = true, reportPhase = null, phaseReport = null) {
+    if (reportPhase) {
+        const marketPlaceConfig = await marketPlaceConfigSchema.findOne({ marketPlaceId: profile?.marketplaceStringId }).lean();
+        return runHistoricalSellerReport({
+            phase: reportPhase,
+            identity: { configId: profile.configId, profileId: profile.profileId, startDate: date, endDate: date, adProduct: "BUSINESS_SALES", reportTypeId: "BUSINESS_SALES" },
+            createRequest: async () => {
+                const createResp = await retryWithBackoff(() => amazonAxios({
+                    method: "POST",
+                    url: `${marketPlaceConfig.endPoint}/reports/2021-06-30/reports`,
+                    headers: {
+                        "x-amz-access-token": token?.spAccessToken,
+                        "Content-Type": "application/json",
+                    },
+                    data: {
+                        reportType: "GET_SALES_AND_TRAFFIC_REPORT",
+                        marketplaceIds: [profile?.marketplaceStringId],
+                        dataStartTime: `${date}T00:00:00Z`,
+                        dataEndTime: `${date}T23:59:59Z`,
+                        reportOptions: {
+                            dateGranularity: "DAY",
+                            asinGranularity: "CHILD"
+                        }
+                    },
+                    meta: { configId: profile?.configId, tokenKey: "spAccessToken", sp: true, profileId: profile?.profileId }
+                }));
 
-    if (recurring) {
+                if (!createResp?.data?.reportId) throw new Error("Amazon report request did not return an ID");
+                return reportsSchema.create({
+                    profileId: profile.profileId,
+                    configId: profile.configId,
+                    reportId: createResp?.data?.reportId,
+                    startDate: date,
+                    endDate: date,
+                    adProduct: "BUSINESS_SALES",
+                    reportTypeId: "BUSINESS_SALES",
+                    status: "PENDING"
+                });
+
+            },
+            processReport: saved => generateSalesReportForDate(profile, date, token, false, null, saved),
+        });
+    }
+
+    let existing = phaseReport;
+
+    if (!phaseReport && recurring) {
         const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
         existing = await reportsSchema.findOne({
             profileId: profile.profileId,
@@ -439,7 +1487,7 @@ async function generateSalesReportForDate(profile, date, token, recurring = true
             createdAt: { $gte: twentyFourHoursAgo },
         }).sort({ createdAt: -1 }).lean();
     }
-    else {
+    else if (!phaseReport) {
         existing = await reportsSchema.findOne({
             profileId: profile.profileId,
             configId: profile.configId,
@@ -448,7 +1496,7 @@ async function generateSalesReportForDate(profile, date, token, recurring = true
             adProduct: "BUSINESS_SALES",
             reportTypeId: "BUSINESS_SALES"
         }).lean();
-        if (existing && existing.status == "COMPLETED") return "COMPLETED";
+        if (existing && SETTLED_REPORT_STATUSES.includes(existing.status)) return "COMPLETED";
         if (existing && !["PENDING", "IN_PROGRESS", "PROCESSING"].includes(existing?.status)) {
             existing = null;
         }
@@ -510,6 +1558,15 @@ async function generateSalesReportForDate(profile, date, token, recurring = true
         , log_type: "info"
     });
 
+    const terminal = await settleTerminalReportStatus(reportsSchema, existing, statusRes?.data?.processingStatus);
+    if (terminal) {
+        cron_logs({
+            message: `Sales Report ${existing?.reportId} ended as ${statusRes?.data?.processingStatus} (profile ${profile?.profileId}, ${date})`,
+            log_type: terminal === "ERROR" ? "warn" : "info",
+        });
+        return terminal;
+    }
+
     if (statusRes?.data?.processingStatus !== "DONE") {
         cron_logs({
             message: `Sales Report is PENDING`
@@ -530,20 +1587,10 @@ async function generateSalesReportForDate(profile, date, token, recurring = true
     }));
 
 
-    // Download file
-    const zipPath = path.resolve(__dirname, "../../uploads/businessProductSales/sp-report", `${existing.reportId}.gz.json`);
-    const extractionPath = zipPath.replace(".gz.json", ".json");
-
-    cron_logs({
-        message: `Sales Report: Zip Generate Successfully for profile: ${profile?.profileId}`
-        , log_type: "info"
+    await withDownloadedReportFile(docRes?.data?.url, downloadFile, async filePath => {
+        await processDailyOrderSalesStream(filePath, { profileId: profile?.profileId, configId: profile?.configId, date, strict: Boolean(phaseReport) });
+        await processReportFileStream(businessProductSalesSchema, filePath, { profileId: profile?.profileId, configId: profile?.configId, date });
     });
-
-    await downloadFile(docRes?.data?.url, zipPath);
-    await unzipReport(zipPath, extractionPath);
-
-    await processDailyOrderSalesStream(extractionPath, { profileId: profile?.profileId, configId: profile?.configId, date });
-    await processReportFileStream(businessProductSalesSchema, extractionPath, { profileId: profile?.profileId, configId: profile?.configId, date });
 
     await reportsSchema.updateOne(
         { _id: existing._id },
@@ -556,8 +1603,8 @@ async function generateSalesReportForDate(profile, date, token, recurring = true
     return "COMPLETED";
 }
 
-const processDailyOrderSalesStream = async (filePath, { profileId, configId, date }) => {
-    return new Promise((resolve) => {
+const processDailyOrderSalesStream = async (filePath, { profileId, configId, date, strict = false }) => {
+    return new Promise((resolve, reject) => {
         const pipeline = chain([
             fs.createReadStream(filePath),
             parser(),
@@ -592,6 +1639,7 @@ const processDailyOrderSalesStream = async (filePath, { profileId, configId, dat
                     );
                 }
             } catch (err) {
+                if (strict) { pipeline.destroy(); reject(err); return; }
                 cron_logs({ message: `Error updating dailyOrderSales: ${err.message}`, log_type: "error" });
             } finally {
                 pipeline.resume();
@@ -607,7 +1655,7 @@ const processDailyOrderSalesStream = async (filePath, { profileId, configId, dat
         pipeline.on("error", (err) => {
             pipeline.removeAllListeners();
             pipeline.destroy();
-            resolve();
+            if (strict) reject(err); else resolve();
         });
     });
 };
@@ -633,7 +1681,7 @@ const processReportFileStream = async (
 
         let bulkOps = [];
 
-        pipeline.on("data", async ({ value }) => {
+        pipeline.on("data", sellerReportStreamHandler(pipeline, reject, async ({ value }) => {
 
             pipeline.pause();
 
@@ -664,15 +1712,15 @@ const processReportFileStream = async (
             } else {
                 pipeline.resume();
             }
-        });
+        }));
 
-        pipeline.on("end", async () => {
+        pipeline.on("end", sellerReportStreamHandler(pipeline, reject, async () => {
             await parallelBulkWrite(schema, bulkOps);
             pipeline.removeAllListeners();
             pipeline.destroy();
             bulkOps = null;
             resolve();
-        });
+        }));
 
         pipeline.on("error", err => {
             pipeline.removeAllListeners();
@@ -683,8 +1731,49 @@ const processReportFileStream = async (
     });
 }
 
-const buildInventoryBasePipeline = (req) => {
+const escapeInventoryRegex = (s) => (
+    typeof RegExp.escape === "function"
+        ? RegExp.escape(String(s))
+        : String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+);
+
+const computeInventoryStatus = (totalStock, daysLeft) => {
+    if (totalStock <= 0) return "OUT_OF_STOCK";
+    if (daysLeft > 0 && daysLeft <= 5) return "LOW";
+    if (daysLeft > 5 && daysLeft <= 15) return "MEDIUM";
+    return "HEALTHY";
+};
+
+const computeAgingBucket = (daysLeft) => {
+    if (daysLeft <= 30) return "30";
+    if (daysLeft <= 60) return "60";
+    if (daysLeft <= 90) return "90";
+    return "180+";
+};
+
+const compareInventoryValues = (aVal, bVal, asc) => {
+    const dir = asc ? 1 : -1;
+    const aNull = aVal === undefined || aVal === null;
+    const bNull = bVal === undefined || bVal === null;
+    if (aNull && bNull) return 0;
+    if (aNull) return -1 * dir;
+    if (bNull) return 1 * dir;
+    if (typeof aVal === "number" && typeof bVal === "number") {
+        return (aVal - bVal) * dir;
+    }
+    const aStr = String(aVal);
+    const bStr = String(bVal);
+    if (aStr < bStr) return -1 * dir;
+    if (aStr > bStr) return 1 * dir;
+    return 0;
+};
+
+const fetchEnrichedInventoryRows = async (req, { includeProductData = true, applyFulfillmentFilter = true, vendorCtx = null } = {}) => {
     const configId = req?.config?.configId;
+    const configObjectId = configId && mongoose.Types.ObjectId.isValid(configId)
+        ? new mongoose.Types.ObjectId(configId)
+        : configId;
+
     let {
         profileId,
         fulfillmentType,
@@ -694,160 +1783,471 @@ const buildInventoryBasePipeline = (req) => {
         fieldOperator,
         fieldValue,
         fromDate,
-        toDate
+        toDate,
+        reportPeriod,
+        periodDate,
     } = req.body;
+
+    const numericProfileId = Number(profileId);
+    const resolvedCtx = vendorCtx || await resolveVendorInventoryContext(configId, numericProfileId);
+    const isVendor = resolvedCtx.isVendor;
+
+    if (isVendor && !resolvedCtx.activeVendorCfg) {
+        return [];
+    }
+
+    const activePeriod = isVendor && ["WEEK", "MONTH", "YEAR"].includes(String(reportPeriod || "").toUpperCase())
+        ? String(reportPeriod).toUpperCase()
+        : "DAY";
+    const usePeriodSnapshot = Boolean(isVendor && activePeriod !== "DAY");
+    const periodWin = usePeriodSnapshot
+        ? resolveVendorPeriodWindow(activePeriod, periodDate || null, resolvedCtx.profile?.timezone)
+        : null;
 
     toDate = toDate || moment().format("YYYY-MM-DD");
     fromDate = fromDate || moment().subtract(7, "days").format("YYYY-MM-DD");
-
     const totalDays = Math.max(moment(toDate).diff(moment(fromDate), "days"), 1);
 
-    const filter = {
-        configId,
-        profileId: Number(profileId),
-        ...(fulfillmentType && { fulfillmentType }),
-    };
+    const baseFilter = usePeriodSnapshot
+        ? {
+            ...(configObjectId ? { configId: configObjectId } : {}),
+            profileId: numericProfileId,
+            vendorId: resolvedCtx.vendorId || "",
+            reportPeriod: activePeriod,
+            reportDate: periodWin.date,
+            ...(applyFulfillmentFilter && fulfillmentType ? { fulfillmentType } : {}),
+            ...(Array.isArray(resolvedCtx.allowedAsins) && resolvedCtx.allowedAsins.length > 0
+                ? { asin: { $in: resolvedCtx.allowedAsins } }
+                : {}),
+        }
+        : {
+            ...(configObjectId ? { configId: configObjectId } : {}),
+            profileId: numericProfileId,
+            ...(applyFulfillmentFilter && fulfillmentType ? { fulfillmentType } : {}),
+            ...(isVendor
+                ? {
+                    accountType: "VENDOR",
+                    ...(resolvedCtx.vendorId ? { vendorId: resolvedCtx.vendorId } : {}),
+                    ...(Array.isArray(resolvedCtx.allowedAsins) && resolvedCtx.allowedAsins.length > 0
+                        ? { asin: { $in: resolvedCtx.allowedAsins } }
+                        : {}),
+                }
+                : { accountType: { $ne: "VENDOR" } }),
+        };
 
-    let extraMatchStage = null;
+    let inventoryFilter = baseFilter;
     if (fieldName && fieldOperator && fieldValue !== undefined) {
-        extraMatchStage = buildFieldFilter(fieldName, fieldOperator, fieldValue);
+        const extraMatchStage = buildFieldFilter(fieldName, fieldOperator, fieldValue);
+        if (extraMatchStage && Object.keys(extraMatchStage).length > 0) {
+            inventoryFilter = { $and: [baseFilter, extraMatchStage] };
+        }
     }
 
-    return [
-        { $match: filter },
-        ...(extraMatchStage ? [{ $match: extraMatchStage }] : []),
-        {
-            $lookup: {
-                from: "product_ads",
-                localField: "sku",
-                foreignField: "sku",
-                pipeline: [
-                    { $match: { profileId: Number(profileId), reportDate: { $gte: fromDate, $lte: toDate } } },
-                    { $group: { _id: null, totalSales: { $sum: "$orders" } } }
-                ],
-                as: "salesData"
+    const needsListings = Boolean(includeProductData || (searchName && String(searchName).trim()));
+    const adsGroupField = isVendor ? "asin" : "sku";
+    const productAdsMatch = {
+        ...(configObjectId ? { configId: configObjectId } : {}),
+        profileId: numericProfileId,
+        reportDate: { $gte: fromDate, $lte: toDate },
+        [adsGroupField]: { $ne: null },
+    };
+
+    const listingFilter = {
+        ...(configObjectId ? { configId: configObjectId } : {}),
+        profileId: numericProfileId,
+        ...(isVendor
+            ? {
+                accountType: "VENDOR",
+                ...(resolvedCtx.vendorId ? { vendorId: resolvedCtx.vendorId } : {}),
             }
-        },
-        { $unwind: { path: "$salesData", preserveNullAndEmptyArrays: true } },
-        { $addFields: { salesPerDay: { $cond: [{ $gt: ["$salesData.totalSales", 0] }, { $ceil: { $divide: ["$salesData.totalSales", totalDays] } }, 0] } } },
-        { $addFields: { daysLeft: { $cond: [{ $gt: ["$salesPerDay", 0] }, { $round: [{ $divide: ["$totalStock", "$salesPerDay"] }, 0] }, 30] } } },
-        {
-            $addFields: {
-                status: {
-                    $switch: {
-                        branches: [
-                            { case: { $lte: ["$totalStock", 0] }, then: "OUT_OF_STOCK" },
-                            { case: { $and: [{ $gt: ["$daysLeft", 0] }, { $lte: ["$daysLeft", 5] }] }, then: "LOW" },
-                            { case: { $and: [{ $gt: ["$daysLeft", 5] }, { $lte: ["$daysLeft", 15] }] }, then: "MEDIUM" }
-                        ],
-                        default: "HEALTHY"
-                    }
-                }
-            }
-        },
-        {
-            $lookup: {
-                from: "productlistings",
-                let: { asin: "$asin", sku: "$sku" },
-                pipeline: [
-                    { $match: { $expr: { $or: [{ $eq: ["$asin", "$$asin"] }, { $eq: ["$sku", "$$sku"] }] } } },
-                    { $sort: { reportDate: -1 } },
-                    { $limit: 1 },
-                    { $project: { title: "$itemName", imageUrl: "$imageURL" } }
-                ],
-                as: "productData"
-            }
-        },
-        { $unwind: { path: "$productData", preserveNullAndEmptyArrays: true } },
-        ...(searchName ? [{
-            $match: {
-                $or: [
-                    { sku: { $regex: new RegExp(RegExp.escape(`${searchName}`?.trim()), "i") } },
-                    { asin: { $regex: new RegExp(RegExp.escape(`${searchName}`?.trim()), "i") } },
-                    { "productData.title": { $regex: new RegExp(RegExp.escape(`${searchName}`?.trim()), "i") } }
-                ]
-            }
-        }] : []),
-        // ── Filter by status (supports DEAD_INVENTORY via deadInventoryStatus field) ──
-        ...(status === "DEAD_INVENTORY"
-            ? [{ $match: { deadInventoryStatus: "DEAD" } }]
-            : status ? [{ $match: { status } }] : []),
-        // ── Aging bucket field (computed from daysLeft) ────────────────────────
-        {
-            $addFields: {
-                agingBucket: {
-                    $switch: {
-                        branches: [
-                            { case: { $lte: ["$daysLeft", 30] }, then: "30" },
-                            { case: { $lte: ["$daysLeft", 60] }, then: "60" },
-                            { case: { $lte: ["$daysLeft", 90] }, then: "90" },
-                        ],
-                        default: "180+"
-                    }
-                }
-            }
-        },
-    ];
+            : {}),
+    };
+
+    const [inventoryDocs, salesAgg, listingDocs] = await Promise.all([
+        usePeriodSnapshot
+            ? vendorInventorySchema.find(inventoryFilter, {
+                sku: 1,
+                asin: 1,
+                name: 1,
+                fulfillmentType: 1,
+                currentStock: 1,
+                inboundStock: 1,
+                reservedStock: 1,
+                totalStock: 1,
+                netReceived: 1,
+                aged90PlusDaysUnits: 1,
+                unfilledCustomerOrders: 1,
+                reportDate: 1,
+                inventoryDetails: 1,
+            }).lean()
+            : inventorySchema.find(inventoryFilter, {
+                sku: 1,
+                asin: 1,
+                name: 1,
+                fulfillmentType: 1,
+                currentStock: 1,
+                inboundStock: 1,
+                reservedStock: 1,
+                totalStock: 1,
+                deadInventoryStatus: 1,
+                suggestion: 1,
+                vendorMetrics: 1,
+            }).lean(),
+        productAdsSchema.aggregate([
+            { $match: productAdsMatch },
+            { $group: { _id: `$${adsGroupField}`, totalSales: { $sum: "$orders" } } },
+        ]),
+        needsListings
+            ? productListingSchema.find(listingFilter, { asin: 1, sku: 1, itemName: 1, imageURL: 1 }).lean()
+            : Promise.resolve([]),
+    ]);
+
+    const salesByKey = new Map();
+    for (const s of salesAgg) {
+        if (s._id != null) salesByKey.set(s._id, s.totalSales || 0);
+    }
+
+    const listingByAsin = new Map();
+    const listingBySku = new Map();
+    for (const l of listingDocs) {
+        if (l.asin && !listingByAsin.has(l.asin)) listingByAsin.set(l.asin, l);
+        if (l.sku && !listingBySku.has(l.sku)) listingBySku.set(l.sku, l);
+    }
+
+    const searchRegex = searchName && String(searchName).trim()
+        ? new RegExp(escapeInventoryRegex(String(searchName).trim()), "i")
+        : null;
+
+    const enriched = [];
+    for (const doc of inventoryDocs) {
+        const salesKey = isVendor ? doc.asin : doc.sku;
+        const totalSales = (salesKey && salesByKey.get(salesKey)) || 0;
+        const salesPerDay = totalSales > 0 ? Math.ceil(totalSales / totalDays) : 0;
+        const totalStockNum = Number(doc.totalStock) || 0;
+        const daysLeft = salesPerDay > 0 ? Math.round(totalStockNum / salesPerDay) : 30;
+        const computedStatus = computeInventoryStatus(totalStockNum, daysLeft);
+
+        if (status === "DEAD_INVENTORY") {
+            if (doc.deadInventoryStatus !== "DEAD") continue;
+        } else if (status && computedStatus !== status) {
+            continue;
+        }
+
+        const listing = (doc.asin && listingByAsin.get(doc.asin)) || (doc.sku && listingBySku.get(doc.sku)) || null;
+        const title = listing?.itemName || doc.name;
+        const image = listing?.imageURL;
+
+        if (searchRegex) {
+            const matched =
+                (doc.sku && searchRegex.test(doc.sku)) ||
+                (doc.asin && searchRegex.test(doc.asin)) ||
+                (title && searchRegex.test(title));
+            if (!matched) continue;
+        }
+
+        let resolvedVendorMetrics = doc.vendorMetrics || null;
+        if (usePeriodSnapshot && !resolvedVendorMetrics && doc.inventoryDetails) {
+            const it = doc.inventoryDetails;
+            resolvedVendorMetrics = {
+                sellableOnHandUnits: Number(it.sellableOnHandInventoryUnits ?? doc.currentStock ?? 0),
+                netReceivedUnits: Number(it.netReceivedInventoryUnits ?? doc.netReceived ?? 0),
+                netReceivedCost: Number(it.netReceivedInventoryCost?.amount ?? 0),
+                sellableOnHandCost: Number(it.sellableOnHandInventoryCost?.amount ?? 0),
+                unsellableOnHandCost: Number(it.unsellableOnHandInventoryCost?.amount ?? 0),
+                currencyCode: it.netReceivedInventoryCost?.currencyCode || it.sellableOnHandInventoryCost?.currencyCode || it.aged90PlusDaysSellableInventoryCost?.currencyCode || "INR",
+                aged90PlusDaysUnits: Number(it.aged90PlusDaysSellableInventoryUnits ?? doc.aged90PlusDaysUnits ?? 0),
+                aged90PlusDaysCost: Number(it.aged90PlusDaysSellableInventoryCost?.amount ?? 0),
+                unfilledCustomerOrders: Number(it.unfilledCustomerOrderedUnits ?? doc.unfilledCustomerOrders ?? 0),
+                unhealthyUnits: Number(it.unhealthyInventoryUnits ?? 0),
+                vendorConfirmationRate: it.vendorConfirmationRate ?? null,
+                receiveFillRate: it.receiveFillRate ?? null,
+                averageVendorLeadTimeDays: it.averageVendorLeadTimeDays ?? null,
+                sourceableProductOutOfStockRate: it.sourceableProductOutOfStockRate ?? null,
+                procurableProductOutOfStockRate: it.procurableProductOutOfStockRate ?? null,
+                sellThroughRate: it.sellThroughRate ?? null,
+                reportDate: doc.reportDate,
+            };
+        }
+
+        enriched.push({
+            sku: doc.sku,
+            asin: doc.asin,
+            fulfillmentType: doc.fulfillmentType,
+            status: computedStatus,
+            currentStock: doc.currentStock,
+            inboundStock: doc.inboundStock,
+            reservedStock: doc.reservedStock,
+            totalStock: doc.totalStock,
+            salesPerDay: Math.round(salesPerDay * 100) / 100,
+            daysLeft,
+            title,
+            image,
+            agingBucket: computeAgingBucket(daysLeft),
+            deadInventoryStatus: doc.deadInventoryStatus,
+            suggestion: doc.suggestion,
+            ...(isVendor ? { vendorMetrics: resolvedVendorMetrics } : {}),
+        });
+    }
+
+    return enriched;
 };
 
-exports.getInventoryList = async (req, res) => {
-    try {
+const summarizeInventoryCards = (rows, filterFulfillmentType, includeDeadCount = true) => {
+    const globalStats = {
+        totalSKUs: 0,
+        fbaStock: 0,
+        fbmStock: 0,
+        totalFBASkus: 0,
+        totalFBMSkus: 0,
+        vendorStock: 0,
+        dfStock: 0,
+        totalVendorSkus: 0,
+        totalDfSkus: 0,
+    };
+    const filteredStats = {
+        alertCount: 0,
+        outOfStockCount: 0,
+        lowStockCount: 0,
+        mediumStockCount: 0,
+        healthyCount: 0,
+        ...(includeDeadCount ? { deadInventoryCount: 0 } : {}),
+    };
 
-        let {
+    for (const r of rows) {
+        globalStats.totalSKUs += 1;
+        const currentStock = Number(r.currentStock) || 0;
+        if (r.fulfillmentType === "FBA") {
+            globalStats.fbaStock += currentStock;
+            globalStats.totalFBASkus += 1;
+        } else if (r.fulfillmentType === "FBM") {
+            globalStats.fbmStock += currentStock;
+            globalStats.totalFBMSkus += 1;
+        } else if (r.fulfillmentType === "VENDOR") {
+            globalStats.vendorStock += currentStock;
+            globalStats.totalVendorSkus += 1;
+        } else if (r.fulfillmentType === "DIRECT_FULFILLMENT") {
+            globalStats.dfStock += currentStock;
+            globalStats.totalDfSkus += 1;
+        }
+
+        if (filterFulfillmentType && r.fulfillmentType !== filterFulfillmentType) continue;
+
+        if (r.status === "OUT_OF_STOCK") {
+            filteredStats.outOfStockCount += 1;
+            filteredStats.alertCount += 1;
+        } else if (r.status === "LOW") {
+            filteredStats.lowStockCount += 1;
+            filteredStats.alertCount += 1;
+        } else if (r.status === "MEDIUM") {
+            filteredStats.mediumStockCount += 1;
+            filteredStats.alertCount += 1;
+        } else if (r.status === "HEALTHY") {
+            filteredStats.healthyCount += 1;
+        }
+
+        if (includeDeadCount && r.deadInventoryStatus === "DEAD") {
+            filteredStats.deadInventoryCount += 1;
+        }
+    }
+
+    return { ...globalStats, ...filteredStats };
+};
+
+const buildInventoryChartData = (rows) => {
+    const byType = new Map();
+    for (const r of rows) {
+        const key = r.fulfillmentType ?? null;
+        let bucket = byType.get(key);
+        if (!bucket) {
+            bucket = {
+                fulfillmentType: key,
+                currentStock: 0,
+                inboundStock: 0,
+                reservedStock: 0,
+                totalStock: 0,
+                daysLeftSum: 0,
+                skuCount: 0,
+            };
+            byType.set(key, bucket);
+        }
+        bucket.currentStock += Number(r.currentStock) || 0;
+        bucket.inboundStock += Number(r.inboundStock) || 0;
+        bucket.reservedStock += Number(r.reservedStock) || 0;
+        bucket.totalStock += Number(r.totalStock) || 0;
+        bucket.daysLeftSum += Number(r.daysLeft) || 0;
+        bucket.skuCount += 1;
+    }
+
+    return Array.from(byType.values())
+        .map((b) => ({
+            fulfillmentType: b.fulfillmentType,
+            currentStock: b.currentStock,
+            inboundStock: b.inboundStock,
+            reservedStock: b.reservedStock,
+            totalStock: b.totalStock,
+            avgDaysLeft: b.skuCount > 0 ? Math.round((b.daysLeftSum / b.skuCount) * 10) / 10 : 0,
+            skuCount: b.skuCount,
+        }))
+        .sort((a, b) => compareInventoryValues(a.fulfillmentType, b.fulfillmentType, true));
+};
+
+const sortAndPaginateInventory = (rows, { pageNo = 1, perPage = 10, fieldName, sortType, defaultSortField = "title", defaultAsc = true }) => {
+    const sortField = sortType && fieldName ? fieldName : defaultSortField;
+    const asc = sortType ? sortType === "ASC" : defaultAsc;
+    const sorted = [...rows].sort((a, b) => compareInventoryValues(a[sortField], b[sortField], asc));
+    const page = Math.max(Number(pageNo) || 1, 1);
+    const limitPerPage = Math.max(Number(perPage) || 10, 1);
+    const start = (page - 1) * limitPerPage;
+    return {
+        totalRecords: sorted.length,
+        data: sorted.slice(start, start + limitPerPage),
+        currentPageNo: page,
+        totalPages: Math.ceil(sorted.length / limitPerPage),
+    };
+};
+
+exports.resolveVendorInventoryContext = resolveVendorInventoryContext;
+
+exports.getInventoryList = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getInventoryList(req, res);
+    try {
+        const {
+            profileId,
             pageNo = 1,
             perPage = 10,
             fieldName,
             sortType,
+            searchName,
+            status,
+            reportPeriod,
+            periodDate,
         } = req.body;
 
-        const basePipeline = buildInventoryBasePipeline(req);
+        const vendorCtx = await resolveVendorInventoryContext(req?.config?.configId, profileId);
+        const activePeriod = vendorCtx.isVendor && ["WEEK", "MONTH", "YEAR"].includes(String(reportPeriod || "").toUpperCase())
+            ? String(reportPeriod).toUpperCase()
+            : "DAY";
+        const periodWin = vendorCtx.isVendor
+            ? resolveVendorPeriodWindow(activePeriod, periodDate || null, vendorCtx.profile?.timezone)
+            : null;
 
-        const pipeline = [
-            ...basePipeline,
-            {
-                $project: {
-                    _id: 0,
-                    sku: 1,
-                    asin: 1,
-                    fulfillmentType: 1,
-                    status: 1,
-                    currentStock: 1,
-                    inboundStock: 1,
-                    reservedStock: 1,
-                    totalStock: 1,
-                    salesPerDay: { $round: ["$salesPerDay", 2] },
-                    daysLeft: 1,
-                    title: "$productData.title",
-                    image: "$productData.imageUrl",
-                    // Aging Tracker fields
-                    agingBucket: 1,
-                    deadInventoryStatus: 1,
-                    suggestion: 1,
+        let mfgSyncInProgress = false;
+        if (vendorCtx.isVendor && vendorCtx.activeVendorCfg && !searchName && !status) {
+            const configId = req?.config?.configId || vendorCtx.profile?.configId;
+            const configObjectId = configId && mongoose.Types.ObjectId.isValid(configId)
+                ? new mongoose.Types.ObjectId(configId)
+                : configId;
+            const existingCount = activePeriod === "DAY"
+                ? await inventorySchema.countDocuments({
+                    ...(configObjectId ? { configId: configObjectId } : {}),
+                    profileId: Number(profileId),
+                    accountType: "VENDOR",
+                    ...(vendorCtx.vendorId ? { vendorId: vendorCtx.vendorId } : {}),
+                })
+                : await vendorInventorySchema.countDocuments({
+                    ...(configObjectId ? { configId: configObjectId } : {}),
+                    profileId: Number(profileId),
+                    vendorId: vendorCtx.vendorId || "",
+                    reportPeriod: activePeriod,
+                    reportDate: periodWin.date,
+                });
+            if (existingCount === 0) {
+                const inFlight = isVendorInventorySyncInFlight(vendorCtx.profile.configId, vendorCtx.profile.profileId, vendorCtx.vendorId, activePeriod, periodWin.date);
+                let recentFatal = null;
+                if (!inFlight && activePeriod !== "DAY") {
+                    const cooldownCutoff = new Date(Date.now() - 30 * 60 * 1000);
+                    recentFatal = await reportsSchema.findOne({
+                        ...(configObjectId ? { configId: configObjectId } : {}),
+                        profileId: Number(profileId),
+                        adProduct: vendorCtx.vendorId || "VENDOR_INVENTORY",
+                        reportTypeId: `VENDOR_INVENTORY_${activePeriod}`,
+                        startDate: periodWin.date,
+                        status: "FATAL",
+                        updatedAt: { $gte: cooldownCutoff },
+                    }).lean();
                 }
-            },
-            ...(sortType
-                ? [{ $sort: { [fieldName]: sortType === "ASC" ? 1 : -1 } }]
-                : [{ $sort: { title: 1 } }]
-            ),
-            {
-                $facet: {
-                    metadata: [{ $count: "total" }],
-                    data: [{ $skip: (pageNo - 1) * perPage }, { $limit: perPage }]
+
+                if (recentFatal) {
+                    return res.status(200).send({
+                        isSuccess: true,
+                        accountType: "VENDOR",
+                        reportPeriod: activePeriod,
+                        periodDate: periodWin.date,
+                        syncInProgress: false,
+                        reportUnavailable: true,
+                        data: [],
+                        currentPageNo: pageNo,
+                        totalRecords: 0,
+                        totalPages: 0,
+                    });
+                }
+
+                if (!inFlight) {
+                    getVendorAccessToken(vendorCtx.profile.configId, vendorCtx.profile.profileId)
+                        .then((tokenCfg) => {
+                            if (tokenCfg?.vendorAccessToken) {
+                                return syncVendorInventory(vendorCtx.profile, tokenCfg, periodWin.date, { reportPeriod: activePeriod });
+                            }
+                        })
+                        .catch((err) => {
+                            write_logs({ message: `[getInventoryList Background Vendor Sync Error] ${err?.message || err}`, log_type: "warn" });
+                        });
+                }
+                    return res.status(200).send({
+                        isSuccess: true,
+                        accountType: "VENDOR",
+                        reportPeriod: activePeriod,
+                        periodDate: periodWin.date,
+                        syncInProgress: true,
+                        data: [],
+                        currentPageNo: pageNo,
+                        totalRecords: 0,
+                        totalPages: 0,
+                    });
+                }
+
+            // If SOURCING already saved rows but MANUFACTURING (*_MFG) is still IN_QUEUE/IN_PROGRESS,
+            // keep polling it in the background so OOS % merges automatically once Amazon finishes.
+            const pendingMfgType = activePeriod === "DAY" ? "VENDOR_INVENTORY_MFG" : `VENDOR_INVENTORY_${activePeriod}_MFG`;
+            const pendingMfgReport = await reportsSchema.findOne({
+                ...(configObjectId ? { configId: configObjectId } : {}),
+                profileId: Number(profileId),
+                adProduct: vendorCtx.vendorId || "VENDOR_INVENTORY",
+                reportTypeId: pendingMfgType,
+                startDate: periodWin.date,
+                status: { $in: ["IN_QUEUE", "IN_PROGRESS"] },
+            }).lean();
+
+            if (pendingMfgReport) {
+                mfgSyncInProgress = true;
+                const inFlight = isVendorInventorySyncInFlight(vendorCtx.profile.configId, vendorCtx.profile.profileId, vendorCtx.vendorId, activePeriod, periodWin.date);
+                if (!inFlight) {
+                    getVendorAccessToken(vendorCtx.profile.configId, vendorCtx.profile.profileId)
+                        .then((tokenCfg) => {
+                            if (tokenCfg?.vendorAccessToken) {
+                                return syncVendorInventory(vendorCtx.profile, tokenCfg, periodWin.date, { reportPeriod: activePeriod });
+                            }
+                        })
+                        .catch((err) => {
+                            write_logs({ message: `[getInventoryList Background MFG Merge Error] ${err?.message || err}`, log_type: "warn" });
+                        });
                 }
             }
-        ];
+        }
 
-        const result = await inventorySchema.aggregate(pipeline);
-
-        const totalRecords = result[0].metadata[0]?.total || 0;
-        const inventoryList = result[0].data;
+        const rows = await fetchEnrichedInventoryRows(req, { includeProductData: true, applyFulfillmentFilter: true, vendorCtx });
+        const paged = sortAndPaginateInventory(rows, { pageNo, perPage, fieldName, sortType, defaultSortField: "title", defaultAsc: true });
 
         return res.status(200).send({
             isSuccess: true,
-            data: inventoryList,
-            currentPageNo: pageNo,
-            totalRecords,
-            totalPages: Math.ceil(totalRecords / perPage),
+            accountType: vendorCtx.isVendor ? "VENDOR" : "SELLER",
+            reportPeriod: activePeriod,
+            periodDate: periodWin?.date || null,
+            syncInProgress: mfgSyncInProgress || (vendorCtx.isVendor && isVendorInventorySyncInFlight(req?.config?.configId, profileId, vendorCtx.vendorId, activePeriod, periodWin?.date || "")),
+            data: paged.data,
+            currentPageNo: paged.currentPageNo,
+            totalRecords: paged.totalRecords,
+            totalPages: paged.totalPages,
         });
     } catch (e) {
         write_logs({ message: `[getInventoryList Error] ${e?.message || e} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
@@ -856,77 +2256,17 @@ exports.getInventoryList = async (req, res) => {
 };
 
 exports.getInventoryCards = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getInventoryCards(req, res);
 
     try {
-
         const originalFulfillmentType = req.body.fulfillmentType;
-        req.body.fulfillmentType = undefined;
-        const basePipeline = buildInventoryBasePipeline(req);
-        req.body.fulfillmentType = originalFulfillmentType;
-
-        const pipeline = [
-            ...basePipeline,
-            {
-                $facet: {
-                    globalStats: [
-                        {
-                            $group: {
-                                _id: null,
-                                totalSKUs: { $sum: 1 },
-                                fbaStock: { $sum: { $cond: [{ $eq: ["$fulfillmentType", "FBA"] }, "$currentStock", 0] } },
-                                fbmStock: { $sum: { $cond: [{ $eq: ["$fulfillmentType", "FBM"] }, "$currentStock", 0] } },
-                                totalFBASkus: { $sum: { $cond: [{ $eq: ["$fulfillmentType", "FBA"] }, 1, 0] } },
-                                totalFBMSkus: { $sum: { $cond: [{ $eq: ["$fulfillmentType", "FBM"] }, 1, 0] } },
-                            }
-                        }
-                    ],
-                    filteredStats: [
-                        ...(originalFulfillmentType ? [{ $match: { fulfillmentType: originalFulfillmentType } }] : []),
-                        {
-                            $group: {
-                                _id: null,
-                                alertCount: {
-                                    $sum: {
-                                        $cond: [
-                                            { $in: ["$status", ["OUT_OF_STOCK", "LOW", "MEDIUM"]] },
-                                            1, 0
-                                        ]
-                                    }
-                                },
-                                outOfStockCount: { $sum: { $cond: [{ $eq: ["$status", "OUT_OF_STOCK"] }, 1, 0] } },
-                                lowStockCount: { $sum: { $cond: [{ $eq: ["$status", "LOW"] }, 1, 0] } },
-                                mediumStockCount: { $sum: { $cond: [{ $eq: ["$status", "MEDIUM"] }, 1, 0] } },
-                                healthyCount: { $sum: { $cond: [{ $eq: ["$status", "HEALTHY"] }, 1, 0] } },
-                                deadInventoryCount: { $sum: { $cond: [{ $eq: ["$deadInventoryStatus", "DEAD"] }, 1, 0] } },
-                            }
-                        }
-                    ]
-                }
-            }
-        ];
-
-        const result = await inventorySchema.aggregate(pipeline);
-        const globalData = result[0]?.globalStats[0] || {};
-        const filteredData = result[0]?.filteredStats[0] || {};
+        const rows = await fetchEnrichedInventoryRows(req, { includeProductData: false, applyFulfillmentFilter: false });
+        const summaryData = summarizeInventoryCards(rows, originalFulfillmentType, true);
 
         return res.status(200).send({
             isSuccess: true,
-            summaryData: {
-                totalSKUs: globalData.totalSKUs ?? 0,
-                fbaStock: globalData.fbaStock ?? 0,
-                fbmStock: globalData.fbmStock ?? 0,
-                totalFBASkus: globalData.totalFBASkus ?? 0,
-                totalFBMSkus: globalData.totalFBMSkus ?? 0,
-                alertCount: filteredData.alertCount ?? 0,
-                outOfStockCount: filteredData.outOfStockCount ?? 0,
-                lowStockCount: filteredData.lowStockCount ?? 0,
-                mediumStockCount: filteredData.mediumStockCount ?? 0,
-                healthyCount: filteredData.healthyCount ?? 0,
-                deadInventoryCount: filteredData.deadInventoryCount ?? 0,
-            },
+            summaryData,
         });
-
-
     } catch (e) {
         write_logs({ message: `[getInventoryCards Error] ${e?.message || e} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
         res.send(e);
@@ -934,70 +2274,313 @@ exports.getInventoryCards = async (req, res) => {
 };
 
 exports.getInventoryGraph = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getInventoryGraph(req, res);
 
     try {
-
-        const basePipeline = buildInventoryBasePipeline(req);
-
-        const pipeline = [
-            ...basePipeline,
-            {
-                $group: {
-                    _id: "$fulfillmentType",
-                    currentStock: { $sum: "$currentStock" },
-                    inboundStock: { $sum: "$inboundStock" },
-                    reservedStock: { $sum: "$reservedStock" },
-                    totalStock: { $sum: "$totalStock" },
-                    avgDaysLeft: { $avg: "$daysLeft" },
-                    skuCount: { $sum: 1 },
-                }
-            },
-            {
-                $project: {
-                    _id: 0,
-                    fulfillmentType: "$_id",
-                    currentStock: 1,
-                    inboundStock: 1,
-                    reservedStock: 1,
-                    totalStock: 1,
-                    avgDaysLeft: { $round: ["$avgDaysLeft", 1] },
-                    skuCount: 1,
-                }
-            },
-            { $sort: { fulfillmentType: 1 } }
-        ];
-
-        const result = await inventorySchema.aggregate(pipeline);
-        const chartData = result || [];
+        const rows = await fetchEnrichedInventoryRows(req, { includeProductData: false, applyFulfillmentFilter: true });
+        const chartData = buildInventoryChartData(rows);
 
         return res.status(200).send({
             isSuccess: true,
             chartData,
         });
-
     } catch (e) {
         write_logs({ message: `[getInventoryGraph Error] ${e?.message || e} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
         res.send(e);
     }
 };
 
+/* ════════════════════════════════════════════════════════════════════════════
+   WAREHOUSE INVENTORY
+   Seller: Amazon fulfillment-center ledger breakdown (seller path unchanged).
+   Vendor: Amazon does not expose per-FC stock, so the same endpoints return the
+   per-ASIN Vendor warehouse stock stored in vendorInventory (sellable on hand,
+   open PO inbound, unsellable on hand, net received, aged 90+, unfilled orders).
+════════════════════════════════════════════════════════════════════════════ */
+
+const WAREHOUSE_VENDOR_ONLY_MESSAGE = "Warehouse inventory data is available for Vendor accounts only.";
+
+const buildVendorWarehouseRow = (row) => {
+    const vm = row?.vendorMetrics || {};
+    const fulfillmentType = row?.fulfillmentType || "VENDOR";
+    return {
+        asin: row?.asin || null,
+        sku: row?.sku || null,
+        fnsku: null,
+        title: row?.title || null,
+        image: row?.image || null,
+        fulfillmentType,
+        warehouse: fulfillmentType === "DIRECT_FULFILLMENT" ? "Direct Fulfillment" : "Amazon Vendor Central",
+        // Vendor Central "Sellable on hand" is the report field. Fall back to the
+        // stored stock for rows synced before that field was kept.
+        sellableOnHand: Number(vm.sellableOnHandUnits ?? row?.currentStock) || 0,
+        openPOInbound: Number(row?.inboundStock) || 0,
+        unsellableOnHand: Number(row?.reservedStock) || 0,
+        netReceived: Number(vm.netReceivedUnits) || 0,
+        aged90Plus: Number(vm.aged90PlusDaysUnits) || 0,
+        unfilledOrders: Number(vm.unfilledCustomerOrders) || 0,
+        totalStock: Number(row?.totalStock) || 0,
+        sellableOnHandCost: Number(vm.sellableOnHandCost) || 0,
+        unsellableOnHandCost: Number(vm.unsellableOnHandCost) || 0,
+        netReceivedCost: Number(vm.netReceivedCost) || 0,
+        aged90PlusCost: Number(vm.aged90PlusDaysCost) || 0,
+        currencyCode: vm.currencyCode || "INR",
+        status: row?.status || null,
+        salesPerDay: Number(row?.salesPerDay) || 0,
+        daysLeft: Number(row?.daysLeft) || 0,
+        reportDate: vm.reportDate || null,
+    };
+};
+
+exports.getWarehouseInventorySummary = async (req, res) => {
+    try {
+        const { profileId, fulfillmentType } = req.body || {};
+        if (!profileId) {
+            return res.status(200).send({ isSuccess: false, message: "Profile id required!" });
+        }
+
+        const vendorCtx = await resolveVendorInventoryContext(req?.config?.configId, profileId);
+        if (!vendorCtx.isVendor) {
+            return res.status(200).send({
+                isSuccess: false,
+                accountType: "SELLER",
+                message: WAREHOUSE_VENDOR_ONLY_MESSAGE,
+                data: [],
+            });
+        }
+
+        const activePeriod = ["WEEK", "MONTH", "YEAR"].includes(String(req.body?.reportPeriod || "").toUpperCase())
+            ? String(req.body.reportPeriod).toUpperCase()
+            : "DAY";
+
+        const configObjectId = req?.config?.configId && mongoose.Types.ObjectId.isValid(req.config.configId)
+            ? new mongoose.Types.ObjectId(req.config.configId)
+            : req?.config?.configId;
+
+        const baseFilter = {
+            ...(configObjectId ? { configId: configObjectId } : {}),
+            profileId: Number(profileId),
+            ...(vendorCtx.vendorId ? { vendorId: vendorCtx.vendorId } : {}),
+            ...(Array.isArray(vendorCtx.allowedAsins) && vendorCtx.allowedAsins.length > 0
+                ? { asin: { $in: vendorCtx.allowedAsins } }
+                : {}),
+            ...(fulfillmentType ? { fulfillmentType } : {}),
+        };
+
+        const periodWin = activePeriod === "DAY"
+            ? null
+            : resolveVendorPeriodWindow(activePeriod, req.body?.periodDate || null, vendorCtx.profile?.timezone);
+
+        if (vendorCtx.activeVendorCfg) {
+            const existingCount = await vendorInventorySchema.countDocuments({
+                ...baseFilter,
+                reportPeriod: activePeriod,
+                ...(periodWin ? { reportDate: periodWin.date } : {}),
+            });
+
+            if (existingCount === 0) {
+                const inFlight = isVendorInventorySyncInFlight(
+                    vendorCtx.profile.configId,
+                    vendorCtx.profile.profileId,
+                    vendorCtx.vendorId || "",
+                    activePeriod,
+                    periodWin?.date || ""
+                );
+                if (!inFlight) {
+                    try {
+                        const tokenCfg = await getVendorAccessToken(vendorCtx.profile.configId, vendorCtx.profile.profileId);
+                        if (!tokenCfg?.vendorAccessToken) {
+                            return res.status(200).send({
+                                isSuccess: false,
+                                accountType: "VENDOR",
+                                reportPeriod: activePeriod,
+                                syncInProgress: false,
+                                data: [],
+                                message: "Vendor account not connected or token inactive.",
+                            });
+                        }
+
+                        syncVendorInventory(vendorCtx.profile, tokenCfg, periodWin?.date || null, { reportPeriod: activePeriod })
+                            .then((result) => {
+                                if (!result?.isSuccess) {
+                                    write_logs({
+                                        message: `[getWarehouseInventorySummary Auto Sync Error] ${result?.message || "Vendor inventory sync failed"}`,
+                                        log_type: "warn",
+                                    });
+                                }
+                            })
+                            .catch((err) => {
+                                write_logs({ message: `[getWarehouseInventorySummary Auto Sync Error] ${err?.message || err}`, log_type: "warn" });
+                            });
+                    } catch (err) {
+                        write_logs({ message: `[getWarehouseInventorySummary Auto Sync Error] ${err?.message || err}`, log_type: "warn" });
+                        return res.status(200).send({
+                            isSuccess: false,
+                            accountType: "VENDOR",
+                            reportPeriod: activePeriod,
+                            syncInProgress: false,
+                            data: [],
+                            message: "Unable to start Vendor inventory sync.",
+                        });
+                    }
+                }
+
+                return res.status(200).send({
+                    isSuccess: true,
+                    accountType: "VENDOR",
+                    reportPeriod: activePeriod,
+                    syncInProgress: true,
+                    data: [],
+                });
+            }
+        }
+
+        let periodFilter = {};
+        if (activePeriod !== "DAY") {
+            periodFilter = { reportPeriod: activePeriod, reportDate: periodWin.date };
+        } else {
+            const latest = await vendorInventorySchema
+                .findOne({ ...baseFilter, reportPeriod: "DAY" })
+                .sort({ reportDate: -1 })
+                .lean();
+            periodFilter = latest
+                ? { reportPeriod: "DAY", reportDate: latest.reportDate }
+                : { reportPeriod: "DAY" };
+        }
+
+        const docs = await vendorInventorySchema.find({ ...baseFilter, ...periodFilter }).lean();
+
+        const listingFilter = {
+            ...(configObjectId ? { configId: configObjectId } : {}),
+            profileId: Number(profileId),
+            accountType: "VENDOR",
+            ...(vendorCtx.vendorId ? { vendorId: vendorCtx.vendorId } : {}),
+        };
+        const listings = await productListingSchema.find(listingFilter, { asin: 1, sku: 1, itemName: 1, imageURL: 1 }).lean();
+        const byAsin = new Map();
+        const bySku = new Map();
+        for (const l of listings) {
+            if (l.asin && !byAsin.has(l.asin)) byAsin.set(l.asin, l);
+            if (l.sku && !bySku.has(l.sku)) bySku.set(l.sku, l);
+        }
+
+        const data = docs.map((d) => {
+            const it = d.inventoryDetails || {};
+            const listing = (d.asin && byAsin.get(d.asin)) || (d.sku && bySku.get(d.sku)) || null;
+            const fulfillmentType = d.fulfillmentType || "VENDOR";
+            const sellable = Number(it.sellableOnHandInventoryUnits ?? d.currentStock ?? 0);
+            const openPO = Number(it.openPurchaseOrderUnits ?? d.inboundStock ?? 0);
+            const unsellable = Number(it.unsellableOnHandInventoryUnits ?? d.reservedStock ?? 0);
+            const netReceived = Number(it.netReceivedInventoryUnits ?? d.netReceived ?? 0);
+            const aged = Number(it.aged90PlusDaysSellableInventoryUnits ?? d.aged90PlusDaysUnits ?? 0);
+            const unfilled = Number(it.unfilledCustomerOrderedUnits ?? d.unfilledCustomerOrders ?? 0);
+            return {
+                asin: d.asin,
+                sku: d.sku,
+                fnsku: null,
+                title: listing?.itemName || d.name,
+                image: listing?.imageURL || null,
+                fulfillmentType,
+                warehouse: fulfillmentType === "DIRECT_FULFILLMENT" ? "Direct Fulfillment" : "Amazon Vendor Central",
+                sellableOnHand: sellable,
+                openPOInbound: openPO,
+                unsellableOnHand: unsellable,
+                netReceived,
+                aged90Plus: aged,
+                unfilledOrders: unfilled,
+                totalStock: sellable + openPO - unsellable,
+                sellableOnHandCost: Number(it.sellableOnHandInventoryCost?.amount ?? 0),
+                unsellableOnHandCost: Number(it.unsellableOnHandInventoryCost?.amount ?? 0),
+                netReceivedCost: Number(it.netReceivedInventoryCost?.amount ?? 0),
+                aged90PlusCost: Number(it.aged90PlusDaysSellableInventoryCost?.amount ?? 0),
+                currencyCode: it.netReceivedInventoryCost?.currencyCode || it.sellableOnHandInventoryCost?.currencyCode || it.aged90PlusDaysSellableInventoryCost?.currencyCode || "INR",
+                status: d.status,
+                reportDate: d.reportDate,
+            };
+        }).sort((a, b) => String(a.title || a.asin || "").localeCompare(String(b.title || b.asin || "")));
+
+        return res.status(200).send({
+            isSuccess: true,
+            accountType: "VENDOR",
+            reportPeriod: activePeriod,
+            periodDate: periodFilter.reportDate || null,
+            data,
+        });
+    } catch (e) {
+        write_logs({ message: `[getWarehouseInventorySummary Error] ${e?.message || e} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+        return res.status(200).send({ isSuccess: false, message: e?.message || "Something went wrong!" });
+    }
+};
+
+exports.getWarehouseInventoryLedger = async (req, res) => {
+    try {
+        const { profileId, asin, sku } = req.body || {};
+        if (!profileId) {
+            return res.status(200).send({ isSuccess: false, message: "Profile id required!" });
+        }
+
+        const vendorCtx = await resolveVendorInventoryContext(req?.config?.configId, profileId);
+        if (!vendorCtx.isVendor) {
+            return res.status(200).send({
+                isSuccess: false,
+                accountType: "SELLER",
+                message: WAREHOUSE_VENDOR_ONLY_MESSAGE,
+                data: [],
+            });
+        }
+        if (!asin && !sku) {
+            return res.status(200).send({ isSuccess: false, message: "ASIN or SKU required!" });
+        }
+
+        const configObjectId = req?.config?.configId && mongoose.Types.ObjectId.isValid(req.config.configId)
+            ? new mongoose.Types.ObjectId(req.config.configId)
+            : req?.config?.configId;
+
+        const docs = await vendorInventorySchema.find({
+            ...(configObjectId ? { configId: configObjectId } : {}),
+            profileId: Number(profileId),
+            ...(vendorCtx.vendorId ? { vendorId: vendorCtx.vendorId } : {}),
+            ...(asin ? { asin } : {}),
+            ...(!asin && sku ? { sku } : {}),
+        })
+            .sort({ reportDate: 1 })
+            .limit(400)
+            .lean();
+
+        // Prefer the daily series; fall back to whatever periods exist.
+        const dailyDocs = docs.filter((d) => d.reportPeriod === "DAY");
+        const series = dailyDocs.length > 0 ? dailyDocs : docs;
+
+        const data = series.map((d) => ({
+            date: d.reportDate || null,
+            reportPeriod: d.reportPeriod || "DAY",
+            sellableOnHand: Number(d.currentStock) || 0,
+            openPOInbound: Number(d.inboundStock) || 0,
+            unsellableOnHand: Number(d.reservedStock) || 0,
+            netReceived: Number(d.netReceived) || 0,
+            aged90Plus: Number(d.aged90PlusDaysUnits) || 0,
+            unfilledOrders: Number(d.unfilledCustomerOrders) || 0,
+            totalStock: Number(d.totalStock) || 0,
+            status: d.status || null,
+        }));
+
+        return res.status(200).send({ isSuccess: true, accountType: "VENDOR", data });
+    } catch (e) {
+        write_logs({ message: `[getWarehouseInventoryLedger Error] ${e?.message || e} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+        return res.status(200).send({ isSuccess: false, message: e?.message || "Something went wrong!" });
+    }
+};
+
 exports.listInventory = async (req, res) => {
-    const configId = req?.config?.configId;
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").listInventory(req, res);
 
     try {
-        let {
+        const {
             profileId,
             pageNo = 1,
             perPage = 10,
-            fulfillmentType,
-            status,
-            searchName,
             fieldName,
-            fieldOperator,
-            fieldValue,
             sortType,
-            fromDate,
-            toDate
         } = req.body;
 
         if (!profileId) {
@@ -1007,200 +2590,18 @@ exports.listInventory = async (req, res) => {
             });
         }
 
-        toDate = toDate || moment().format("YYYY-MM-DD");
-        fromDate = fromDate || moment().subtract(7, "days").format("YYYY-MM-DD");
-
-        const totalDays = Math.max(moment(toDate).diff(moment(fromDate), "days"), 1);
-
-        const filter = {
-            configId,
-            profileId: Number(profileId),
-            ...(fulfillmentType && { fulfillmentType }),
-        };
-
-        let extraMatchStage = null;
-        if (fieldName && fieldOperator && fieldValue !== undefined) {
-            extraMatchStage = buildFieldFilter(fieldName, fieldOperator, fieldValue);
-        }
-
-        // ── Shared base pipeline (reused across all 3 aggregations) ───────────
-        const basePipeline = [
-            { $match: filter },
-            ...(extraMatchStage ? [{ $match: extraMatchStage }] : []),
-            {
-                $lookup: {
-                    from: "product_ads",
-                    localField: "sku",
-                    foreignField: "sku",
-                    pipeline: [
-                        { $match: { profileId: Number(profileId), reportDate: { $gte: fromDate, $lte: toDate } } },
-                        { $group: { _id: null, totalSales: { $sum: "$orders" } } }
-                    ],
-                    as: "salesData"
-                }
-            },
-            { $unwind: { path: "$salesData", preserveNullAndEmptyArrays: true } },
-            { $addFields: { salesPerDay: { $cond: [{ $gt: ["$salesData.totalSales", 0] }, { $ceil: { $divide: ["$salesData.totalSales", totalDays] } }, 0] } } },
-            { $addFields: { daysLeft: { $cond: [{ $gt: ["$salesPerDay", 0] }, { $round: [{ $divide: ["$totalStock", "$salesPerDay"] }, 0] }, 30] } } },
-            {
-                $addFields: {
-                    status: {
-                        $switch: {
-                            branches: [
-                                { case: { $lte: ["$totalStock", 0] }, then: "OUT_OF_STOCK" },
-                                { case: { $and: [{ $gt: ["$daysLeft", 0] }, { $lte: ["$daysLeft", 5] }] }, then: "LOW" },
-                                { case: { $and: [{ $gt: ["$daysLeft", 5] }, { $lte: ["$daysLeft", 15] }] }, then: "MEDIUM" }
-                            ],
-                            default: "HEALTHY"
-                        }
-                    }
-                }
-            },
-            {
-                $lookup: {
-                    from: "productlistings",
-                    let: { asin: "$asin", sku: "$sku" },
-                    pipeline: [
-                        { $match: { $expr: { $or: [{ $eq: ["$asin", "$$asin"] }, { $eq: ["$sku", "$$sku"] }] } } },
-                        { $sort: { reportDate: -1 } },
-                        { $limit: 1 },
-                        { $project: { title: "$itemName", imageUrl: "$imageURL" } }
-                    ],
-                    as: "productData"
-                }
-            },
-            { $unwind: { path: "$productData", preserveNullAndEmptyArrays: true } },
-            ...(searchName ? [{
-                $match: {
-                    $or: [
-                        { sku: { $regex: new RegExp(RegExp.escape(`${searchName}`?.trim()), "i") } },
-                        { asin: { $regex: new RegExp(RegExp.escape(`${searchName}`?.trim()), "i") } },
-                        { "productData.title": { $regex: new RegExp(RegExp.escape(`${searchName}`?.trim()), "i") } }
-                    ]
-                }
-            }] : []),
-            ...(status ? [{ $match: { status } }] : []),
-        ];
-
-        // ── 1. Main paginated list ────────────────────────────────────────────
-        const listPipeline = [
-            ...basePipeline,
-            {
-                $project: {
-                    _id: 0,
-                    sku: 1,
-                    asin: 1,
-                    fulfillmentType: 1,
-                    status: 1,
-                    currentStock: 1,
-                    inboundStock: 1,
-                    reservedStock: 1,
-                    totalStock: 1,
-                    salesPerDay: { $round: ["$salesPerDay", 2] },
-                    daysLeft: 1,
-                    title: "$productData.title",
-                    image: "$productData.imageUrl",
-                }
-            },
-            ...(sortType
-                ? [{ $sort: { [fieldName]: sortType === "ASC" ? 1 : -1 } }]
-                : [{ $sort: { title: 1 } }]
-            ),
-            {
-                $facet: {
-                    metadata: [{ $count: "total" }],
-                    data: [{ $skip: (pageNo - 1) * perPage }, { $limit: perPage }]
-                }
-            }
-        ];
-
-        // ── 2. Summary cards ─────────────────────────────────────────────────
-        const summaryPipeline = [
-            ...basePipeline,
-            {
-                $group: {
-                    _id: null,
-                    totalSKUs: { $sum: 1 },
-                    fbaStock: { $sum: { $cond: [{ $eq: ["$fulfillmentType", "FBA"] }, "$currentStock", 0] } },
-                    fbmStock: { $sum: { $cond: [{ $eq: ["$fulfillmentType", "FBM"] }, "$currentStock", 0] } },
-                    totalFBASkus: { $sum: { $cond: [{ $eq: ["$fulfillmentType", "FBA"] }, 1, 0] } },
-                    totalFBMSkus: { $sum: { $cond: [{ $eq: ["$fulfillmentType", "FBM"] }, 1, 0] } },
-                    alertCount: {
-                        $sum: {
-                            $cond: [
-                                { $in: ["$status", ["OUT_OF_STOCK", "LOW", "MEDIUM"]] },
-                                1, 0
-                            ]
-                        }
-                    },
-                    outOfStockCount: { $sum: { $cond: [{ $eq: ["$status", "OUT_OF_STOCK"] }, 1, 0] } },
-                    lowStockCount: { $sum: { $cond: [{ $eq: ["$status", "LOW"] }, 1, 0] } },
-                    mediumStockCount: { $sum: { $cond: [{ $eq: ["$status", "MEDIUM"] }, 1, 0] } },
-                    healthyCount: { $sum: { $cond: [{ $eq: ["$status", "HEALTHY"] }, 1, 0] } },
-                }
-            },
-            { $project: { _id: 0 } }
-        ];
-
-        // ── 3. Chart data ─────────────────────────────────────────────────────
-        const chartPipeline = [
-            ...basePipeline,
-            {
-                $group: {
-                    _id: "$fulfillmentType",
-                    currentStock: { $sum: "$currentStock" },
-                    inboundStock: { $sum: "$inboundStock" },
-                    reservedStock: { $sum: "$reservedStock" },
-                    totalStock: { $sum: "$totalStock" },
-                    avgDaysLeft: { $avg: "$daysLeft" },
-                    skuCount: { $sum: 1 },
-                }
-            },
-            {
-                $project: {
-                    _id: 0,
-                    fulfillmentType: "$_id",
-                    currentStock: 1,
-                    inboundStock: 1,
-                    reservedStock: 1,
-                    totalStock: 1,
-                    avgDaysLeft: { $round: ["$avgDaysLeft", 1] },
-                    skuCount: 1,
-                }
-            },
-            { $sort: { fulfillmentType: 1 } }
-        ];
-
-        // ── Run all 3 in parallel ─────────────────────────────────────────────
-        const [listResult, summaryResult, chartResult] = await Promise.all([
-            inventorySchema.aggregate(listPipeline),
-            inventorySchema.aggregate(summaryPipeline),
-            inventorySchema.aggregate(chartPipeline),
-        ]);
-
-        const totalRecords = listResult[0].metadata[0]?.total || 0;
-        const inventoryList = listResult[0].data;
-        const summaryData = summaryResult[0] || {};
-        const chartData = chartResult || [];
+        const rows = await fetchEnrichedInventoryRows(req, { includeProductData: true, applyFulfillmentFilter: true });
+        const paged = sortAndPaginateInventory(rows, { pageNo, perPage, fieldName, sortType, defaultSortField: "title", defaultAsc: true });
+        const summaryData = summarizeInventoryCards(rows, null, false);
+        const chartData = buildInventoryChartData(rows);
 
         return res.status(200).send({
             isSuccess: true,
-            data: inventoryList,
-            currentPageNo: pageNo,
-            totalRecords,
-            totalPages: Math.ceil(totalRecords / perPage),
-            summaryData: {
-                totalSKUs: summaryData.totalSKUs ?? 0,
-                fbaStock: summaryData.fbaStock ?? 0,
-                fbmStock: summaryData.fbmStock ?? 0,
-                totalFBASkus: summaryData.totalFBASkus ?? 0,
-                totalFBMSkus: summaryData.totalFBMSkus ?? 0,
-                alertCount: summaryData.alertCount ?? 0,
-                outOfStockCount: summaryData.outOfStockCount ?? 0,
-                lowStockCount: summaryData.lowStockCount ?? 0,
-                mediumStockCount: summaryData.mediumStockCount ?? 0,
-                healthyCount: summaryData.healthyCount ?? 0,
-            },
+            data: paged.data,
+            currentPageNo: paged.currentPageNo,
+            totalRecords: paged.totalRecords,
+            totalPages: paged.totalPages,
+            summaryData,
             chartData,
         });
 
@@ -1215,6 +2616,7 @@ exports.listInventory = async (req, res) => {
 };
 
 exports.getSalesDashboard = async (req, res) => {
+    if (req.user?.isMockUser || req.isMockTestingUser) return require("../services/mockTestingData.service").getSalesDashboard(req, res);
 
     const configId = req?.config?.configId;
 
@@ -1234,6 +2636,26 @@ exports.getSalesDashboard = async (req, res) => {
                 isSuccess: false,
                 message: "Profile id required!"
             });
+        }
+
+        const vendorProfile = await profilesSchema.findOne({
+            profileId: Number(profileId),
+            ...(configId ? { configId } : {}),
+            type: "vendor",
+        }).lean();
+        if (vendorProfile) {
+            const vendorData = await getVendorSalesDashboard({
+                profile: vendorProfile,
+                configId: vendorProfile.configId,
+                profileId,
+                fromDate,
+                toDate,
+                marketplaceId,
+                productTypes,
+                productName,
+                adType: req.adType || req.body?.adType,
+            });
+            return res.status(200).send({ isSuccess: true, accountType: "VENDOR", data: vendorData });
         }
 
         toDate = toDate || moment().format("YYYY-MM-DD");
@@ -1310,7 +2732,7 @@ exports.getSalesDashboard = async (req, res) => {
             salesUnitsTimeline
         ] = await Promise.all([
 
-            mainCampaignModel.aggregate([
+            aggregateCampaignsAcrossAdTypes(adType, campaignSchema, [
                 { $match: campaignsMatch(fromDate, toDate) },
                 {
                     $group: {
@@ -1351,7 +2773,7 @@ exports.getSalesDashboard = async (req, res) => {
                 }
             ]),
 
-            mainCampaignModel.aggregate([
+            aggregateCampaignsAcrossAdTypes(adType, campaignSchema, [
                 { $match: campaignsMatch(prevFrom, prevTo) },
                 {
                     $group: {
@@ -1392,7 +2814,7 @@ exports.getSalesDashboard = async (req, res) => {
                 }
             ]),
 
-            mainCampaignModel.aggregate([
+            aggregateCampaignsAcrossAdTypes(adType, campaignSchema, [
                 { $match: campaignsMatch(fromDate, toDate) },
                 {
                     $group: {
@@ -1417,6 +2839,10 @@ exports.getSalesDashboard = async (req, res) => {
             ])
 
         ]);
+
+        // Under "All" the cvr series is merged from multiple ad types, so keep it
+        // in chronological order (the timeline buckets consecutive dates).
+        cvrData.sort((a, b) => String(a._id).localeCompare(String(b._id)));
 
         const ads = curAds[0] || {};
         const pAds = prevAds[0] || {};
@@ -1474,20 +2900,25 @@ exports.getSalesDashboard = async (req, res) => {
         const pAdSales = pAds.adSales || 0;
         const pSpend = pAds.spend || 0;
         const pClicks = pAds.clicks || 0;
+        const pImpressions = pAds.impressions || 0;
         const pAdOrders = pAds.adOrders || 0;
 
         const organicSales = totalSales - adSales;
+        const pOrganicSales = pTotalSales - pAdSales;
 
         const tacos = totalSales ? (spend / totalSales) * 100 : 0;
         const acos = adSales ? (spend / adSales) * 100 : 0;
         const roas = spend ? adSales / spend : 0;
         const conversionRate = clicks ? (adOrders / clicks) * 100 : 0;
         const ctr = impressions ? (clicks / impressions) * 100 : 0;
+        const cpc = clicks ? Number((spend / clicks).toFixed(2)) : 0;
 
         const pTacos = pTotalSales ? (pSpend / pTotalSales) * 100 : 0;
         const pAcos = pAdSales ? (pSpend / pAdSales) * 100 : 0;
         const pRoas = pSpend ? pAdSales / pSpend : 0;
         const pConversionRate = pClicks ? (pAdOrders / pClicks) * 100 : 0;
+        const pCtr = pImpressions ? (pClicks / pImpressions) * 100 : 0;
+        const pCpc = pClicks ? Number((pSpend / pClicks).toFixed(2)) : 0;
 
         const calcChange = (cur, prev) =>
             prev ? Number((((cur - prev) / prev) * 100).toFixed(2)) : 0;
@@ -1561,6 +2992,8 @@ exports.getSalesDashboard = async (req, res) => {
                 adSalesChangeAbs: Number((adSales - pAdSales).toFixed(2)),
 
                 organicSales: Number(organicSales.toFixed(2)),
+                organicSalesChange: calcChange(organicSales, pOrganicSales),
+                organicSalesChangeAbs: Number((organicSales - pOrganicSales).toFixed(2)),
 
                 spend: Number(spend.toFixed(2)),
                 spendChange: calcChange(spend, pSpend),
@@ -1583,9 +3016,25 @@ exports.getSalesDashboard = async (req, res) => {
                 conversionRateChangeAbs: Number((conversionRate - pConversionRate).toFixed(2)),
 
                 ctr: Number(ctr.toFixed(2)),
+                ctrChange: calcChange(ctr, pCtr),
+                ctrChangeAbs: Number((ctr - pCtr).toFixed(2)),
+
+                clicks,
+                clicksChange: calcChange(clicks, pClicks),
+                clicksChangeAbs: Number((clicks - pClicks).toFixed(2)),
+
+                impressions,
+                impressionsChange: calcChange(impressions, pImpressions),
+                impressionsChangeAbs: Number((impressions - pImpressions).toFixed(2)),
+
+                cpc,
+                cpcChange: calcChange(cpc, pCpc),
+                cpcChangeAbs: Number((cpc - pCpc).toFixed(2)),
 
                 totalOrders,
                 adOrders,
+                adOrdersChange: calcChange(adOrders, pAdOrders),
+                adOrdersChangeAbs: Number((adOrders - pAdOrders).toFixed(2)),
 
                 cvrTimeline: timeline,
 
@@ -1605,8 +3054,14 @@ exports.getSalesDashboard = async (req, res) => {
 };
 
 exports.getSalesTrendGraph = async (req, res) => {
+    if (req.user?.isMockUser || req.isMockTestingUser) return require("../services/mockTestingData.service").getSalesTrendGraph(req, res);
 
-    const configId = req?.config?.configId;
+    const rawConfigId = req?.config?.configId || req?.headers?.["x-config-id"] || req?.body?.configId;
+    const configIdFilter = rawConfigId
+        ? (mongoose.Types.ObjectId.isValid(rawConfigId)
+            ? { $in: [String(rawConfigId), new mongoose.Types.ObjectId(rawConfigId)] }
+            : String(rawConfigId))
+        : null;
 
     try {
 
@@ -1626,12 +3081,31 @@ exports.getSalesTrendGraph = async (req, res) => {
             });
         }
 
+        const vendorProfile = await profilesSchema.findOne({
+            profileId: Number(profileId),
+            ...(rawConfigId ? { configId: rawConfigId } : {}),
+            type: "vendor",
+        }).lean();
+        if (vendorProfile) {
+            const vendorGraph = await getVendorSalesTrendGraph({
+                configId: vendorProfile.configId,
+                profileId,
+                fromDate,
+                toDate,
+                marketplaceId,
+                productTypes,
+                productName,
+                adType: req.adType || req.body?.adType,
+            });
+            return res.status(200).send({ isSuccess: true, accountType: "VENDOR", data: vendorGraph });
+        }
+
         toDate = toDate || moment().format("YYYY-MM-DD");
         fromDate = fromDate || moment().subtract(7, "days").format("YYYY-MM-DD");
 
         const listingFilter = {
-            configId,
             profileId: Number(profileId),
+            ...(configIdFilter && { configId: configIdFilter }),
             ...(marketplaceId && { marketplaceId }),
             ...(productTypes && { productType: { $in: [productTypes] } }),
             ...(productName && {
@@ -1643,40 +3117,50 @@ exports.getSalesTrendGraph = async (req, res) => {
             }),
         };
 
-        const products = await productListingSchema.find(listingFilter).select("asin").limit(2000).lean();
-        const asinList = products.map(p => p.asin);
+        const hasProductFilter = Boolean(productTypes || productName);
+        let asinList = [];
+
+        if (hasProductFilter) {
+            const products = await productListingSchema.find(listingFilter).select("asin").limit(2000).lean();
+            asinList = products.map(p => p.asin);
+        }
+
+        const adType = req.adType || "SP";
+        const mainCampaignModel = AD_TYPE_COLLECTIONS?.[`${adType}Model`]?.campaignSchema || campaignSchema;
+        const mainProductAdsModel = AD_TYPE_COLLECTIONS?.[`${adType}Model`]?.productAdsSchema || productAdsSchema;
 
         const matchAds = {
-            configId,
             profileId: Number(profileId),
             reportDate: { $gte: fromDate, $lte: toDate },
-            asins: { $in: asinList },
+            ...(configIdFilter && { configId: configIdFilter }),
+            ...(hasProductFilter && { asin: { $in: asinList } }),
         };
 
         const matchBusiness = {
-            configId,
             profileId: Number(profileId),
             reportDate: { $gte: fromDate, $lte: toDate },
-            asin: { $in: asinList },
+            ...(configIdFilter && { configId: configIdFilter }),
+            ...(hasProductFilter && { asin: { $in: asinList } }),
         };
 
-        const adType = req.adType || "SP";
-        const mainProductAdsModel = AD_TYPE_COLLECTIONS?.[`${adType}Model`]?.productAdsSchema || productAdsSchema;
+        // Under "All" the ad metrics come from SP+SB+SD; aggregate each type's
+        // collection and merge by date. The group is purely additive, and the
+        // organic/total series come from non-partitioned collections (below), so
+        // no double counting. For a single type this is one model, unchanged.
+        const adsModels = adsModelsForAdType(adType, hasProductFilter, campaignSchema, productAdsSchema);
+        const adsGroupStage = {
+            $group: {
+                _id: "$reportDate",
+                spend: { $sum: "$spend" },
+                adSales: { $sum: "$sales" },
+                impressions: { $sum: "$impressions" },
+                clicks: { $sum: "$clicks" },
+                adOrders: { $sum: "$orders" },
+            }
+        };
 
-        const [adsAgg, salesAgg, dailyAgg] = await Promise.all([
-            mainProductAdsModel.aggregate([
-                { $match: matchAds },
-                {
-                    $group: {
-                        _id: "$reportDate",
-                        spend: { $sum: "$spend" },
-                        adSales: { $sum: "$sales" },
-                        impressions: { $sum: "$impressions" },
-                        clicks: { $sum: "$clicks" },
-                        adOrders: { $sum: "$orders" },
-                    }
-                }
-            ]),
+        const [adsAggPerModel, salesAgg, dailyAgg] = await Promise.all([
+            Promise.all(adsModels.map((m) => m.aggregate([{ $match: matchAds }, adsGroupStage]))),
             businessProductSalesSchema.aggregate([
                 { $match: matchBusiness },
                 {
@@ -1691,7 +3175,7 @@ exports.getSalesTrendGraph = async (req, res) => {
                 {
                     $match: {
                         profileId: Number(profileId),
-                        ...(configId && { configId: mongoose.Types.ObjectId.isValid(configId) ? new mongoose.Types.ObjectId(configId) : configId }),
+                        ...(configIdFilter && { configId: configIdFilter }),
                         date: { $gte: fromDate, $lte: toDate }
                     }
                 },
@@ -1703,6 +3187,9 @@ exports.getSalesTrendGraph = async (req, res) => {
                 }
             ])
         ]);
+
+        // Merge the per-ad-type daily aggregates (additive) into one series.
+        const adsAgg = mergeNumericById((adsAggPerModel || []).flat());
 
         const adsMap = {};
         adsAgg.forEach(d => { adsMap[d._id] = d });
@@ -1733,12 +3220,16 @@ exports.getSalesTrendGraph = async (req, res) => {
             const clicks = adsData.clicks || 0;
             const adOrders = adsData.adOrders || 0;
 
-            const totalSales = dailyMap[date] !== undefined ? dailyMap[date] : (salesData.totalSales || 0);
-            const totalOrders = salesData.totalOrders || 0;
+            const rawTotalSales = dailyMap[date] !== undefined ? dailyMap[date] : (salesData.totalSales || 0);
+            const rawTotalOrders = salesData.totalOrders || 0;
 
-            const profit = totalSales - spend;
-            const organicSales = totalSales - adSales;
-            const organicOrders = totalOrders - adOrders;
+            // Total sales cannot be less than ad sales, and total orders cannot be less than ad orders
+            const totalSales = Math.max(rawTotalSales, adSales);
+            const totalOrders = Math.max(rawTotalOrders, adOrders);
+
+            const profit = totalSales > 0 ? Number((totalSales - spend).toFixed(2)) : 0;
+            const organicSales = totalSales > 0 && totalSales >= adSales ? Number((totalSales - adSales).toFixed(2)) : 0;
+            const organicOrders = totalOrders > 0 && totalOrders >= adOrders ? (totalOrders - adOrders) : 0;
 
             const tacos = totalSales ? (spend / totalSales) * 100 : 0;
             const acos = adSales ? (spend / adSales) * 100 : 0;
@@ -1795,6 +3286,7 @@ exports.getSalesTrendGraph = async (req, res) => {
 };
 
 exports.getTopProductsGrid = async (req, res) => {
+    if (req.user?.isMockUser || req.isMockTestingUser) return require("../services/mockTestingData.service").getTopProductsGrid(req, res);
 
     const configId = req?.config?.configId;
 
@@ -1825,6 +3317,30 @@ exports.getTopProductsGrid = async (req, res) => {
                 isSuccess: false,
                 message: "Profile id required!"
             });
+        }
+
+        const vendorProfile = await profilesSchema.findOne({
+            profileId: Number(profileId),
+            ...(configId ? { configId } : {}),
+            type: "vendor",
+        }).lean();
+        if (vendorProfile) {
+            const vendorGrid = await getVendorTopProductsGrid({
+                configId: vendorProfile.configId,
+                profileId,
+                fromDate,
+                toDate,
+                marketplaceId,
+                productTypes,
+                productName,
+                adType: req.adType || req.body?.adType,
+                page,
+                limit,
+                fieldName,
+                sortOrder: sortType,
+                gridSearch: req.body?.gridSearch,
+            });
+            return res.status(200).send({ isSuccess: true, accountType: "VENDOR", total: vendorGrid.total, data: vendorGrid.data });
         }
 
         const currentDate = moment().format("YYYY-MM-DD");
@@ -1874,9 +3390,13 @@ exports.getTopProductsGrid = async (req, res) => {
         const adType = req.adType || "SP";
         const mainCampaignModel = AD_TYPE_COLLECTIONS?.[`${adType}Model`]?.campaignSchema || campaignSchema;
 
-        const activeCampaigns = hasActiveCampaigns
-            ? await mainCampaignModel.distinct("campaignId", { configId, profileId: Number(profileId), status: "ENABLED", reportDate: { $eq: currentDate } })
-            : await mainCampaignModel.distinct("campaignId", { configId, profileId: Number(profileId), reportDate: { $gte: fromDate, $lte: toDate } });
+        let activeCampaigns = hasActiveCampaigns
+            ? await distinctCampaignIdsForAdType(adType, campaignSchema, "campaignId", { configId, profileId: Number(profileId), status: "ENABLED", reportDate: { $eq: currentDate } })
+            : await distinctCampaignIdsForAdType(adType, campaignSchema, "campaignId", { configId, profileId: Number(profileId), reportDate: { $gte: fromDate, $lte: toDate } });
+
+        if (!activeCampaigns || !activeCampaigns.length) {
+            activeCampaigns = await distinctCampaignIdsForAdType(adType, campaignSchema, "campaignId", { configId, profileId: Number(profileId), reportDate: { $gte: fromDate, $lte: toDate } });
+        }
 
         const pipeline = [
 
@@ -1910,35 +3430,30 @@ exports.getTopProductsGrid = async (req, res) => {
 
             { $unwind: { path: "$sales", preserveNullAndEmptyArrays: true } },
 
-            {
-                $lookup: {
-                    from: AD_TYPE_COLLECTIONS?.[adType]?.productAds || "product_ads",
-                    let: { asin: "$asin" },
-                    pipeline: [
-                        {
-                            $match: {
-                                $expr: { $eq: ["$$asin", "$asins"] },
-                                configId,
-                                profileId: Number(profileId),
-                                campaignId: { $in: activeCampaigns },
-                                reportDate: { $gte: fromDate, $lte: toDate }
-                            }
-                        },
-                        {
-                            $group: {
-                                _id: null,
-                                adSales: { $sum: "$sales" },
-                                adOrders: { $sum: "$orders" },
-                                clicks: { $sum: "$clicks" },
-                                spend: { $sum: "$spend" }
-                            }
+            ...productAdsLookupStages({
+                adType,
+                innerPipeline: [
+                    {
+                        $match: {
+                            $expr: { $eq: ["$$asin", "$asins"] },
+                            configId,
+                            profileId: Number(profileId),
+                            campaignId: { $in: activeCampaigns },
+                            reportDate: { $gte: fromDate, $lte: toDate }
                         }
-                    ],
-                    as: "ads"
-                }
-            },
-
-            { $unwind: "$ads" },
+                    },
+                    {
+                        $group: {
+                            _id: null,
+                            adSales: { $sum: "$sales" },
+                            adOrders: { $sum: "$orders" },
+                            clicks: { $sum: "$clicks" },
+                            spend: { $sum: "$spend" }
+                        }
+                    }
+                ],
+                sumFields: ["adSales", "adOrders", "clicks", "spend"]
+            }),
 
             {
                 $lookup: {
@@ -2107,6 +3622,7 @@ exports.getTopProductsGrid = async (req, res) => {
 };
 
 exports.getProductDecisionMatrix = async (req, res) => {
+    if (req.user?.isMockUser || req.isMockTestingUser) return require("../services/mockTestingData.service").getProductDecisionMatrix(req, res);
 
     const configId = req?.config?.configId;
 
@@ -2126,6 +3642,25 @@ exports.getProductDecisionMatrix = async (req, res) => {
                 isSuccess: false,
                 message: "Profile id required!"
             });
+        }
+
+        const vendorProfile = await profilesSchema.findOne({
+            profileId: Number(profileId),
+            ...(configId ? { configId } : {}),
+            type: "vendor",
+        }).lean();
+        if (vendorProfile) {
+            const vendorMatrix = await getVendorProductDecisionMatrix({
+                configId: vendorProfile.configId,
+                profileId,
+                fromDate,
+                toDate,
+                marketplaceId,
+                productTypes,
+                productName,
+                adType: req.adType || req.body?.adType,
+            });
+            return res.status(200).send({ isSuccess: true, accountType: "VENDOR", data: vendorMatrix });
         }
 
         const currentDate = moment().format("YYYY-MM-DD");
@@ -2156,9 +3691,13 @@ exports.getProductDecisionMatrix = async (req, res) => {
         const adType = req.adType || "SP";
         const mainCampaignModel = AD_TYPE_COLLECTIONS?.[`${adType}Model`]?.campaignSchema || campaignSchema;
 
-        const activeCampaigns = hasActiveCampaigns
-            ? await mainCampaignModel.distinct("campaignId", { configId, profileId: Number(profileId), status: "ENABLED", reportDate: { $eq: currentDate } })
-            : await mainCampaignModel.distinct("campaignId", { configId, profileId: Number(profileId), reportDate: { $gte: fromDate, $lte: toDate } });
+        let activeCampaigns = hasActiveCampaigns
+            ? await distinctCampaignIdsForAdType(adType, campaignSchema, "campaignId", { configId, profileId: Number(profileId), status: "ENABLED", reportDate: { $eq: currentDate } })
+            : await distinctCampaignIdsForAdType(adType, campaignSchema, "campaignId", { configId, profileId: Number(profileId), reportDate: { $gte: fromDate, $lte: toDate } });
+
+        if (!activeCampaigns || !activeCampaigns.length) {
+            activeCampaigns = await distinctCampaignIdsForAdType(adType, campaignSchema, "campaignId", { configId, profileId: Number(profileId), reportDate: { $gte: fromDate, $lte: toDate } });
+        }
 
         const pipeline = [
 
@@ -2191,35 +3730,30 @@ exports.getProductDecisionMatrix = async (req, res) => {
 
             { $unwind: { path: "$sales", preserveNullAndEmptyArrays: true } },
 
-            {
-                $lookup: {
-                    from: AD_TYPE_COLLECTIONS?.[adType]?.productAds || "product_ads",
-                    let: { asin: "$asin" },
-                    pipeline: [
-                        {
-                            $match: {
-                                $expr: { $eq: ["$$asin", "$asins"] },
-                                configId,
-                                profileId: Number(profileId),
-                                campaignId: { $in: activeCampaigns },
-                                reportDate: { $gte: fromDate, $lte: toDate }
-                            }
-                        },
-                        {
-                            $group: {
-                                _id: null,
-                                adSales: { $sum: "$sales" },
-                                clicks: { $sum: "$clicks" },
-                                spend: { $sum: "$spend" },
-                                adOrders: { $sum: "$orders" }
-                            }
+            ...productAdsLookupStages({
+                adType,
+                innerPipeline: [
+                    {
+                        $match: {
+                            $expr: { $eq: ["$$asin", "$asins"] },
+                            configId,
+                            profileId: Number(profileId),
+                            campaignId: { $in: activeCampaigns },
+                            reportDate: { $gte: fromDate, $lte: toDate }
                         }
-                    ],
-                    as: "ads"
-                }
-            },
-
-            { $unwind: "$ads" },
+                    },
+                    {
+                        $group: {
+                            _id: null,
+                            adSales: { $sum: "$sales" },
+                            clicks: { $sum: "$clicks" },
+                            spend: { $sum: "$spend" },
+                            adOrders: { $sum: "$orders" }
+                        }
+                    }
+                ],
+                sumFields: ["adSales", "clicks", "spend", "adOrders"]
+            }),
 
             {
                 $addFields: {
@@ -2304,8 +3838,10 @@ exports.getProductDecisionMatrix = async (req, res) => {
 };
 
 exports.getDashboardInsights = async (req, res) => {
+    if (req.user?.isMockUser || req.isMockTestingUser) return require("../services/mockTestingData.service").getDashboardInsights(req, res);
 
     const configId = req?.config?.configId;
+    const configObjectId = configId && mongoose.Types.ObjectId.isValid(configId) ? new mongoose.Types.ObjectId(configId) : configId;
 
     try {
 
@@ -2327,20 +3863,49 @@ exports.getDashboardInsights = async (req, res) => {
             });
         }
 
-        page = Number(page);
-        limit = Number(limit);
+        const vendorProfile = await profilesSchema.findOne({
+            profileId: Number(profileId),
+            ...(configId ? { configId } : {}),
+            type: "vendor",
+        }).lean();
+        if (vendorProfile) {
+            const vendorInsights = await getVendorDashboardInsights({
+                configId: vendorProfile.configId,
+                profileId,
+                fromDate,
+                toDate,
+                marketplaceId,
+                productTypes,
+                productName,
+                adType: req.adType || req.body?.adType,
+                page,
+                limit,
+            });
+            return res.status(200).send({ ...vendorInsights, accountType: "VENDOR" });
+        }
+
+        page = Math.max(1, Number(page) || 1);
+        limit = Math.max(1, Math.min(100, Number(limit) || 15));
         const skip = (page - 1) * limit;
 
         const currentDate = moment().format("YYYY-MM-DD");
         toDate = toDate || moment().format("YYYY-MM-DD");
         fromDate = fromDate || moment().subtract(7, "days").format("YYYY-MM-DD");
 
+        const cacheKey = `smart_insights:${req.adType || "SP"}:${profileId}:${configId || "all"}:${fromDate}:${toDate}:${marketplaceId || "all"}:${productTypes || "all"}:${productName || "all"}:${page}:${limit}`;
+        try {
+            const cached = await getCacheWithLog(cacheKey);
+            if (cached) {
+                return res.status(200).send(typeof cached === "string" ? JSON.parse(cached) : cached);
+            }
+        } catch (_) { }
+
         const diffDays = Math.max(moment(toDate).diff(moment(fromDate), "days"), 1);
 
         const CLICK_THRESHOLD = 10 * diffDays;
 
         const matchListing = {
-            configId,
+            configId: configObjectId,
             profileId: Number(profileId),
             ...(marketplaceId && { marketplaceId }),
             ...(productTypes && { productType: { $in: [productTypes] } }),
@@ -2356,185 +3921,228 @@ exports.getDashboardInsights = async (req, res) => {
         const adType = req.adType || "SP";
         const mainCampaignModel = AD_TYPE_COLLECTIONS?.[`${adType}Model`]?.campaignSchema || campaignSchema;
 
-        const activeCampaigns = await mainCampaignModel.distinct("campaignId", { configId, profileId: Number(profileId), status: "ENABLED", reportDate: { $eq: currentDate } });
+        // Fetch matched listings first (indexed by configId, profileId)
+        const listings = await productListingSchema.find(matchListing)
+            .select("asin sku itemName productType")
+            .lean();
 
-        const pipeline = [
-            { $match: matchListing },
-            {
-                $lookup: {
-                    from: "businessproductsales",
-                    let: { asin: "$asin" },
-                    pipeline: [
-                        {
-                            $match: {
-                                $expr: { $eq: ["$asin", "$$asin"] },
-                                configId,
-                                profileId: Number(profileId),
-                                reportDate: { $gte: fromDate, $lte: toDate }
-                            }
-                        },
-                        {
-                            $group: {
-                                _id: "$asin",
-                                revenue: { $sum: "$sales" },
-                                orders: { $sum: "$orders" }
-                            }
-                        }
-                    ],
-                    as: "sales"
+        if (!listings || !listings.length) {
+            const emptyPayload = {
+                isSuccess: true,
+                data: [],
+                pagination: {
+                    page,
+                    limit,
+                    total: 0,
+                    hasMore: false
                 }
-            },
-            { $unwind: { path: "$sales", preserveNullAndEmptyArrays: true } },
-            {
-                $lookup: {
-                    from: AD_TYPE_COLLECTIONS?.[adType]?.productAds || "product_ads",
-                    let: { asin: "$asin" },
-                    pipeline: [
-                        {
-                            $match: {
-                                $expr: { $eq: ["$$asin", "$asins"] },
-                                configId,
-                                profileId: Number(profileId),
-                                campaignId: { $in: activeCampaigns },
-                                reportDate: { $gte: fromDate, $lte: toDate }
-                            }
-                        },
-                        {
-                            $group: {
-                                _id: null,
-                                adSales: { $sum: "$sales" },
-                                spend: { $sum: "$spend" },
-                                clicks: { $sum: "$clicks" },
-                                adOrders: { $sum: "$orders" }
-                            }
-                        }
-                    ],
-                    as: "ads"
-                }
-            },
-            { $unwind: "$ads" },
-            {
-                $lookup: {
-                    from: "inventories",
-                    let: { asin: "$asin" },
-                    pipeline: [
-                        { $match: { $expr: { $eq: ["$asin", "$$asin"] } } },
-                        {
-                            $group: {
-                                _id: "$asin",
-                                currentStock: { $sum: "$currentStock" },
-                                inboundStock: { $sum: "$inboundStock" },
-                                reservedStock: { $sum: "$reservedStock" }
-                            }
-                        }
-                    ],
-                    as: "inv"
-                }
-            },
-            { $unwind: { path: "$inv", preserveNullAndEmptyArrays: true } },
-            {
-                $addFields: {
-                    spend: { $ifNull: ["$ads.spend", 0] },
-                    clicks: { $ifNull: ["$ads.clicks", 0] },
-                    acos: { $cond: [{ $gt: ["$ads.adSales", 0] }, { $multiply: [{ $divide: ["$ads.spend", "$ads.adSales"] }, 100] }, 0] },
-                    roas: { $cond: [{ $gt: ["$ads.spend", 0] }, { $divide: ["$ads.adSales", "$ads.spend"] }, 0] },
-                    cvr: { $cond: [{ $gt: ["$ads.clicks", 0] }, { $multiply: [{ $divide: ["$ads.adOrders", "$ads.clicks"] }, 100] }, 0] },
-                    adSales: { $ifNull: ["$ads.adSales", 0] },
-                    stockDays: {
-                        $let: {
-                            vars: {
-                                totalStock: {
-                                    $subtract: [
-                                        { $add: [{ $ifNull: ["$inv.currentStock", 0] }, { $ifNull: ["$inv.inboundStock", 0] }] },
-                                        { $ifNull: ["$inv.reservedStock", 0] }
-                                    ]
-                                },
-                                spd: { $divide: [{ $ifNull: ["$sales.orders", 0] }, diffDays] }
-                            },
-                            in: { $cond: [{ $gt: ["$$spd", 0] }, { $divide: ["$$totalStock", "$$spd"] }, 30] }
-                        }
-                    }
-                }
-            },
-            {
-                $addFields: {
-                    roasValue: { $round: ["$roas", 1] },
-                    acosValue: { $round: ["$acos", 0] },
-                    cvrValue: { $round: ["$cvr", 1] },
-                    clicksValue: { $round: ["$clicks", 0] },
-                    stockDaysValue: { $round: ["$stockDays", 0] }
-                }
-            },
-            {
-                $addFields: {
-                    type: {
-                        $switch: {
-                            branches: [
-                                { case: { $gt: ["$roas", 4] }, then: "scale" },
-                                { case: { $gt: ["$acos", 50] }, then: "stop" },
-                                { case: { $and: [{ $gt: ["$clicks", CLICK_THRESHOLD] }, { $lt: ["$cvr", 5] }] }, then: "fix" },
-                                { case: { $lt: ["$stockDays", 5] }, then: "optimize" }
-                            ],
-                            default: null
-                        }
-                    }
-                }
-            },
-            { $match: { type: { $ne: null } } },
-            { $group: { _id: "$asin", doc: { $first: "$$ROOT" } } },
-            { $replaceRoot: { newRoot: "$doc" } },
-            {
-                $project: {
-                    _id: 0,
-                    asin: 1,
-                    type: 1,
+            };
+            try {
+                await setCacheWithLog(cacheKey, JSON.stringify(emptyPayload), 600);
+            } catch (_) { }
+            return res.status(200).send(emptyPayload);
+        }
 
-                    message: {
-                        $switch: {
-                            branches: [
-                                { case: { $eq: ["$type", "scale"] }, then: { $concat: ["Increase budget to scale sales for ", { $ifNull: ["$sku", ""] }] } },
-                                { case: { $eq: ["$type", "stop"] }, then: { $concat: ["Reduce bids or pause ads for ", { $ifNull: ["$sku", ""] }] } },
-                                { case: { $eq: ["$type", "fix"] }, then: { $concat: ["Improve listing quality for ", { $ifNull: ["$sku", ""] }] } },
-                                { case: { $eq: ["$type", "optimize"] }, then: { $concat: ["Reduce ad spend to avoid stock-out for ", { $ifNull: ["$sku", ""] }] } }
-                            ],
-                            default: ""
-                        }
-                    },
+        const listingAsins = listings.map(l => l.asin).filter(Boolean);
 
-                    smallMessage: {
-                        $switch: {
-                            branches: [
-                                {
-                                    case: { $eq: ["$type", "scale"] },
-                                    then: { $concat: ["(ROAS ", { $toString: "$roasValue" }, ")"] }
-                                },
-                                {
-                                    case: { $eq: ["$type", "stop"] },
-                                    then: { $concat: ["(ACOS ", { $toString: "$acosValue" }, "%)"] }
-                                },
-                                {
-                                    case: { $eq: ["$type", "fix"] },
-                                    then: { $concat: ["(High clicks ", { $toString: "$clicksValue" }, ", Low CVR ", { $toString: "$cvrValue" }, "%)"] }
-                                },
-                                {
-                                    case: { $eq: ["$type", "optimize"] },
-                                    then: { $concat: ["(Only ", { $toString: "$stockDaysValue" }, " days stock left)"] }
-                                }
-                            ],
-                            default: ""
-                        }
-                    }
+        // Fetch active campaigns, sales, and inventory in parallel
+        const activeCampaignsPromise = (async () => {
+            let active = await distinctCampaignIdsForAdType(adType, mainCampaignModel, "campaignId", {
+                configId: configObjectId,
+                profileId: Number(profileId),
+                status: "ENABLED",
+                reportDate: { $gte: moment().subtract(2, "days").format("YYYY-MM-DD") }
+            });
+            if (!active || !active.length) {
+                active = await distinctCampaignIdsForAdType(adType, mainCampaignModel, "campaignId", {
+                    configId: configObjectId,
+                    profileId: Number(profileId),
+                    reportDate: { $gte: fromDate, $lte: toDate }
+                });
+            }
+            return active || [];
+        })();
+
+        const salesPromise = businessProductSalesSchema.aggregate([
+            {
+                $match: {
+                    configId: configObjectId,
+                    profileId: Number(profileId),
+                    asin: { $in: listingAsins },
+                    reportDate: { $gte: fromDate, $lte: toDate }
+                }
+            },
+            {
+                $group: {
+                    _id: "$asin",
+                    revenue: { $sum: "$sales" },
+                    orders: { $sum: "$orders" }
                 }
             }
+        ]);
 
-        ];
+        const invPromise = inventorySchema.aggregate([
+            {
+                $match: {
+                    configId: configObjectId,
+                    profileId: Number(profileId),
+                    asin: { $in: listingAsins }
+                }
+            },
+            {
+                $group: {
+                    _id: "$asin",
+                    currentStock: { $sum: "$currentStock" },
+                    inboundStock: { $sum: "$inboundStock" },
+                    reservedStock: { $sum: "$reservedStock" }
+                }
+            }
+        ]);
 
-        const insights = await productListingSchema.aggregate(pipeline);
+        const [activeCampaigns, salesList, invList] = await Promise.all([
+            activeCampaignsPromise,
+            salesPromise,
+            invPromise
+        ]);
 
-        return res.status(200).send({
+        // Fetch product ads across ad type collections
+        const adsModels = adsModelsForAdType(adType);
+        const adsPromises = adsModels.map(m => m.aggregate([
+            {
+                $match: {
+                    configId: configObjectId,
+                    profileId: Number(profileId),
+                    asins: { $in: listingAsins },
+                    ...(activeCampaigns && activeCampaigns.length > 0 && { campaignId: { $in: activeCampaigns } }),
+                    reportDate: { $gte: fromDate, $lte: toDate }
+                }
+            },
+            {
+                $group: {
+                    _id: "$asins",
+                    adSales: { $sum: "$sales" },
+                    spend: { $sum: "$spend" },
+                    clicks: { $sum: "$clicks" },
+                    adOrders: { $sum: "$orders" }
+                }
+            }
+        ]));
+
+        const adsResultsList = await Promise.all(adsPromises);
+
+        const salesMap = new Map();
+        for (const s of salesList || []) {
+            if (s._id) salesMap.set(s._id, s);
+        }
+
+        const adsMap = new Map();
+        for (const chunk of adsResultsList || []) {
+            for (const a of chunk || []) {
+                if (!a._id) continue;
+                const existing = adsMap.get(a._id) || { adSales: 0, spend: 0, clicks: 0, adOrders: 0 };
+                existing.adSales += (a.adSales || 0);
+                existing.spend += (a.spend || 0);
+                existing.clicks += (a.clicks || 0);
+                existing.adOrders += (a.adOrders || 0);
+                adsMap.set(a._id, existing);
+            }
+        }
+
+        const invMap = new Map();
+        for (const inv of invList || []) {
+            if (inv._id) invMap.set(inv._id, inv);
+        }
+
+        const insights = [];
+        const seenAsins = new Set();
+
+        for (const item of listings) {
+            const asin = item.asin;
+            if (!asin || seenAsins.has(asin)) continue;
+
+            const ads = adsMap.get(asin);
+            if (!ads) continue; // requireAds: only include listings with ads activity
+
+            const sales = salesMap.get(asin) || { revenue: 0, orders: 0 };
+            const inv = invMap.get(asin) || { currentStock: 0, inboundStock: 0, reservedStock: 0 };
+
+            const spend = ads.spend || 0;
+            const clicks = ads.clicks || 0;
+            const adSales = ads.adSales || 0;
+            const adOrders = ads.adOrders || 0;
+            const acos = adSales > 0 ? (spend / adSales) * 100 : 0;
+            const roas = spend > 0 ? adSales / spend : 0;
+            const cvr = clicks > 0 ? (adOrders / clicks) * 100 : 0;
+
+            const totalStock = (inv.currentStock || 0) + (inv.inboundStock || 0) - (inv.reservedStock || 0);
+            const spd = (sales.orders || 0) / diffDays;
+            const stockDays = spd > 0 ? totalStock / spd : 30;
+
+            const roasValue = Math.round(roas * 10) / 10;
+            const acosValue = Math.round(acos);
+            const cvrValue = Math.round(cvr * 10) / 10;
+            const clicksValue = Math.round(clicks);
+            const stockDaysValue = Math.round(stockDays);
+
+            let type = null;
+            if (roas > 4) {
+                type = "scale";
+            } else if (acos > 50) {
+                type = "stop";
+            } else if (clicks > CLICK_THRESHOLD && cvr < 5) {
+                type = "fix";
+            } else if (stockDays < 5) {
+                type = "optimize";
+            }
+
+            if (!type) continue;
+            seenAsins.add(asin);
+
+            let message = "";
+            let smallMessage = "";
+            const skuStr = item.sku || "";
+
+            if (type === "scale") {
+                message = `Increase budget to scale sales for ${skuStr}`;
+                smallMessage = `(ROAS ${roasValue})`;
+            } else if (type === "stop") {
+                message = `Reduce bids or pause ads for ${skuStr}`;
+                smallMessage = `(ACOS ${acosValue}%)`;
+            } else if (type === "fix") {
+                message = `Improve listing quality for ${skuStr}`;
+                smallMessage = `(High clicks ${clicksValue}, Low CVR ${cvrValue}%)`;
+            } else if (type === "optimize") {
+                message = `Reduce ad spend to avoid stock-out for ${skuStr}`;
+                smallMessage = `(Only ${stockDaysValue} days stock left)`;
+            }
+
+            insights.push({
+                asin,
+                type,
+                message,
+                smallMessage
+            });
+        }
+
+        const total = insights.length;
+        const pagedData = insights.slice(skip, skip + limit);
+
+        const responsePayload = {
             isSuccess: true,
-            data: insights,
-        });
+            data: pagedData,
+            pagination: {
+                page,
+                limit,
+                total,
+                hasMore: (page * limit) < total
+            }
+        };
+
+        try {
+            await setCacheWithLog(cacheKey, JSON.stringify(responsePayload), 600);
+        } catch (_) { }
+
+        return res.status(200).send(responsePayload);
 
     } catch (err) {
         write_logs({ message: `[getDashboardInsights Error] ${err?.message || err} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
@@ -2812,7 +4420,12 @@ exports.deleteASINInventorySettings = async (req, res) => {
     }
 };
 
-exports.inventoryForecastCommonPipeline = ({ configId, profileId, fromDate, toDate, search, status }) => {
+exports.inventoryForecastCommonPipeline = ({ configId, profileId, fromDate, toDate, search, status, vendorCtx = null }) => {
+
+    const isVendor = Boolean(vendorCtx?.isVendor && vendorCtx?.activeVendorCfg);
+    const allowedAsins = isVendor && Array.isArray(vendorCtx.allowedAsins) && vendorCtx.allowedAsins.length > 0
+        ? vendorCtx.allowedAsins
+        : null;
 
     // =========================================================
     // DATE LOGIC
@@ -2824,20 +4437,152 @@ exports.inventoryForecastCommonPipeline = ({ configId, profileId, fromDate, toDa
     const last7DaysDate = moment(endDate).subtract(7, "days").format("YYYY-MM-DD");
     const last14DaysDate = moment(endDate).subtract(14, "days").format("YYYY-MM-DD");
     const last30DaysDate = moment(endDate).subtract(30, "days").format("YYYY-MM-DD");
+    const last60DaysDate = moment(endDate).subtract(60, "days").format("YYYY-MM-DD");
+    const last90DaysDate = moment(endDate).subtract(90, "days").format("YYYY-MM-DD");
 
     // =========================================================
     // MATCH QUERY
     // =========================================================
 
-    const matchQuery = { configId, profileId: Number(profileId), fulfillmentType: "FBA" };
+    const matchQuery = isVendor
+        ? {
+            profileId: Number(profileId),
+            accountType: "VENDOR",
+            ...(vendorCtx.vendorId ? { vendorId: vendorCtx.vendorId } : {}),
+            ...(allowedAsins ? { asin: { $in: allowedAsins } } : {}),
+        }
+        : { configId, profileId: Number(profileId), fulfillmentType: "FBA" };
 
     if (search) {
+        const escaped = escapeInventoryRegex(`${search}`.trim());
         matchQuery.$or = [
-            { asin: { $regex: new RegExp(RegExp.escape(`${search}`?.trim()), "i") } },
-            { sku: { $regex: new RegExp(RegExp.escape(`${search}`?.trim()), "i") } },
-            { name: { $regex: new RegExp(RegExp.escape(`${search}`?.trim()), "i") } },
+            { asin: { $regex: new RegExp(escaped, "i") } },
+            { sku: { $regex: new RegExp(escaped, "i") } },
+            { name: { $regex: new RegExp(escaped, "i") } },
         ];
     }
+
+    const salesLookupStage = isVendor
+        ? {
+            $lookup: {
+                from: "vendorsales",
+                let: { asin: "$asin", profileId: "$profileId" },
+                pipeline: [
+                    {
+                        $match: {
+                            $expr: {
+                                $and: [
+                                    { $eq: ["$asin", "$$asin"] },
+                                    { $eq: ["$profileId", "$$profileId"] },
+                                    ...(vendorCtx.vendorId ? [{ $eq: ["$vendorId", vendorCtx.vendorId] }] : []),
+                                ],
+                            },
+                        },
+                    },
+                    { $match: { reportDate: { $gte: last90DaysDate, $lte: endDate } } },
+                    {
+                        $addFields: {
+                            demandUnits: {
+                                $cond: [
+                                    { $gt: [{ $ifNull: ["$orderedUnits", 0] }, 0] },
+                                    { $ifNull: ["$orderedUnits", 0] },
+                                    { $ifNull: ["$shippedUnits", 0] },
+                                ],
+                            },
+                        },
+                    },
+                    {
+                        $group: {
+                            _id: null,
+                            last7DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last7DaysDate] }, "$demandUnits", 0] } },
+                            last14DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last14DaysDate] }, "$demandUnits", 0] } },
+                            last30DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last30DaysDate] }, "$demandUnits", 0] } },
+                            last60DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last60DaysDate] }, "$demandUnits", 0] } },
+                            last90DaysOrders: { $sum: "$demandUnits" },
+                        },
+                    },
+                    {
+                        $addFields: {
+                            avg7Days: { $divide: ["$last7DaysOrders", 7] },
+                            avg14Days: { $divide: ["$last14DaysOrders", 14] },
+                            avg30Days: { $divide: ["$last30DaysOrders", 30] },
+                            avg60Days: { $divide: ["$last60DaysOrders", 60] },
+                            avg90Days: { $divide: ["$last90DaysOrders", 90] },
+                        },
+                    },
+                    {
+                        $addFields: {
+                            weighted30: {
+                                $add: [
+                                    { $multiply: ["$avg7Days", 0.5] },
+                                    { $multiply: ["$avg14Days", 0.3] },
+                                    { $multiply: ["$avg30Days", 0.2] },
+                                ],
+                            },
+                        },
+                    },
+                    {
+                        $addFields: {
+                            weightedADS: {
+                                $cond: [
+                                    { $gt: ["$weighted30", 0] },
+                                    "$weighted30",
+                                    { $cond: [{ $gt: ["$avg60Days", 0] }, "$avg60Days", "$avg90Days"] },
+                                ],
+                            },
+                        },
+                    },
+                ],
+                as: "salesData",
+            },
+        }
+        : {
+            $lookup: {
+                from: "businessproductsales",
+                let: { asin: "$asin", profileId: "$profileId", configId: "$configId", currentStock: "$currentStock" },
+                pipeline: [
+                    {
+                        $match: {
+                            $expr: {
+                                $and: [
+                                    { $eq: ["$asin", "$$asin"] },
+                                    { $eq: ["$profileId", "$$profileId"] },
+                                    { $eq: ["$configId", "$$configId"] },
+                                ]
+                            }
+                        }
+                    },
+                    { $match: { reportDate: { $gte: last30DaysDate, $lte: endDate } } },
+                    {
+                        $group: {
+                            _id: null,
+                            last7DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last7DaysDate] }, "$orders", 0] } },
+                            last14DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last14DaysDate] }, "$orders", 0] } },
+                            last30DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last30DaysDate] }, "$orders", 0] } },
+                        }
+                    },
+                    {
+                        $addFields: {
+                            avg7Days: { $cond: [{ $lte: ["$$currentStock", 0] }, 0, { $divide: ["$last7DaysOrders", 7] }] },
+                            avg14Days: { $cond: [{ $lte: ["$$currentStock", 0] }, 0, { $divide: ["$last14DaysOrders", 14] }] },
+                            avg30Days: { $cond: [{ $lte: ["$$currentStock", 0] }, 0, { $divide: ["$last30DaysOrders", 30] }] },
+                        }
+                    },
+                    {
+                        $addFields: {
+                            weightedADS: {
+                                $add: [
+                                    { $multiply: ["$avg7Days", 0.5] },
+                                    { $multiply: ["$avg14Days", 0.3] },
+                                    { $multiply: ["$avg30Days", 0.2] }
+                                ]
+                            }
+                        }
+                    }
+                ],
+                as: "salesData"
+            }
+        };
 
     return [
         { $match: matchQuery },
@@ -2849,12 +4594,17 @@ exports.inventoryForecastCommonPipeline = ({ configId, profileId, fromDate, toDa
                     {
                         $match: {
                             $expr: {
-                                $and: [
-                                    { $eq: ["$asin", "$$asin"] },
-                                    { $eq: ["$sku", "$$sku"] },
-                                    { $eq: ["$profileId", "$$profileId"] },
-                                    { $eq: ["$configId", "$$configId"] },
-                                ]
+                                $and: isVendor
+                                    ? [
+                                        { $eq: ["$asin", "$$asin"] },
+                                        { $eq: ["$profileId", "$$profileId"] },
+                                    ]
+                                    : [
+                                        { $eq: ["$asin", "$$asin"] },
+                                        { $eq: ["$sku", "$$sku"] },
+                                        { $eq: ["$profileId", "$$profileId"] },
+                                        { $eq: ["$configId", "$$configId"] },
+                                    ]
                             }
                         }
                     },
@@ -2865,7 +4615,8 @@ exports.inventoryForecastCommonPipeline = ({ configId, profileId, fromDate, toDa
                             sellingPrice: 1,
                             productType: 1,
                         }
-                    }
+                    },
+                    ...(isVendor ? [{ $limit: 1 }] : [])
 
                 ],
                 as: "productData"
@@ -2904,57 +4655,7 @@ exports.inventoryForecastCommonPipeline = ({ configId, profileId, fromDate, toDa
             }
         },
         { $unwind: { path: "$globalSetting", preserveNullAndEmptyArrays: true } },
-        {
-            $lookup: {
-                from: "businessproductsales",
-                let: { asin: "$asin", profileId: "$profileId", configId: "$configId", currentStock: "$currentStock" },
-                pipeline: [
-                    {
-                        $match: {
-                            $expr: {
-                                $and: [
-                                    { $eq: ["$asin", "$$asin"] },
-                                    { $eq: ["$profileId", "$$profileId"] },
-                                    { $eq: ["$configId", "$$configId"] },
-                                ]
-                            }
-                        }
-                    },
-                    { $match: { reportDate: { $gte: last30DaysDate, $lte: endDate } } },
-                    {
-                        $group: {
-                            _id: null,
-                            last7DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last7DaysDate] }, "$orders", 0] } },
-                            last14DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last14DaysDate] }, "$orders", 0] } },
-                            last30DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last30DaysDate] }, "$orders", 0] } },
-                        }
-                    },
-                    {
-                        $addFields: {
-                            avg7Days: { $divide: ["$last7DaysOrders", 7] },
-                            avg14Days: { $divide: ["$last14DaysOrders", 14] },
-                            avg30Days: { $divide: ["$last30DaysOrders", 30] },
-
-                            avg7Days: { $cond: [{ $lte: ["$$currentStock", 0] }, 0, { $divide: ["$last7DaysOrders", 7] }] },
-                            avg14Days: { $cond: [{ $lte: ["$$currentStock", 0] }, 0, { $divide: ["$last14DaysOrders", 14] }] },
-                            avg30Days: { $cond: [{ $lte: ["$$currentStock", 0] }, 0, { $divide: ["$last30DaysOrders", 30] }] },
-                        }
-                    },
-                    {
-                        $addFields: {
-                            weightedADS: {
-                                $add: [
-                                    { $multiply: ["$avg7Days", 0.5] },
-                                    { $multiply: ["$avg14Days", 0.3] },
-                                    { $multiply: ["$avg30Days", 0.2] }
-                                ]
-                            }
-                        }
-                    }
-                ],
-                as: "salesData"
-            }
-        },
+        salesLookupStage,
         { $unwind: { path: "$salesData", preserveNullAndEmptyArrays: true } },
         {
             $addFields: {
@@ -2970,12 +4671,19 @@ exports.inventoryForecastCommonPipeline = ({ configId, profileId, fromDate, toDa
         {
             $addFields: {
                 salesPerDay: { $ifNull: ["$salesData.weightedADS", 0] },
-                availableInventory: {
-                    $subtract: [
-                        { $add: [{ $ifNull: ["$currentStock", 0] }, { $ifNull: ["$inboundStock", 0] }] },
-                        { $ifNull: ["$reservedStock", 0] }
-                    ]
-                },
+                availableInventory: isVendor
+                    ? {
+                        $max: [
+                            { $add: [{ $ifNull: ["$currentStock", 0] }, { $ifNull: ["$inboundStock", 0] }] },
+                            0
+                        ]
+                    }
+                    : {
+                        $subtract: [
+                            { $add: [{ $ifNull: ["$currentStock", 0] }, { $ifNull: ["$inboundStock", 0] }] },
+                            { $ifNull: ["$reservedStock", 0] }
+                        ]
+                    },
             }
         },
         {
@@ -3060,6 +4768,16 @@ exports.inventoryForecastCommonPipeline = ({ configId, profileId, fromDate, toDa
                 avg7DaysSales: { $round: ["$salesData.avg7Days", 2] },
                 avg14DaysSales: { $round: ["$salesData.avg14Days", 2] },
                 avg30DaysSales: { $round: ["$salesData.avg30Days", 2] },
+                last7DaysDemand: { $ifNull: ["$salesData.last7DaysOrders", 0] },
+                last14DaysDemand: { $ifNull: ["$salesData.last14DaysOrders", 0] },
+                last30DaysDemand: { $ifNull: ["$salesData.last30DaysOrders", 0] },
+                last60DaysDemand: { $ifNull: ["$salesData.last60DaysOrders", 0] },
+                last90DaysDemand: { $ifNull: ["$salesData.last90DaysOrders", 0] },
+                forecast7Days: { $round: [{ $multiply: ["$salesPerDay", 7] }, 0] },
+                forecast14Days: { $round: [{ $multiply: ["$salesPerDay", 14] }, 0] },
+                forecast30Days: { $round: [{ $multiply: ["$salesPerDay", 30] }, 0] },
+                forecast60Days: { $round: [{ $multiply: ["$salesPerDay", 60] }, 0] },
+                forecast90Days: { $round: [{ $multiply: ["$salesPerDay", 90] }, 0] },
                 salesPerDay: { $round: ["$salesPerDay", 2] },
                 doi: { $round: ["$doi", 2] },
                 reorderPoint: { $round: ["$reorderPoint", 0] },
@@ -3126,7 +4844,52 @@ exports.getInventoryForecastGrid = async (req, res) => {
 
         const skip = (Number(page) - 1) * Number(limit);
 
-        const commonPipeline = this.inventoryForecastCommonPipeline({ configId, profileId, fromDate, toDate, search, status });
+        const vendorCtx = await resolveVendorInventoryContext(configId, profileId);
+        const isVendor = Boolean(vendorCtx?.isVendor && vendorCtx?.activeVendorCfg);
+
+        let vendorSalesSyncInProgress = false;
+        if (isVendor) {
+            const vendorSalesSchema = require("../models/vendorSales.model");
+            const { triggerVendorSalesBackgroundSync, isVendorSalesSyncInFlight } = require("../services/vendorSales.service");
+            const tz = vendorCtx.profile?.timezone || "America/Los_Angeles";
+            const maxAvail = moment().tz(tz).subtract(3, "days").format("YYYY-MM-DD");
+            const effStart = moment(maxAvail).subtract(89, "days").format("YYYY-MM-DD");
+            const allowedAsins = Array.isArray(vendorCtx.allowedAsins) && vendorCtx.allowedAsins.length > 0 ? vendorCtx.allowedAsins : null;
+
+            const existingSalesCount = await vendorSalesSchema.countDocuments({
+                profileId: Number(profileId),
+                vendorId: vendorCtx.vendorId || "",
+                reportDate: { $gte: effStart, $lte: maxAvail },
+                ...(allowedAsins ? { asin: { $in: allowedAsins } } : {}),
+            });
+            if (existingSalesCount === 0) {
+                const cooldownCutoff = new Date(Date.now() - 30 * 60 * 1000);
+                const recentFatal = await reportsSchema.findOne({
+                    profileId: Number(profileId),
+                    adProduct: vendorCtx.vendorId || "VENDOR_SALES",
+                    reportTypeId: "VENDOR_SALES_DAY",
+                    status: "FATAL",
+                    updatedAt: { $gte: cooldownCutoff },
+                }).lean();
+                if (!recentFatal) {
+                    vendorSalesSyncInProgress = true;
+                    triggerVendorSalesBackgroundSync(vendorCtx.profile, effStart, maxAvail, {
+                        vendorId: vendorCtx.vendorId || "",
+                        allowedAsins,
+                    });
+                }
+            } else {
+                vendorSalesSyncInProgress = isVendorSalesSyncInFlight(
+                    vendorCtx.profile.configId,
+                    vendorCtx.profile.profileId,
+                    vendorCtx.vendorId || "",
+                    effStart,
+                    maxAvail
+                );
+            }
+        }
+
+        const commonPipeline = this.inventoryForecastCommonPipeline({ configId, profileId, fromDate, toDate, search, status, vendorCtx });
         const pipeline = [
             ...commonPipeline,
             { $sort: sortStage },
@@ -3140,10 +4903,19 @@ exports.getInventoryForecastGrid = async (req, res) => {
         ]
 
         const data = await inventorySchema.aggregate(pipeline);
+        const rows = (data?.[0]?.data || []).map((row) => ({
+            ...row,
+            productName: row.productName || row.asin || row.sku,
+            expectedStockoutDate: Number(row.salesPerDay) > 0 && Number(row.doi) > 0
+                ? moment().add(Math.round(Number(row.doi)), "days").format("YYYY-MM-DD")
+                : null,
+        }));
 
         return res.status(200).send({
             isSuccess: true,
-            data: data?.[0]?.data || [],
+            accountType: isVendor ? "VENDOR" : "SELLER",
+            vendorSalesSyncInProgress,
+            data: rows,
             totalCount: data?.[0]?.totalCount?.[0]?.count || 0,
         });
 
@@ -3181,7 +4953,8 @@ exports.getInventoryForecastCards = async (req, res) => {
             });
         }
 
-        const commonPipeline = this.inventoryForecastCommonPipeline({ configId, profileId, fromDate, toDate, search, status });
+        const vendorCtx = await resolveVendorInventoryContext(configId, profileId);
+        const commonPipeline = this.inventoryForecastCommonPipeline({ configId, profileId, fromDate, toDate, search, status, vendorCtx });
 
         const pipeline = [
             ...commonPipeline,
@@ -3267,7 +5040,9 @@ exports.getInventoryForecastGraphs = async (req, res) => {
             forecastDays = 30;
         }
 
-        const commonPipeline = this.inventoryForecastCommonPipeline({ configId, profileId, fromDate, toDate, search, status });
+        const vendorCtx = await resolveVendorInventoryContext(configId, profileId);
+        const isVendor = Boolean(vendorCtx?.isVendor && vendorCtx?.activeVendorCfg);
+        const commonPipeline = this.inventoryForecastCommonPipeline({ configId, profileId, fromDate, toDate, search, status, vendorCtx });
 
         const inventoryStatePipeline = [
             ...commonPipeline,
@@ -3339,7 +5114,40 @@ exports.getInventoryForecastGraphs = async (req, res) => {
         const inventoryState = inventoryStateArr?.[0] || null;
         const matchedAsins = matchedAsinsArr?.[0]?.asins || [];
 
-        const salesTrend = await businessProductSalesSchema.aggregate([
+        const salesTrend = isVendor
+            ? await require("../models/vendorSales.model").aggregate([
+                {
+                    $match: {
+                        profileId: Number(profileId),
+                        ...(vendorCtx.vendorId ? { vendorId: vendorCtx.vendorId } : {}),
+                        asin: { $in: matchedAsins },
+                        reportDate: { $gte: startDate, $lte: endDate },
+                    }
+                },
+                {
+                    $group: {
+                        _id: "$reportDate",
+                        totalOrders: {
+                            $sum: {
+                                $cond: [
+                                    { $gt: [{ $ifNull: ["$orderedUnits", 0] }, 0] },
+                                    { $ifNull: ["$orderedUnits", 0] },
+                                    { $ifNull: ["$shippedUnits", 0] },
+                                ]
+                            }
+                        },
+                    }
+                },
+                { $sort: { _id: 1 } },
+                {
+                    $project: {
+                        _id: 0,
+                        date: "$_id",
+                        orders: "$totalOrders",
+                    }
+                }
+            ])
+            : await businessProductSalesSchema.aggregate([
             {
                 $match: {
                     configId,
@@ -3446,6 +5254,7 @@ exports.getInventoryForecastGraphs = async (req, res) => {
 
 // ── Get per-ASIN/SKU aging threshold config ───────────────────────────────────
 exports.getAgingConfig = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getAgingConfig(req, res);
     const configId = req?.config?.configId;
     try {
         const { profileId, asin, sku } = req.body;
@@ -3479,7 +5288,11 @@ exports.saveAgingConfig = async (req, res) => {
         const product = await productListingSchema?.findOne({ profileId: Number(profileId), asin })
         if (!product) return res.status(203).send({ isSuccess: false, message: "Product not found!" });
 
-        await logAudit("INVENTORY_SETTINGS", `Aging configuration for SKU ${sku} updated successfully.`, { itemName: product?.itemName, asin, sku, minOrders, lookbackDays, isEnabled }, req?.user?.id);
+        const previousConfig = await inventoryAgingConfigSchema.findOne({ configId, profileId: Number(profileId), sku }).lean();
+        const previousValue = previousConfig ? { minOrders: previousConfig.minOrders, lookbackDays: previousConfig.lookbackDays, isEnabled: previousConfig.isEnabled } : null;
+        const newValue = { minOrders, lookbackDays, isEnabled };
+
+        await logAudit("INVENTORY_AGING_SETTINGS_UPDATED", `Aging configuration for SKU ${sku} updated successfully.`, { itemName: product?.itemName, asin, sku, minOrders, lookbackDays, isEnabled, previousValue, newValue }, req?.user?.id);
 
         await inventoryAgingConfigSchema.findOneAndUpdate(
             { configId, profileId: Number(profileId), sku },
@@ -3499,30 +5312,25 @@ exports.saveAgingConfig = async (req, res) => {
 
 // ── Aging summary card counts (bucket breakdown) ─────────────────────────────
 exports.getAgingCards = async (req, res) => {
-    const configId = req?.config?.configId;
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getAgingCards(req, res);
     try {
-        const basePipeline = buildInventoryBasePipeline(req);
-
-        const pipeline = [
-            ...basePipeline,
-            {
-                $group: {
-                    _id: null,
-                    bucket30: { $sum: { $cond: [{ $lte: ["$daysLeft", 30] }, 1, 0] } },
-                    bucket60: { $sum: { $cond: [{ $and: [{ $gt: ["$daysLeft", 30] }, { $lte: ["$daysLeft", 60] }] }, 1, 0] } },
-                    bucket90: { $sum: { $cond: [{ $and: [{ $gt: ["$daysLeft", 60] }, { $lte: ["$daysLeft", 90] }] }, 1, 0] } },
-                    bucket180: { $sum: { $cond: [{ $gt: ["$daysLeft", 90] }, 1, 0] } },
-                    deadCount: { $sum: { $cond: [{ $eq: ["$deadInventoryStatus", "DEAD"] }, 1, 0] } },
-                }
-            },
-            { $project: { _id: 0 } }
-        ];
-
-        const result = await inventorySchema.aggregate(pipeline);
-        const agingData = result[0] || {
-            bucket30: 0, bucket60: 0, bucket90: 0, bucket180: 0,
-            deadCount: 0
+        const rows = await fetchEnrichedInventoryRows(req, { includeProductData: false, applyFulfillmentFilter: true });
+        const agingData = {
+            bucket30: 0,
+            bucket60: 0,
+            bucket90: 0,
+            bucket180: 0,
+            deadCount: 0,
         };
+
+        for (const r of rows) {
+            if (r.daysLeft <= 30) agingData.bucket30 += 1;
+            else if (r.daysLeft <= 60) agingData.bucket60 += 1;
+            else if (r.daysLeft <= 90) agingData.bucket90 += 1;
+            else agingData.bucket180 += 1;
+
+            if (r.deadInventoryStatus === "DEAD") agingData.deadCount += 1;
+        }
 
         return res.status(200).send({ isSuccess: true, agingData });
     } catch (e) {
@@ -3536,6 +5344,7 @@ exports.getAgingCards = async (req, res) => {
 
 // ── Aging-filtered inventory grid ─────────────────────────────────────────────
 exports.getAgingInventoryList = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getAgingInventoryList(req, res);
     try {
         let {
             pageNo = 1,
@@ -3549,49 +5358,29 @@ exports.getAgingInventoryList = async (req, res) => {
         pageNo = Number(pageNo);
         perPage = Number(perPage);
 
-        const basePipeline = buildInventoryBasePipeline(req);
+        let rows = await fetchEnrichedInventoryRows(req, { includeProductData: true, applyFulfillmentFilter: true });
+        if (agingBucket) {
+            rows = rows.filter((r) => r.agingBucket === agingBucket);
+        }
+        if (deadOnly) {
+            rows = rows.filter((r) => r.deadInventoryStatus === "DEAD");
+        }
 
-        const pipeline = [
-            ...basePipeline,
-            // Filter by aging bucket if passed
-            ...(agingBucket ? [{ $match: { agingBucket } }] : []),
-            // Filter dead-only if passed
-            ...(deadOnly ? [{ $match: { deadInventoryStatus: "DEAD" } }] : []),
-            {
-                $project: {
-                    _id: 0,
-                    sku: 1, asin: 1, fulfillmentType: 1, status: 1,
-                    currentStock: 1, inboundStock: 1, reservedStock: 1, totalStock: 1,
-                    salesPerDay: { $round: ["$salesPerDay", 2] },
-                    daysLeft: 1,
-                    title: "$productData.title",
-                    image: "$productData.imageUrl",
-                    agingBucket: 1,
-                    deadInventoryStatus: 1,
-                    suggestion: 1,
-                }
-            },
-            ...(sortType
-                ? [{ $sort: { [fieldName]: sortType === "ASC" ? 1 : -1 } }]
-                : [{ $sort: { daysLeft: -1 } }]  // worst aging first
-            ),
-            {
-                $facet: {
-                    metadata: [{ $count: "total" }],
-                    data: [{ $skip: (pageNo - 1) * perPage }, { $limit: perPage }]
-                }
-            }
-        ];
-
-        const result = await inventorySchema.aggregate(pipeline);
-        const totalRecords = result[0]?.metadata[0]?.total || 0;
+        const paged = sortAndPaginateInventory(rows, {
+            pageNo,
+            perPage,
+            fieldName,
+            sortType,
+            defaultSortField: "daysLeft",
+            defaultAsc: false,
+        });
 
         return res.status(200).send({
             isSuccess: true,
-            data: result[0]?.data || [],
-            currentPageNo: pageNo,
-            totalRecords,
-            totalPages: Math.ceil(totalRecords / perPage),
+            data: paged.data,
+            currentPageNo: paged.currentPageNo,
+            totalRecords: paged.totalRecords,
+            totalPages: paged.totalPages,
         });
     } catch (e) {
         write_logs({
@@ -3623,6 +5412,12 @@ exports.cronDetectDeadInventory = async () => {
                 const configId = profile.configId;
                 const profileId = profile.profileId;
 
+                const currentDate = moment().tz(profile.timezone || "Asia/Kolkata").format("YYYY-MM-DD");
+                const deadCronDoc = await cronJobHistorySchema.findOneAndUpdate(
+                    { configId, profileId, cronName: "DetectDeadInventory", historyDate: currentDate },
+                    { $set: { status: "PENDING", "details.startedAt": new Date().toISOString() } },
+                    { upsert: true, new: true }
+                );
                 // 1. Load all aging configs for this profile into a map keyed by SKU
                 const agingConfigs = await inventoryAgingConfigSchema.find({ configId, profileId }).lean();
                 const configMap = {};
@@ -3831,6 +5626,12 @@ exports.cronInventoryForecastAlerts = async () => {
                 const configId = profile.configId;
                 const profileId = profile.profileId;
 
+                const currentDate = moment().tz(profile.timezone || "Asia/Kolkata").format("YYYY-MM-DD");
+                const forecastCronDoc = await cronJobHistorySchema.findOneAndUpdate(
+                    { configId, profileId, cronName: "Inventory Forecast Alerts", historyDate: currentDate },
+                    { $set: { status: "PENDING", "details.startedAt": new Date().toISOString() } },
+                    { upsert: true, new: true }
+                );
                 const commonPipeline = [
                     ...this.inventoryForecastCommonPipeline({ configId, profileId }),
                     { $match: { salesPerDay: { $gt: 0 }, shouldTriggerAlert: true } }
@@ -3883,7 +5684,8 @@ exports.cronInventoryForecastAlerts = async () => {
 
                 if (configuredWarehouses.length > 0) {
                     const latestFcLedger = await fcInventoryLedgerSchema.findOne({
-                        $or: [{ profileId }, { profileId: String(profileId) }],
+                        configId,
+                        profileId: Number(profileId),
                         reportDate: { $exists: true, $ne: null }
                     })
                         .sort({ reportDate: -1 })
@@ -3896,7 +5698,8 @@ exports.cronInventoryForecastAlerts = async () => {
 
                     if (fcReportDate) {
                         const fcMatch = {
-                            $or: [{ profileId }, { profileId: String(profileId) }],
+                            configId,
+                            profileId: Number(profileId),
                             reportDate: fcReportDate
                         };
 
@@ -3922,7 +5725,7 @@ exports.cronInventoryForecastAlerts = async () => {
 
                         // Historical shipments per FC x SKU
                         const shipmentAgg = await fcInventoryLedgerSchema.aggregate([
-                            { $match: { $or: [{ profileId }, { profileId: String(profileId) }] } },
+                            { $match: { configId, profileId: Number(profileId) } },
                             {
                                 $group: {
                                     _id: { fcCode: "$fcCode", sku: "$sku" },
@@ -3970,10 +5773,10 @@ exports.cronInventoryForecastAlerts = async () => {
 
                         // Trigger alert if threshold is breached, stock is urgent/plan shipment, or out of stock
                         const isAlert = (threshold !== null && threshold > 0 && currentQty <= threshold) ||
-                                        (threshold !== null && threshold === 0 && currentQty <= 0) ||
-                                        (whStatus === "URGENT") ||
-                                        (whStatus === "PLAN_SHIPMENT") ||
-                                        (currentQty <= 0 && (wh.transitDays || wh.bufferDays));
+                            (threshold !== null && threshold === 0 && currentQty <= 0) ||
+                            (whStatus === "URGENT") ||
+                            (whStatus === "PLAN_SHIPMENT") ||
+                            (currentQty <= 0 && (wh.transitDays || wh.bufferDays));
 
                         if (isAlert) {
                             const lastNotified = wh.lastNotifiedAt ? moment(wh.lastNotifiedAt) : null;
@@ -4115,8 +5918,22 @@ exports.cronInventoryForecastAlerts = async () => {
                     message: `cronInventoryForecastAlerts: Profile ${profileId} → FC:${warehouseAlertItems.length} Urgent:${urgentItems.length} Plan:${planShipmentItems.length} Overstock:${overstockItems.length}`,
                     log_type: "info"
                 });
+                if (forecastCronDoc?._id) {
+                    await cronJobHistorySchema.findByIdAndUpdate(forecastCronDoc._id, {
+                        status: "COMPLETED",
+                        recordsCount: allAlertItems.length,
+                        $set: { "details.completedAt": new Date().toISOString() }
+                    });
+                }
 
             } catch (profileErr) {
+                if (forecastCronDoc?._id) {
+                    await cronJobHistorySchema.findByIdAndUpdate(forecastCronDoc._id, {
+                        status: "FAILED",
+                        error: profileErr.message,
+                        $set: { "details.failedAt": new Date().toISOString() }
+                    });
+                }
                 cron_logs({
                     message: `cronInventoryForecastAlerts: Profile ${profile.profileId} error → ${profileErr.message}`,
                     log_type: "error"
@@ -4152,6 +5969,12 @@ exports.getWarehousePlanning = async (req, res) => {
         const cleanAsin = asin ? String(asin).trim().toUpperCase() : "";
         const cleanSku = sku ? String(sku).trim() : "";
 
+        let configId = req.body.configId || req.query?.configId || req?.config?.configId || req?.headers?.["x-config-id"];
+        if (!configId) {
+            const prof = await profilesSchema.findOne({ profileId: cleanProfileId }).select("configId").lean();
+            if (prof?.configId) configId = prof.configId;
+        }
+
         // 1. Fetch saved warehouse planning configurations
         const configFilter = { profileId: cleanProfileId };
         if (cleanAsin && cleanSku) {
@@ -4177,187 +6000,297 @@ exports.getWarehousePlanning = async (req, res) => {
         const defaultCoverageDays = asinSetting?.coverageDays ?? globalSetting?.coverageDays ?? 30;
         const defaultAlertThreshold = asinSetting?.alertThreshold ?? globalSetting?.alertThreshold ?? 51;
 
-        // 2. Query warehouse inventory from fcInventoryLedger for the latest sync date
-        const productCondition = {};
-        if (cleanSku && cleanAsin) {
-            productCondition.$or = [{ sku: cleanSku }, { asin: cleanAsin }];
-        } else if (cleanSku) {
-            productCondition.sku = cleanSku;
-        } else if (cleanAsin) {
-            productCondition.asin = cleanAsin;
-        }
+        const vendorCtx = await resolveVendorInventoryContext(configId, cleanProfileId);
+        const isVendor = Boolean(vendorCtx?.isVendor && vendorCtx?.activeVendorCfg);
 
-        const profileCondition = {
-            $or: [{ profileId: cleanProfileId }, { profileId: String(profileId) }]
-        };
+        let targetDate = null;
+        const inventoryMap = new Map();
+        const inTransitMap = new Map();
+        let productMarketplaceAds = 0;
+        const velocityMap = new Map();
+        const allFcCodes = new Set();
+        const poUnitsMap = new Map();
 
-        // Find the latest reportDate specifically for this product
-        let latestLedger = await fcInventoryLedgerSchema.findOne({
-            ...profileCondition,
-            ...productCondition,
-            reportDate: { $exists: true, $ne: null }
-        })
-            .sort({ reportDate: -1 })
-            .select("reportDate")
-            .lean();
+        if (isVendor) {
+            const vendorSalesSchema = require("../models/vendorSales.model");
+            const orderSchema = require("../models/order.model");
 
-        // If not found specifically for this SKU/ASIN, fallback to the profile's latest sync date
-        if (!latestLedger?.reportDate) {
-            latestLedger = await fcInventoryLedgerSchema.findOne({
+            // A. National Vendor stock for this ASIN
+            const vInv = await inventorySchema.findOne({
+                profileId: cleanProfileId,
+                accountType: "VENDOR",
+                ...(vendorCtx.vendorId ? { vendorId: vendorCtx.vendorId } : {}),
+                ...(cleanAsin ? { asin: cleanAsin } : { sku: cleanSku }),
+            }).select("currentStock inboundStock reservedStock vendorMetrics.reportDate").lean();
+
+            const nationalCurrent = Math.max(0, Number(vInv?.currentStock || 0) - Number(vInv?.reservedStock || 0));
+            const nationalInbound = Math.max(0, Number(vInv?.inboundStock || 0));
+            targetDate = vInv?.vendorMetrics?.reportDate || null;
+
+            // B. Consumer Demand ADS from vendorsales (90d lookback, weighted 7d/14d/30d + 60d/90d fallback)
+            const endDate = moment().format("YYYY-MM-DD");
+            const last7DaysDate = moment(endDate).subtract(7, "days").format("YYYY-MM-DD");
+            const last14DaysDate = moment(endDate).subtract(14, "days").format("YYYY-MM-DD");
+            const last30DaysDate = moment(endDate).subtract(30, "days").format("YYYY-MM-DD");
+            const last60DaysDate = moment(endDate).subtract(60, "days").format("YYYY-MM-DD");
+            const last90DaysDate = moment(endDate).subtract(90, "days").format("YYYY-MM-DD");
+
+            const vSalesAgg = await vendorSalesSchema.aggregate([
+                {
+                    $match: {
+                        profileId: cleanProfileId,
+                        ...(vendorCtx.vendorId ? { vendorId: vendorCtx.vendorId } : {}),
+                        asin: cleanAsin,
+                        reportDate: { $gte: last90DaysDate, $lte: endDate },
+                    },
+                },
+                {
+                    $addFields: {
+                        demandUnits: {
+                            $cond: [
+                                { $gt: [{ $ifNull: ["$orderedUnits", 0] }, 0] },
+                                { $ifNull: ["$orderedUnits", 0] },
+                                { $ifNull: ["$shippedUnits", 0] },
+                            ],
+                        },
+                    },
+                },
+                {
+                    $group: {
+                        _id: null,
+                        last7: { $sum: { $cond: [{ $gte: ["$reportDate", last7DaysDate] }, "$demandUnits", 0] } },
+                        last14: { $sum: { $cond: [{ $gte: ["$reportDate", last14DaysDate] }, "$demandUnits", 0] } },
+                        last30: { $sum: { $cond: [{ $gte: ["$reportDate", last30DaysDate] }, "$demandUnits", 0] } },
+                        last60: { $sum: { $cond: [{ $gte: ["$reportDate", last60DaysDate] }, "$demandUnits", 0] } },
+                        last90: { $sum: "$demandUnits" },
+                    },
+                },
+            ]);
+
+            if (vSalesAgg?.[0]) {
+                const s = vSalesAgg[0];
+                const w30 = (s.last7 / 7) * 0.5 + (s.last14 / 14) * 0.3 + (s.last30 / 30) * 0.2;
+                const rawAds = w30 > 0 ? w30 : ((s.last60 / 60) > 0 ? (s.last60 / 60) : (s.last90 / 90));
+                productMarketplaceAds = Math.round(rawAds * 100) / 100;
+            }
+
+            // C. Discover Amazon FCs from Vendor Purchase Orders (shipToParty.partyId)
+            const poBaseMatch = {
+                profileId: cleanProfileId,
+                accountType: "VENDOR",
+                ...(vendorCtx.vendorId ? { vendorId: vendorCtx.vendorId } : {}),
+                "shipToParty.partyId": { $exists: true, $ne: null, $ne: "" },
+            };
+
+            let poFcRows = await orderSchema.aggregate([
+                {
+                    $match: {
+                        ...poBaseMatch,
+                        $or: [{ asin: cleanAsin }, { "vendorOrderItems.asin": cleanAsin }],
+                    },
+                },
+                {
+                    $group: {
+                        _id: "$shipToParty.partyId",
+                        poUnits: { $sum: { $ifNull: ["$quantityOrdered", 1] } },
+                    },
+                },
+            ]);
+
+            if (poFcRows.length === 0) {
+                poFcRows = await orderSchema.aggregate([
+                    { $match: poBaseMatch },
+                    {
+                        $group: {
+                            _id: "$shipToParty.partyId",
+                            poUnits: { $sum: { $ifNull: ["$quantityOrdered", 1] } },
+                        },
+                    },
+                ]);
+            }
+
+            for (const row of poFcRows) {
+                const fc = String(row._id || "").trim().toUpperCase();
+                if (!fc) continue;
+                allFcCodes.add(fc);
+                poUnitsMap.set(fc, Number(row.poUnits || 0));
+            }
+            savedConfigs.forEach((c) => allFcCodes.add(c.warehouseId));
+
+            const totalPoUnits = Array.from(poUnitsMap.values()).reduce((sum, v) => sum + v, 0);
+            const fcCount = Math.max(1, allFcCodes.size);
+            allFcCodes.forEach((fc) => {
+                const poUnits = poUnitsMap.get(fc) || 0;
+                const ratio = totalPoUnits > 0 ? poUnits / totalPoUnits : 1 / fcCount;
+                inventoryMap.set(fc, Math.round(nationalCurrent * ratio));
+                inTransitMap.set(fc, Math.round(nationalInbound * ratio));
+                velocityMap.set(fc, Math.round(productMarketplaceAds * ratio * 100) / 100);
+            });
+        } else {
+            // 2. Query warehouse inventory from fcInventoryLedger for the latest sync date (Seller FBA)
+            const productCondition = {};
+            if (cleanSku && cleanAsin) {
+                productCondition.$or = [{ sku: cleanSku }, { asin: cleanAsin }];
+            } else if (cleanSku) {
+                productCondition.sku = cleanSku;
+            } else if (cleanAsin) {
+                productCondition.asin = cleanAsin;
+            }
+
+            const profileCondition = { profileId: cleanProfileId };
+            if (configId && mongoose.Types.ObjectId.isValid(configId)) {
+                profileCondition.configId = new mongoose.Types.ObjectId(configId);
+            }
+
+            // Find the profile's latest sync date (all products sync together in Amazon ledger)
+            const latestLedger = await fcInventoryLedgerSchema.findOne({
                 ...profileCondition,
                 reportDate: { $exists: true, $ne: null }
             })
                 .sort({ reportDate: -1 })
                 .select("reportDate")
                 .lean();
-        }
 
-        const targetDate = latestLedger?.reportDate || null;
+            targetDate = latestLedger?.reportDate || null;
 
-        const inventoryMap = new Map();
-        const inTransitMap = new Map();
+            // ONLY aggregate for the latest sync date (never sum across multiple dates)
+            if (targetDate) {
+                const ledgerMatch = {
+                    ...profileCondition,
+                    reportDate: targetDate,
+                    ...productCondition,
+                };
 
-        // ONLY aggregate for the latest sync date (never sum across multiple dates)
-        if (targetDate) {
-            const ledgerMatch = {
+                const ledgerRows = await fcInventoryLedgerSchema.aggregate([
+                    { $match: ledgerMatch },
+                    {
+                        $group: {
+                            _id: "$fcCode",
+                            currentQty: { $sum: "$endingWarehouseBalance" },
+                            inTransit: { $sum: "$inTransitBetweenWarehouses" },
+                        }
+                    }
+                ]);
+
+                for (const row of ledgerRows) {
+                    inventoryMap.set(row._id, row.currentQty);
+                    inTransitMap.set(row._id, row.inTransit);
+                }
+            }
+
+            // Calculate product-level marketplace ADS (weighted 7d/14d/30d) as baseline velocity
+            const endDate = moment().format("YYYY-MM-DD");
+            const last7DaysDate = moment(endDate).subtract(7, "days").format("YYYY-MM-DD");
+            const last14DaysDate = moment(endDate).subtract(14, "days").format("YYYY-MM-DD");
+            const last30DaysDate = moment(endDate).subtract(30, "days").format("YYYY-MM-DD");
+
+            const salesProductFilter = [];
+            if (cleanAsin) salesProductFilter.push({ asin: cleanAsin });
+            if (cleanSku) salesProductFilter.push({ sku: cleanSku });
+
+            const salesMatch = {
                 ...profileCondition,
-                reportDate: targetDate,
-                ...productCondition,
+                reportDate: { $gte: last30DaysDate, $lte: endDate },
+                ...(salesProductFilter.length > 1 ? { $or: salesProductFilter } : salesProductFilter[0] || {})
             };
 
-            const ledgerRows = await fcInventoryLedgerSchema.aggregate([
-                { $match: ledgerMatch },
+            const salesAgg = await businessProductSalesSchema.aggregate([
+                { $match: salesMatch },
                 {
                     $group: {
-                        _id: "$fcCode",
-                        currentQty: { $sum: "$endingWarehouseBalance" },
-                        inTransit: { $sum: "$inTransitBetweenWarehouses" },
+                        _id: null,
+                        last7DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last7DaysDate] }, "$orders", 0] } },
+                        last14DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last14DaysDate] }, "$orders", 0] } },
+                        last30DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last30DaysDate] }, "$orders", 0] } },
+                    }
+                },
+                {
+                    $addFields: {
+                        avg7Days: { $divide: ["$last7DaysOrders", 7] },
+                        avg14Days: { $divide: ["$last14DaysOrders", 14] },
+                        avg30Days: { $divide: ["$last30DaysOrders", 30] },
+                    }
+                },
+                {
+                    $addFields: {
+                        weightedADS: {
+                            $add: [
+                                { $multiply: ["$avg7Days", 0.5] },
+                                { $multiply: ["$avg14Days", 0.3] },
+                                { $multiply: ["$avg30Days", 0.2] }
+                            ]
+                        }
                     }
                 }
             ]);
 
-            for (const row of ledgerRows) {
-                inventoryMap.set(row._id, row.currentQty);
-                inTransitMap.set(row._id, row.inTransit);
-            }
-        }
+            productMarketplaceAds = salesAgg?.[0]?.weightedADS ? Math.round(salesAgg[0].weightedADS * 100) / 100 : 0;
 
-        // Calculate product-level marketplace ADS (weighted 7d/14d/30d) as baseline velocity
-        const endDate = moment().format("YYYY-MM-DD");
-        const last7DaysDate = moment(endDate).subtract(7, "days").format("YYYY-MM-DD");
-        const last14DaysDate = moment(endDate).subtract(14, "days").format("YYYY-MM-DD");
-        const last30DaysDate = moment(endDate).subtract(30, "days").format("YYYY-MM-DD");
+            // Calculate warehouse-specific daily sales velocity (ADS) from historical customer shipments (last 30 days)
+            const shipmentMatch = {
+                ...profileCondition,
+                reportDate: { $gte: last30DaysDate, $lte: endDate },
+                ...productCondition,
+            };
 
-        const salesProductFilter = [];
-        if (cleanAsin) salesProductFilter.push({ asin: cleanAsin });
-        if (cleanSku) salesProductFilter.push({ sku: cleanSku });
-
-        const salesMatch = {
-            ...profileCondition,
-            reportDate: { $gte: last30DaysDate, $lte: endDate },
-            ...(salesProductFilter.length > 1 ? { $or: salesProductFilter } : salesProductFilter[0] || {})
-        };
-
-        const salesAgg = await businessProductSalesSchema.aggregate([
-            { $match: salesMatch },
-            {
-                $group: {
-                    _id: null,
-                    last7DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last7DaysDate] }, "$orders", 0] } },
-                    last14DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last14DaysDate] }, "$orders", 0] } },
-                    last30DaysOrders: { $sum: { $cond: [{ $gte: ["$reportDate", last30DaysDate] }, "$orders", 0] } },
-                }
-            },
-            {
-                $addFields: {
-                    avg7Days: { $divide: ["$last7DaysOrders", 7] },
-                    avg14Days: { $divide: ["$last14DaysOrders", 14] },
-                    avg30Days: { $divide: ["$last30DaysOrders", 30] },
-                }
-            },
-            {
-                $addFields: {
-                    weightedADS: {
-                        $add: [
-                            { $multiply: ["$avg7Days", 0.5] },
-                            { $multiply: ["$avg14Days", 0.3] },
-                            { $multiply: ["$avg30Days", 0.2] }
-                        ]
+            const shipmentRows = await fcInventoryLedgerSchema.aggregate([
+                { $match: shipmentMatch },
+                {
+                    $group: {
+                        _id: "$fcCode",
+                        totalShipments: { $sum: { $abs: "$customerShipments" } },
+                        distinctDates: { $addToSet: "$reportDate" }
                     }
                 }
-            }
-        ]);
+            ]);
 
-        const productMarketplaceAds = salesAgg?.[0]?.weightedADS ? Math.round(salesAgg[0].weightedADS * 100) / 100 : 0;
+            const totalLedgerShipments = shipmentRows.reduce((acc, row) => acc + (row.totalShipments || 0), 0);
 
-        // Calculate warehouse-specific daily sales velocity (ADS) from historical customer shipments
-        const shipmentMatch = {
-            ...profileCondition,
-            ...productCondition,
-        };
-
-        const shipmentRows = await fcInventoryLedgerSchema.aggregate([
-            { $match: shipmentMatch },
-            {
-                $group: {
-                    _id: "$fcCode",
-                    totalShipments: { $sum: { $abs: "$customerShipments" } },
-                    distinctDates: { $addToSet: "$reportDate" }
+            if (totalLedgerShipments > 0) {
+                for (const s of shipmentRows) {
+                    if (productMarketplaceAds > 0) {
+                        const ratio = s.totalShipments / totalLedgerShipments;
+                        velocityMap.set(s._id, Math.round(productMarketplaceAds * ratio * 100) / 100);
+                    } else {
+                        const days = Math.max(1, s.distinctDates?.length || 1);
+                        const ads = Math.round((s.totalShipments / days) * 100) / 100;
+                        velocityMap.set(s._id, ads);
+                    }
                 }
-            }
-        ]);
-
-        const totalLedgerShipments = shipmentRows.reduce((acc, row) => acc + (row.totalShipments || 0), 0);
-        const velocityMap = new Map();
-
-        if (totalLedgerShipments > 0) {
-            // Distribute product ADS based on historical customer shipment proportions across warehouses
-            for (const s of shipmentRows) {
-                if (productMarketplaceAds > 0) {
-                    const ratio = s.totalShipments / totalLedgerShipments;
-                    velocityMap.set(s._id, Math.round(productMarketplaceAds * ratio * 100) / 100);
-                } else {
-                    const days = Math.max(1, s.distinctDates?.length || 1);
-                    const ads = Math.round((s.totalShipments / days) * 100) / 100;
-                    velocityMap.set(s._id, ads);
-                }
-            }
-        } else if (productMarketplaceAds > 0) {
-            // When ledger customerShipments is 0 (or sync window has 0 ledger outbound records),
-            // distribute product ADS proportionally across warehouses holding inventory (currentQty + inTransit)
-            let totalStockHeld = 0;
-            inventoryMap.forEach((qty, fc) => {
-                const transit = inTransitMap.get(fc) || 0;
-                totalStockHeld += (qty + transit);
-            });
-
-            if (totalStockHeld > 0) {
+            } else if (productMarketplaceAds > 0) {
+                let totalStockHeld = 0;
                 inventoryMap.forEach((qty, fc) => {
                     const transit = inTransitMap.get(fc) || 0;
-                    const stock = qty + transit;
-                    if (stock > 0) {
-                        const ratio = stock / totalStockHeld;
-                        velocityMap.set(fc, Math.round(productMarketplaceAds * ratio * 100) / 100);
-                    } else {
-                        velocityMap.set(fc, 0);
-                    }
+                    totalStockHeld += (qty + transit);
                 });
-            } else if (inventoryMap.size > 0) {
-                const splitAds = Math.round((productMarketplaceAds / inventoryMap.size) * 100) / 100;
-                inventoryMap.forEach((_, fc) => velocityMap.set(fc, splitAds));
+
+                if (totalStockHeld > 0) {
+                    inventoryMap.forEach((qty, fc) => {
+                        const transit = inTransitMap.get(fc) || 0;
+                        const stock = qty + transit;
+                        if (stock > 0) {
+                            const ratio = stock / totalStockHeld;
+                            velocityMap.set(fc, Math.round(productMarketplaceAds * ratio * 100) / 100);
+                        } else {
+                            velocityMap.set(fc, 0);
+                        }
+                    });
+                } else if (inventoryMap.size > 0) {
+                    const splitAds = Math.round((productMarketplaceAds / inventoryMap.size) * 100) / 100;
+                    inventoryMap.forEach((_, fc) => velocityMap.set(fc, splitAds));
+                }
             }
-        }
 
-        // 3. Collect distinct FC codes
-        const allFcCodes = new Set();
-        Array.from(inventoryMap.keys()).forEach(fc => allFcCodes.add(fc));
-        Array.from(velocityMap.keys()).forEach(fc => allFcCodes.add(fc));
-        savedConfigs.forEach(c => allFcCodes.add(c.warehouseId));
+            // 3. Collect distinct FC codes
+            Array.from(inventoryMap.keys()).forEach(fc => allFcCodes.add(fc));
+            Array.from(velocityMap.keys()).forEach(fc => allFcCodes.add(fc));
+            savedConfigs.forEach(c => allFcCodes.add(c.warehouseId));
 
-        // If no SKU-specific FCs found yet, discover active FCs for this profile
-        if (allFcCodes.size === 0) {
-            const profileFcs = await fcInventoryLedgerSchema.distinct("fcCode", profileCondition);
-            profileFcs.forEach(fc => allFcCodes.add(fc));
+            // If no SKU-specific FCs found yet, discover active FCs for this profile
+            if (allFcCodes.size === 0) {
+                const profileFcs = await fcInventoryLedgerSchema.distinct("fcCode", profileCondition);
+                profileFcs.forEach(fc => allFcCodes.add(fc));
+            }
         }
 
         // Fallback to marketplace country master FCs if still empty
@@ -4478,6 +6411,8 @@ exports.getWarehousePlanning = async (req, res) => {
 
         return res.status(200).json({
             isSuccess: true,
+            isVendor,
+            isEstimatedAllocation: isVendor,
             message: "Warehouse planning data fetched successfully.",
             data: result,
             totalWarehouses: result.length,

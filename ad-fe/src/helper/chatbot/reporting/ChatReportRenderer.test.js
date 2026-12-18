@@ -33,7 +33,7 @@ describe("ChatReportRenderer", () => {
     const dataSections = [...container.querySelectorAll("details.report-table-details")];
     expect(dataSections.length).toBeGreaterThan(0);
     dataSections.forEach(section => expect(section).not.toHaveAttribute("open"));
-    expect(container.querySelector("details.report-data-notes")).not.toHaveAttribute("open");
+    expect(container.querySelector("details.report-data-notes")).toBeNull();
     expect(screen.getByText(/Key metrics/)).toBeInTheDocument();
   });
 
@@ -68,7 +68,7 @@ describe("ChatReportRenderer", () => {
     expect(screen.getByText("Sales")).toBeInTheDocument();
     expect(screen.getByText("ACOS")).toBeInTheDocument();
     expect(screen.getByText("ROAS")).toBeInTheDocument();
-    expect(screen.getAllByText("Orders")).toHaveLength(2); // Card and friendly table header.
+    expect(screen.getAllByText("Purchases")).toHaveLength(2); // Card and friendly table header.
     expect(screen.getByText("CPC")).toBeInTheDocument();
     expect(screen.getByText("Conversion rate")).toBeInTheDocument();
 
@@ -163,7 +163,7 @@ describe("ChatReportRenderer", () => {
 
     render(<ChatReportRenderer report={report} />);
 
-    expect(screen.getByText("More information needed")).toBeInTheDocument();
+    expect(screen.getByText("Here's what I can tell you")).toBeInTheDocument();
   });
 
   test("Step 8: follow-up chips pass structured request object to onFollowUp handler", () => {
@@ -186,5 +186,83 @@ describe("ChatReportRenderer", () => {
     expect(passedItem.request).toBeDefined();
     expect(passedItem.request.category).toBe("comparison");
     expect(passedItem.request.profileIds).toEqual(["1001"]);
+  });
+
+  test("a single-value report hides the aggregate table that just restates the KPI card", () => {
+    const report = {
+      status: "ok",
+      category: "summary",
+      cards: [{ metric: "acos", label: "ACOS", value: 17.3, unit: "percent" }],
+      blocks: [{ type: "table", datasetId: "agg", title: "Performance" }],
+      datasets: [{
+        id: "agg",
+        columns: [
+          { key: "adType", type: "string" },
+          { key: "name", type: "string" },
+          { key: "acos", type: "number", unit: "percent" },
+        ],
+        rows: [{ adType: "SP", name: "Tagdo", acos: 17.3 }],
+      }],
+    };
+    const { container } = render(<ChatReportRenderer report={report} />);
+    expect(screen.getByText("ACOS")).toBeInTheDocument(); // KPI card stays
+    expect(container.querySelector("table")).toBeNull(); // duplicate table gone
+  });
+
+  const settlingNotes = [
+    "IMPORT_COVERAGE_UNVERIFIED",
+    "Attributed sales and orders may mature within their attribution window; imported figures are provisional.",
+  ];
+  const settlingReport = (current, freshness) => ({
+    status: "ok",
+    category: "summary",
+    freshness,
+    periods: [{ current }],
+    scope: { profiles: [{ attributionWindows: { SP: 7 } }] },
+    warnings: settlingNotes,
+    cards: [{ metric: "acos", label: "ACOS", value: 17.3, unit: "percent" }],
+    blocks: [],
+    datasets: [],
+  });
+
+  test("the 'still settling' note is hidden on a verified, fully-settled period", () => {
+    const report = settlingReport(
+      { fromDate: "2026-09-01", toDate: "2026-09-07" }, // ~6 weeks old
+      { status: "verified", dataAsOf: "2026-10-23T00:00:00Z" },
+    );
+    render(<ChatReportRenderer report={report} />);
+    expect(screen.queryByText(/About these numbers/)).toBeNull();
+    expect(screen.queryByText(/still updating/)).toBeNull();
+  });
+
+  test("the 'still settling' note still shows for a recent period inside the attribution window", () => {
+    const report = settlingReport(
+      { fromDate: "2026-10-22", toDate: "2026-10-22" }, // yesterday
+      { status: "verified", dataAsOf: "2026-10-23T00:00:00Z" },
+    );
+    render(<ChatReportRenderer report={report} />);
+    expect(screen.queryByText(/About these numbers/)).toBeNull();
+    expect(screen.queryByText(/still updating/)).toBeNull();
+  });
+
+  test("a per-entity breakdown table still renders even with a single row", () => {
+    const report = {
+      status: "ok",
+      category: "change",
+      cards: [{ metric: "acos", label: "ACOS", value: 17.3, unit: "percent" }],
+      blocks: [{ type: "table", datasetId: "bd", title: "By campaign" }],
+      datasets: [{
+        id: "bd",
+        columns: [
+          { key: "campaignId", type: "string" },
+          { key: "name", type: "string" },
+          { key: "acos", type: "number", unit: "percent" },
+        ],
+        rows: [{ campaignId: "777", name: "A-2073-Men-Raincoat", acos: 17.3 }],
+      }],
+    };
+    const { container } = render(<ChatReportRenderer report={report} />);
+    expect(container.querySelector("table")).not.toBeNull();
+    expect(screen.getByText("A-2073-Men-Raincoat")).toBeInTheDocument();
   });
 });

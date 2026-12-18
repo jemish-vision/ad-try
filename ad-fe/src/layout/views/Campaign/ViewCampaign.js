@@ -11,7 +11,6 @@ import {
   ApiHistory,
   ApiCampainListing,
 } from "../../../api-wrapper/campaign/ApiCampaign";
-import { ApiSearchTermCampaign } from "../../../api-wrapper/search-term/ApiSearchTerm";
 import { ProfileContext } from "../../../helper/usecontext/useContext";
 import moment from "moment-timezone";
 import { Accordion } from "../../../components/ui/accordion";
@@ -32,12 +31,14 @@ import { ApiUpdatePlacementBid } from "../../../api-wrapper/placement/ApiPlaceme
 import Chart from "../../../helper/charts/Chart";
 import AdGroupsSection from "./Campagin/AdGroupsSection";
 import TargetingSection from "./Campagin/TargetingSection";
+import SearchTermSection from "./Campagin/SearchTermSection";
 import { Search, History } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import Breadcrumb from "../../../common/components/Breadcrumb";
 import { FiClock, FiUser } from "react-icons/fi";
 import openCampaignViewInNewTab from "../../../utility/campaignNavigation";
-import { formatAmazonChangeType, isAdGroupLevelChange } from "../../../utility/targetingUtils";
+import { formatAmazonChangeType, isAdGroupLevelChange, getStatusBadgeProps } from "../../../utility/targetingUtils";
+import { getCurrencySymbol as moneySymbol, getActiveCurrencyCode as currencyCodeForSymbol } from "../../../utility/regionalNumberFormat";
 
 function ViewCampaign(props) {
   const { t } = useTranslation();
@@ -46,9 +47,8 @@ function ViewCampaign(props) {
   const dispatch = useDispatch();
 
   const { campaignDate, campaignDetails, viewPress } = props;
-  const [date, setDate] = useState([]);
+  const [date, setDate] = useState(() => campaignDate || []);
   const [status, setStatus] = useState("");
-  const [searchTermStatus, setSearchTermStatus] = useState("");
   const [keywordStatus, setKeywordStatus] = useState("");
   const [productAds, setProductAds] = useState([]);
   const [keywordId, setKeywordId] = useState();
@@ -58,7 +58,7 @@ function ViewCampaign(props) {
   const [activeEventKey, setActiveEventKey] = useState("0");
   const [bidValue, setBidValue] = useState("");
   const [error, setError] = useState("");
-  const [currency, setCurrency] = useState("₹");
+  const [currency] = useState(() => moneySymbol(currencyCodeForSymbol()).trim());
   const [perPage, setPerPage] = useState(firstPageRows);
   const [historyData, setHistoryData] = useState();
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -91,7 +91,7 @@ function ViewCampaign(props) {
             }
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }
   }, [viewPress, profileId?.value, campaignDetails?.campaignId, campaignDetails?.name]);
 
@@ -123,7 +123,6 @@ function ViewCampaign(props) {
 
   // AG Grid refs
   const adGroupGridRef = useRef(null);
-  const searchTermGridRef = useRef(null);
   const placementGridRef = useRef(null);
   const historyGridRef = useRef(null);
   const keywordGridRef = useRef(null);
@@ -131,7 +130,6 @@ function ViewCampaign(props) {
 
   // Pagination state for AG Grid tables
   const [adGroupArg, setAdGroupArg] = useState({ pageNo: 1, perPage: firstPageRows });
-  const [searchTermArg, setSearchTermArg] = useState({ pageNo: 1, perPage: firstPageRows });
   const [historyArg, setHistoryArg] = useState({ pageNo: 1, perPage: firstPageRows });
   const [historyDateOption, setHistoryDateOption] = useState("all");
 
@@ -186,7 +184,7 @@ function ViewCampaign(props) {
       campaignIds: [campaignId],
       ...(Boolean(placement === "Top of Search") && { topOfSearchBid: newBid }),
       ...(Boolean(placement === "Rest of Search") && { restOfSearchBid: newBid }),
-      ...(Boolean(placement === "Product pages") && { productPageBid: newBid }),
+      ...(Boolean(placement === "Product Pages") && { productPageBid: newBid }),
     };
     await ApiUpdatePlacementBid(payload)
       .then(async (e) => {
@@ -251,7 +249,7 @@ function ViewCampaign(props) {
     },
     { headerName: t("roas"), field: "roas" },
     {
-      headerName: t("Orders"),
+      headerName: t("Purchases"),
       field: "orders",
       cellRenderer: (params) => CurrencyFormat(params.value ?? 0),
     },
@@ -410,7 +408,7 @@ function ViewCampaign(props) {
       },
     },
     {
-      headerName: t("Orders"),
+      headerName: t("Purchases"),
       field: "totalOrders",
       sortable: true,
       resizable: true,
@@ -452,114 +450,6 @@ function ViewCampaign(props) {
       },
     },
   ], [t, selectedRows, selectAll, grpData]);
-
-  const searchTermColumns = useMemo(() => [
-    {
-      headerName: t("customerSearchTerm"),
-      field: "productName",
-      width: 350,
-      pinned: "left",
-      lockPinned: true,
-      sortable: true,
-      resizable: true,
-      wrapText: true,
-      autoHeight: true,
-      cellRenderer: (params) => {
-        const row = params.data;
-        if (!row) return null;
-        return (
-          <div className="flex items-center gap-3" style={{ color: "blue", padding: "10px 0" }}>
-            <div>
-              {row?.isTotalRow ? (
-                <b className="text-dark">{row?.productName}</b>
-              ) : (
-                <>
-                  <p className="text-dark">{row?.productName}</p>
-                  <b className="m-0 text-black">
-                    {(row.searchTerm !== row.productName) ? `${t("asins")}:` : ""}
-                    {row.searchTerm !== row.productName ? ` ${row?.searchTerm}`.toUpperCase() : ""}
-                  </b>
-                </>
-              )}
-            </div>
-          </div>
-        );
-      },
-    },
-    {
-      headerName: t("impressions"),
-      field: "totalImpressions",
-      width: 140,
-      sortable: true,
-      resizable: true,
-      cellRenderer: (params) => CurrencyFormat(params.value ?? 0) || "-",
-    },
-    {
-      headerName: t("clicks"),
-      field: "totalClicks",
-      sortable: true,
-      resizable: true,
-      cellRenderer: (params) => CurrencyFormat(params.value ?? 0) || "-",
-    },
-    {
-      headerName: t("sales"),
-      field: "totalSales",
-      sortable: true,
-      resizable: true,
-      cellRenderer: (params) => params.value ? CurrencyCode(params.value) : "-",
-    },
-    {
-      headerName: t("Orders"),
-      field: "totalOrders",
-      width: 110,
-      sortable: true,
-      resizable: true,
-      cellRenderer: (params) => CurrencyFormat(params.value ?? 0) || "-",
-    },
-    {
-      headerName: t("spend"),
-      field: "totalSpend",
-      sortable: true,
-      resizable: true,
-      cellRenderer: (params) => params.value ? CurrencyCode(params.value) : "-",
-    },
-    {
-      headerName: t("acos"),
-      field: "totalAcos",
-      sortable: true,
-      resizable: true,
-      cellRenderer: (params) => `${params.value}%` || "-",
-    },
-    {
-      headerName: t("roas"),
-      field: "totalRoas",
-      sortable: true,
-      resizable: true,
-      cellRenderer: (params) => `${params.value}` || "-",
-    },
-    {
-      headerName: t("ctr"),
-      field: "totalCtr",
-      sortable: true,
-      resizable: true,
-      cellRenderer: (params) => `${params.value}%` || "-",
-    },
-    {
-      headerName: t("cpc"),
-      field: "totalCpc",
-      sortable: true,
-      resizable: true,
-      cellRenderer: (params) => params.value ? CurrencyCode(params.value) : "-",
-    },
-    {
-      headerName: t("conversionRate"),
-      field: "totalCvr",
-      width: 180,
-      sortable: true,
-      resizable: true,
-      cellRenderer: (params) => `${params.value}%` || "-",
-    },
-  ], [t]);
 
   const keywordColumns = useMemo(() => [
     {
@@ -618,7 +508,7 @@ function ViewCampaign(props) {
       cellRenderer: (params) => `${params.value}` || "-",
     },
     {
-      headerName: t("Orders"),
+      headerName: t("Purchases"),
       field: "orders",
       sortable: true,
       resizable: true,
@@ -701,7 +591,7 @@ function ViewCampaign(props) {
       cellRenderer: (params) => `${params.value}` || "-",
     },
     {
-      headerName: t("Orders"),
+      headerName: t("Purchases"),
       field: "orders",
       sortable: true,
       resizable: true,
@@ -852,6 +742,16 @@ function ViewCampaign(props) {
             </div>
           );
         }
+        const statusBadge = getStatusBadgeProps(val);
+        if (statusBadge) {
+          return (
+            <div className="flex items-center h-full">
+              <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${statusBadge.className}`} title={t(statusBadge.label)}>
+                {t(statusBadge.label)}
+              </span>
+            </div>
+          );
+        }
         const formatted = !isNaN(Number(val)) ? CurrencyFormat(val) : val;
         return (
           <div className="flex items-center h-full">
@@ -877,6 +777,16 @@ function ViewCampaign(props) {
           return (
             <div className="flex items-center h-full">
               <span className="text-slate-400">—</span>
+            </div>
+          );
+        }
+        const statusBadge = getStatusBadgeProps(val);
+        if (statusBadge) {
+          return (
+            <div className="flex items-center h-full">
+              <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${statusBadge.className}`} title={t(statusBadge.label)}>
+                {t(statusBadge.label)}
+              </span>
             </div>
           );
         }
@@ -995,14 +905,9 @@ function ViewCampaign(props) {
 
   // ─── Data State ───────────────────────────────────────────────────────────
 
-  const [searchTermData, setSearchTermData] = useState();
-  const [searchTermLoading, setSearchTermLoading] = useState(false);
   const [grpRowsPerPage, setGrpRowRowsPerPage] = useState(firstPageRows);
-  const [searchTermRowsPerPage, setSearchTermRowsPerPage] = useState(firstPageRows);
   const [grpTotalRecords, setgrpTotalRecords] = useState(0);
-  const [searchTermTotalRecords, setSearchTermTotalRecords] = useState(0);
   const [grpCurrentPage, setgrpCurrentPage] = useState(1);
-  const [searchTermCurrentPage, setSearchTermCurrentPage] = useState(1);
   const [keywordData, setkeywordData] = useState();
   const [keyRowsPerPage, setkeyRowRowsPerPage] = useState(firstPageRows);
   const [keyTotalRecords, setkeyTotalRecords] = useState(0);
@@ -1079,38 +984,6 @@ function ViewCampaign(props) {
         .catch(() => { })
         .finally(() => {
           setTotalsLoading(false);
-        });
-    }
-  };
-
-  const getSearchTermData = (searchTermPage, searchTermPerPage, ...args) => {
-    if (profileId?.value && selectedAdType && fromDateStr && effectiveCampaignId) {
-      setSearchTermLoading(true);
-      const data = {
-        profileId: profileId.value,
-        fromDate: fromDateStr,
-        toDate: toDateStr,
-        searchTermPageNo: searchTermPage || searchTermCurrentPage,
-        searchTermPerPage: searchTermPerPage || searchTermRowsPerPage,
-        status: searchTermStatus,
-        fieldName: 'totalSales',
-        sortType: 'DESC',
-        ...args?.[0],
-      };
-      ApiSearchTermCampaign(effectiveCampaignId, data)
-        .then((res) => {
-          if (res?.isSuccess) {
-            if (res?.totalRow && res?.getSearchTermData?.length) {
-              setSearchTermData([...res?.getSearchTermData, { ...res?.totalRow, isTotalRow: true }]);
-            } else {
-              setSearchTermData(res.getSearchTermData);
-            }
-            setSearchTermTotalRecords(res.totalSearchTermData);
-          }
-        })
-        .catch(() => { })
-        .finally(() => {
-          setSearchTermLoading(false);
         });
     }
   };
@@ -1209,12 +1082,6 @@ function ViewCampaign(props) {
     effectiveCampaignDetails?.name,
   ]);
 
-  useEffect(() => {
-    if (viewPress && profileId?.value && effectiveCampaignId && fromDateStr && activeAccordionKeys.includes("3")) {
-      getSearchTermData();
-    }
-  }, [viewPress, activeAccordionKeys, fromDateStr, toDateStr, profileId?.value, selectedAdType, searchTermStatus, effectiveCampaignId]);
-
   // ─── Memoised derived data ────────────────────────────────────────────────
 
   const summaryAdGroupData = useMemo(() => {
@@ -1243,16 +1110,7 @@ function ViewCampaign(props) {
     return [summaryRow, ...(grpData ?? [])];
   }, [summaryAdGroupData, grpData]);
 
-  const tableData = useMemo(() => searchTermData, [searchTermData]);
-
   // ─── Sort handlers ────────────────────────────────────────────────────────
-
-  const handleSearchTermSortChanged = (e) => {
-    const sortModel = e.columns;
-    if (!sortModel || sortModel.length === 0) return;
-    const { colId, sortDef: { direction: sort } } = sortModel?.reverse()?.[0];
-    getSearchTermData(searchTermCurrentPage, searchTermRowsPerPage, { fieldName: colId, ...(sort && { sortType: sort === "asc" ? "ASC" : "DESC" }) });
-  };
 
   // ─── Misc handlers ────────────────────────────────────────────────────────
 
@@ -1392,10 +1250,9 @@ function ViewCampaign(props) {
                 <span className="font-semibold mr-1.5 text-slate-700 dark:text-slate-300">{t("Schedule")}:</span>
                 <span className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-white border border-slate-300 dark:border-slate-700 shadow-xs">
                   {(campaignData?.[0]?.startDate || effectiveCampaignDetails?.startDate) ? (
-                    `${moment(campaignData?.[0]?.startDate || effectiveCampaignDetails?.startDate).format("MMM DD, YYYY")} - ${
-                      Boolean(campaignData?.[0]?.endDate || effectiveCampaignDetails?.endDate)
-                        ? moment(campaignData?.[0]?.endDate || effectiveCampaignDetails?.endDate).format("MMM DD, YYYY")
-                        : "No end date"
+                    `${moment(campaignData?.[0]?.startDate || effectiveCampaignDetails?.startDate).format("MMM DD, YYYY")} - ${Boolean(campaignData?.[0]?.endDate || effectiveCampaignDetails?.endDate)
+                      ? moment(campaignData?.[0]?.endDate || effectiveCampaignDetails?.endDate).format("MMM DD, YYYY")
+                      : "No end date"
                     }`
                   ) : (
                     "No schedule available"
@@ -1404,10 +1261,10 @@ function ViewCampaign(props) {
               </div>
               <div className="flex items-center">
                 <span className="font-semibold mr-1.5 text-slate-700 dark:text-slate-300">{t("Budget")}:</span>
-                <span className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-white border border-slate-300 dark:border-slate-700 shadow-xs capitalize">
+                <span className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-white border border-slate-300 dark:border-slate-700 shadow-xs uppercase">
                   {CurrencyCode(campaignData?.[0]?.budget ?? effectiveCampaignDetails?.budget ?? 0)}
                   {(campaignData?.[0]?.budgetType || effectiveCampaignDetails?.budgetType)
-                    ? ` - ${campaignData?.[0]?.budgetType || effectiveCampaignDetails?.budgetType}`
+                    ? ` - ${String(campaignData?.[0]?.budgetType || effectiveCampaignDetails?.budgetType).toUpperCase()}`
                     : ""}
                 </span>
               </div>
@@ -1416,7 +1273,7 @@ function ViewCampaign(props) {
         </div>
 
         {/* ── KPI Cards + Chart ── */}
-        <Chart chartLoading={chartLoading} isTotalsLoading={totalsLoading} chartData={chartData} totalRow={sumOfValues} id="view-campaign-chart" />
+        <Chart chartLoading={chartLoading} isTotalsLoading={totalsLoading} chartData={chartData} totalRow={sumOfValues} id="view-campaign-chart" chartId="ViewCampaign" />
 
         {/* ── Accordions ── */}
         <Accordion
@@ -1468,6 +1325,7 @@ function ViewCampaign(props) {
                     <AgTable
                       ref={placementGridRef}
                       tableId="placement-table"
+                      loading={totalsLoading}
                       rowData={placementData ?? []}
                       columnDefs={placementColumns}
                       totalRecords={placementData?.length ?? 0}
@@ -1511,7 +1369,7 @@ function ViewCampaign(props) {
                           <thead className="sticky top-0 z-10 text-xs text-slate-700 dark:text-slate-300 uppercase bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-800 font-semibold shadow-sm">
                             <tr>
                               <th className="px-4 py-3.5 text-center whitespace-nowrap bg-slate-100/50 dark:bg-slate-800 border-r border-slate-200 dark:border-slate-800">{type === 0 ? t("day") : type === 1 ? t("week") : t("month")}</th>
-                              {[t("spend"), t("sales"), t("acos"), t("roas"), t("Orders"), t("impressions"), t("cpc"), t("clicks"), t("units"), t("conversion"), t("cvr"), t("ctr"), t("costPerOrder"), t("avgSalesPrice")].map(h => (
+                              {[t("spend"), t("sales"), t("acos"), t("roas"), t("Purchases"), t("impressions"), t("cpc"), t("clicks"), t("units"), t("conversion"), t("cvr"), t("ctr"), t("costPerOrder"), t("avgSalesPrice")].map(h => (
                                 <th key={h} className="px-4 py-3.5 text-center whitespace-nowrap border-r border-slate-200 dark:border-slate-800 last:border-r-0">{h}</th>
                               ))}
                             </tr>
@@ -1586,50 +1444,16 @@ function ViewCampaign(props) {
             </Accordion.Body>
           </Accordion.Item>
 
-          {/* Search Terms AG Grid */}
+          {/* Search Terms Section */}
           <Accordion.Item eventKey="3">
             <Accordion.Header>{t("searchTerm")}</Accordion.Header>
             <Accordion.Body className="p-0">
-              <div className="w-full overflow-hidden">
-                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/50">
-                  <div className="flex items-center gap-2">
-                    <div className="p-1.5 rounded-lg bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
-                      <Search className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <h5 className="text-base font-bold text-slate-800 dark:text-slate-100 m-0">
-                        {t("searchTerm")}
-                      </h5>
-                      <span className="text-xs text-slate-500 dark:text-slate-400">
-                        {searchTermTotalRecords || 0} {(searchTermTotalRecords || 0) === 1 ? t("record") : t("records")}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-                <div className="data_table" id="searchterm-view-table">
-                  <AgTable
-                    ref={searchTermGridRef}
-                    tableId="searchterm-view-table"
-                    loading={searchTermLoading}
-                    isLoading={searchTermLoading}
-                    rowData={tableData}
-                    columnDefs={searchTermColumns}
-                    totalRecords={searchTermTotalRecords || 0}
-                    perPage={searchTermRowsPerPage}
-                    currentPage={searchTermCurrentPage}
-                    onPageChange={(page) => {
-                      setSearchTermCurrentPage(page);
-                      getSearchTermData(page, searchTermRowsPerPage);
-                    }}
-                    onPerPageChange={(newPerPage) => {
-                      setSearchTermRowsPerPage(newPerPage);
-                      getSearchTermData(searchTermCurrentPage, newPerPage);
-                    }}
-                    onSortChanged={handleSearchTermSortChanged}
-                    paginationOptions={paginationRowsPerPageOptions}
-                  />
-                </div>
-              </div>
+              <SearchTermSection
+                campaignDetails={effectiveCampaignDetails}
+                date={date}
+                viewPress={viewPress}
+                isActive={activeAccordionKeys.includes("3")}
+              />
             </Accordion.Body>
           </Accordion.Item>
 
@@ -1801,14 +1625,9 @@ function ViewCampaign(props) {
           </DialogHeader>
           <div className="py-4">
             <div className="flex items-center gap-2 mb-1">
-              <select
-                value={currency}
-                onChange={(e) => setCurrency(e.target.value)}
-                className="border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-300"
-              >
-                <option value="₹">₹ - Rupees</option>
-                <option value="$">$ - Dollars</option>
-              </select>
+              <span className="border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-300">
+                {currency}
+              </span>
               <input
                 type="number"
                 min="0"

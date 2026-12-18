@@ -1,7 +1,16 @@
+const { CUSTOM_SLOT_TYPE, validateCustomHourlySchedule, findCustomHourlySlot, isHourlyIntervalDue, isBaselineWindow, assertCustomWindowOpen, restoreCustomHourlyChanges } = require("../helpers/customHourlySchedule");
+const { isExpiredAutoRevertRule, autoRevertExpiredTimeBasedRule } = require("../helpers/timeBasedRuleAutoRevert");
+const { runHistoricalAdsReportPhase } = require("../services/historicalAdsReportPhase.service");
+const { buildTargetingMetricsPipeline, resolveSPAutoTargetBids } = require("../helper/targetingMetricsPipeline");
+const { applyBidHistoryAcos } = require("../helper/historyBidAcos");
+const { buildFilteredTargetingPipeline, canFilterWithoutCampaignJoin, buildArchivedCampaignPipeline } = require("../helper/filteredTargetingPipeline");
 const { getConditionRows, captureManualSelection, prepareSnapshotBulkUpdates, updateSnapshotHistory } = require("../helpers/ruleConditionSnapshotHelper");
 const { validateCampaignAssignment } = require("../helper/ruleCampaignAssignment");
+const { isNoConditionRule, aggregateNoConditionCampaignChunks, checkLowStockInChunks } = require("../helper/ruleNoCondition.helper");
 const { sanitizeQueryObject } = require("../helper/sanitizeQuery");
 const { getTargetingRuleDate } = require("../helper/targetingRuleDate");
+const { mergeTargetingRecords } = require("../helper/targetingReconciliation.helper");
+const { createListingCheckpointStore, runNextTokenStage, runOffsetStage } = require("../helper/listingCheckpoint.helper");
 const moment = require("moment-timezone");
 const { retryWithBackoff } = require("../helper/retryHelper");
 const crypto = require("crypto");
@@ -10,7 +19,6 @@ const mongoose = require("mongoose");
 const { ObjectId } = mongoose.Types;
 const axios = require("axios");
 const path = require("path");
-const zlib = require("node:zlib");
 const ExcelJS = require("exceljs");
 const pLimit = require("p-limit").default;
 const profileLimit = pLimit(Number(process.env.PROCESS_LIMIT) || 3);
@@ -20,6 +28,7 @@ const profileSchema = require("../models/profiles.model");
 const reportsSchema = require("../models/report.model");
 const cronJobSchema = require("../models/cronJob.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
+const { reportRequestFailureReason, syncNotCompletedReason } = require("../helpers/cronHistoryError.helper");
 const campaignSchema = require("../models/campaign.model");
 const adGroupsSchema = require("../models/adGroups.model");
 const targetingSchema = require("../models/targeting.model");
@@ -42,7 +51,7 @@ const sdCampaignSchema = require("../models/sdCampaign.model");
 const sdAdGroupsSchema = require("../models/sdAdGroups.model");
 const sdTargetingSchema = require("../models/sdTargeting.model");
 const targetingHistorySchema = require("../models/targetingHistory.model");
-const { recordRuleExecutionChange, enrichWithCampaignMetrics } = require("../helpers/ruleImpactMetricsHelper");
+const { recordRuleExecutionChange, enrichWithCampaignMetrics, resolveBaselineBid, hasRuleExecutedInSlotOrHour, markRuleExecutedInSlotAndHour } = require("../helpers/ruleImpactMetricsHelper");
 const { write_logs } = require("../../winston/targeting/logger");
 
 const {
@@ -53,7 +62,6 @@ const {
     getRuleDate,
     getAccessToken,
     getBidThreshold,
-    unzipReport,
     removeCampaignIdFromQuery,
     getActivePlanProfiles,
     parallelBulkWrite,
@@ -74,14 +82,19 @@ const { isDuplicateTargetingRule, checkDuplicateTargetingRule } = require("../he
 
 const amazonAxios = require("../helper/amazonAxios");
 const { processBatchUpdates } = require("../services/amazonBatchService");
+const { runWithRuleSlot } = require("../services/automation/ruleSlotExecution.service");
+const { resolveHourlyTargetingBaseline } = require("../helpers/hourlyTargetingBaseline");
+const { settleTargetingItems } = require("../helpers/settleTargetingItems");
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
 const { resolveTargeting } = require("../helper/findTargeting");
 const { logAudit } = require("../helpers/auditHelper");
+const { auditValues, readAuditValues, ruleAuditFields } = require("../helpers/auditChanges");
 const adNotificationSchema = require("../models/adNotification.model");
 const { sendNotificationToUser } = require("../helper/sendNotification");
-const { stageReportFileInRedis } = require("../services/reportFileStager.service");
+const { stageDownloadedAdsReport } = require("../services/adsReportImport.service");
 const { processStagedReportBatches } = require("../services/reportBatchWriter.service");
-const { linkReportHistory } = require("../services/reportHistoryCompletion.service");
+const { linkReportHistory, finalizeReportHistory } = require("../services/reportHistoryCompletion.service");
+const { deletePatternWithLog } = require("../services/redis.service");
 
 const sendMinBidClampedNotification = async ({
     profile,
@@ -125,6 +138,18 @@ const sendMinBidClampedNotification = async ({
 };
 
 exports.cronGenerateTargetingReport = async (generateWeeklyReport = false, generateBiWeeklyReport = false, pastSyncObj = null) => {
+  const historicalScope = pastSyncObj || (typeof generateBiWeeklyReport === "object" ? generateBiWeeklyReport : null);
+  if (historicalScope?.reportPhase) {
+    return runHistoricalAdsReportPhase(historicalScope, {
+      group: "TARGETING", reportName: "Targeting Report", getAllowedSyncProfiles, getAccessToken,
+      types: [
+        { reportTypeId: "spTargeting", entity: "targeting", run: (profile, credentials, phase) => spGenerateReport(profile.profileId, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, profile.timezone, false, historicalScope.reportRequestedAfter || null, phase) },
+        { reportTypeId: "sbTargeting", entity: "sbTargeting", run: (profile, credentials, phase) => sbGenerateReport(profile.profileId, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, profile.timezone, false, historicalScope.reportRequestedAfter || null, phase) },
+        { reportTypeId: "sdTargeting", entity: "sdTargeting", run: (profile, credentials, phase) => sdGenerateReport(profile.profileId, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, profile.timezone, false, historicalScope.reportRequestedAfter || null, phase) }
+      ],
+    });
+  }
+
     try {
         if (typeof generateBiWeeklyReport === "object" && generateBiWeeklyReport !== null) {
             pastSyncObj = generateBiWeeklyReport;
@@ -134,9 +159,9 @@ exports.cronGenerateTargetingReport = async (generateWeeklyReport = false, gener
         const { profileId, configId, cronjobid, recurring = true } = pastSyncObj ?? {};
         const cronName = generateBiWeeklyReport
             ? "BiWeekly Report"
-            : generateWeeklyReport || pastSyncObj != null
-            ? "Weekly Report"
-            : "Targeting Report";
+            : generateWeeklyReport || pastSyncObj?.isWeekly
+                ? "Weekly Report"
+                : "Targeting Report";
 
         const allowedProfiles = await getAllowedSyncProfiles("TARGETING", "ads", recurring);
         const getProfileId = (await profileSchema.find({ isActive: true, isAdsSyncEnabled: true, ...(profileId && { profileId }), ...(configId && { configId }) }).lean())
@@ -148,7 +173,7 @@ exports.cronGenerateTargetingReport = async (generateWeeklyReport = false, gener
             if (cronjobid) {
                 await cronJobHistorySchema.findByIdAndUpdate(
                     cronjobid,
-                    { status: "FAILED" },
+                    { status: "FAILED", error: syncNotCompletedReason("TARGETING", "ads") },
                     { new: true }
                 );
             }
@@ -187,22 +212,28 @@ exports.cronGenerateTargetingReport = async (generateWeeklyReport = false, gener
                     if (pastSyncObj.endDate) endDate = pastSyncObj.endDate;
                 }
 
-                let getCronData;
+                let getCronData = null;
                 if (recurring) {
-                    getCronData = await cronJobHistorySchema.findOneAndUpdate(
-                        {
+                    try {
+                        getCronData = new cronJobHistorySchema({
                             configId: profile.configId,
                             profileId: profile.profileId,
                             cronName: cronName,
                             historyDate: currentDate,
-                        },
-                        {
-                            $set: {
-                                status: "PENDING",
-                            }
-                        },
-                        { new: true, upsert: true }
-                    ).lean();
+                            status: "PENDING",
+                            details: {
+                                startedAt: new Date().toISOString(),
+                                startDate,
+                                endDate,
+                            },
+                        });
+                        await getCronData.save();
+                    } catch (saveErr) {
+                        cron_logs({
+                            message: `[${cronName}] Failed to create cron history for profile ${profile.profileId}: ${saveErr.message}`,
+                            log_type: "warn",
+                        });
+                    }
                 }
 
                 const reportSpResponse = await spGenerateReport(
@@ -212,7 +243,8 @@ exports.cronGenerateTargetingReport = async (generateWeeklyReport = false, gener
                     checkConfigAds,
                     profile.configId,
                     profile.timezone,
-                    recurring
+                    recurring,
+                    pastSyncObj?.reportRequestedAfter
                 );
 
                 cron_logs({
@@ -227,7 +259,8 @@ exports.cronGenerateTargetingReport = async (generateWeeklyReport = false, gener
                     checkConfigAds,
                     profile.configId,
                     profile.timezone,
-                    recurring
+                    recurring,
+                    pastSyncObj?.reportRequestedAfter
                 );
 
                 cron_logs({
@@ -242,7 +275,8 @@ exports.cronGenerateTargetingReport = async (generateWeeklyReport = false, gener
                     checkConfigAds,
                     profile.configId,
                     profile.timezone,
-                    recurring
+                    recurring,
+                    pastSyncObj?.reportRequestedAfter
                 );
 
                 cron_logs({
@@ -261,20 +295,13 @@ exports.cronGenerateTargetingReport = async (generateWeeklyReport = false, gener
                     if (getCronData?._id) {
                         await cronJobHistorySchema.findByIdAndUpdate(
                             getCronData._id,
-                            { status: "FAILED" },
+                            { status: "FAILED", error: reportRequestFailureReason({ SP: reportSpResponse, SB: reportSbResponse, SD: reportSdResponse }) },
                             { new: true },
                         );
                     }
                     return "ERROR";
-                } else if (recurring && [reportSpResponse, reportSbResponse, reportSdResponse].every(status => status === "COMPLETED")) {
-                    if (getCronData?._id) {
-                        await cronJobHistorySchema.findByIdAndUpdate(
-                            getCronData._id,
-                            { status: "COMPLETED" },
-                            { new: true },
-                        );
-                    }
-                    return "COMPLETED";
+                } else if (recurring && getCronData?._id) {
+                    await finalizeReportHistory(getCronData._id);
                 }
 
                 if (!recurring && cronjobid && reportSpResponse == "COMPLETED" && reportSbResponse == "COMPLETED" && reportSdResponse == "COMPLETED") {
@@ -299,18 +326,20 @@ exports.cronGenerateTargetingReport = async (generateWeeklyReport = false, gener
             }
         }));
 
-        await Promise.all(reportPromises);
+        const profileResults = await Promise.all(reportPromises);
 
-        return cron_logs({
+        cron_logs({
             message: `[${cronName}] Cron finished successfully for ${getProfileId.length} profile(s).`,
             log_type: "info"
         });
+        if (pastSyncObj && !recurring) return profileResults[0] || "ERROR";
 
     } catch (error) {
-        return cron_logs({
+        cron_logs({
             message: `[Targeting Report] Error during cron execution: ${error.stack || error.message || error}`,
             log_type: "error"
         });
+        if (pastSyncObj?.recurring === false) return "ERROR";
     }
 };
 
@@ -322,13 +351,22 @@ async function spGenerateReport(
     checkConfigAds,
     configId,
     timezone,
-    recurring = false
+    recurring = false,
+    requestedAfter = null,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
     try {
         const getAccount = await getProfile(configId, profileId);
 
         let existing;
-        if (!recurring) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring) {
             existing = await reportsSchema.findOne({
                 startDate,
                 endDate,
@@ -336,10 +374,34 @@ async function spGenerateReport(
                 configId,
                 reportTypeId: "spTargeting",
                 reportName: "Targeting Report",
-            }).lean();
+                ...(requestedAfter && {
+                    $or: [
+                        { createdAt: { $gte: new Date(requestedAfter) } },
+                        { completedAt: { $gte: new Date(requestedAfter) } },
+                        {
+                            status: { $in: ["PENDING", "IN_PROGRESS", "PROCESSING", "STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"] },
+                            createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+                        },
+                    ],
+                }),
+            }).sort({ createdAt: -1 }).lean();
 
             if (existing && existing.status == "COMPLETED") return "COMPLETED";
-            if (existing && existing.status == "STAGED") return "STAGED";
+            if (existing && requestedAfter && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) {
+                processStagedReportBatches(["targeting"]).catch(() => { });
+                return existing.status;
+            }
+            if (existing && existing.status == "STAGED") {
+                const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+                const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+                if (lastActivity < twoHoursAgo) {
+                    await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+                    existing = null;
+                } else {
+                    processStagedReportBatches(["targeting"]).catch(() => { });
+                    return "STAGED";
+                }
+            }
         } else {
             // 1️⃣ Check recent pending report (created within last 24 hours)
             const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -353,11 +415,15 @@ async function spGenerateReport(
             }).sort({ createdAt: -1 }).lean();
         }
 
-        if (!existing) {
+        if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+
+  if (!existing) {
             const isVendor = getAccount?.type?.toLowerCase() === "vendor";
             const purchasesCol = isVendor ? "purchases14d" : "purchases7d";
             const salesCol = isVendor ? "sales14d" : "sales7d";
-            const createResp = await retryWithBackoff(() => amazonAxios({
+            const createResp = await phaseRetry(() => amazonAxios({
                 method: "POST",
                 url: `${getAccount.amazonUrl}/reporting/reports`,
                 headers: {
@@ -404,15 +470,17 @@ async function spGenerateReport(
                 meta: { configId, tokenKey: "adsAccessToken" },
             }));
 
+            if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
+
             await reportsSchema.create({
                 profileId,
                 configId,
                 reportId: createResp?.data?.reportId,
-                startDate: createResp?.data?.startDate,
-                endDate: createResp?.data?.endDate,
+                startDate: historicalPhase ? startDate : createResp?.data?.startDate,
+                endDate: historicalPhase ? endDate : createResp?.data?.endDate,
                 status: createResp?.data?.status,
                 adProduct: createResp?.data?.configuration?.adProduct,
-                reportTypeId: createResp?.data?.configuration?.reportTypeId,
+                reportTypeId: historicalPhase ? "spTargeting" : createResp?.data?.configuration?.reportTypeId,
                 reportName: "Targeting Report",
             });
 
@@ -420,7 +488,7 @@ async function spGenerateReport(
         }
 
         // 2️⃣ Poll status
-        const statusResp = await retryWithBackoff(() => amazonAxios({
+        const statusResp = await phaseRetry(() => amazonAxios({
             method: "GET",
             url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
             headers: {
@@ -431,21 +499,17 @@ async function spGenerateReport(
             meta: { configId: configId, tokenKey: "adsAccessToken" }
         }));
 
+        if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
         if (statusResp.data.status !== "COMPLETED") {
             return statusResp.data.status;
         }
 
         // 3️⃣ Download file
-        const zipPath = path.resolve(__dirname, "../../uploads/targeting/sp-report", `${existing.reportId}.gz.json`);
-        const extractionPath = zipPath.replace(".gz.json", ".json");
-
-        await downloadFile(statusResp.data.url, zipPath);
-        await unzipReport(zipPath, extractionPath);
-
-        await stageTargetingReport({
+        const status = await stageTargetingReport({
+            url: statusResp.data.url, retryOnFailure: Boolean(historicalPhase),
             entity: "targeting",
             report: existing,
-            filePath: extractionPath,
             profileId,
             configId,
             accountType: getAccount?.type,
@@ -454,6 +518,7 @@ async function spGenerateReport(
             endDate,
             reportCreatedAt: statusResp.data?.createdAt || existing.createdAt,
         });
+        if (status !== "STAGED") return status;
 
         // ♻️ RECURRING POLL — SAFE RECURSION
         if (recurring) {
@@ -493,13 +558,22 @@ async function sbGenerateReport(
     checkConfigAds,
     configId,
     timezone,
-    recurring = false
+    recurring = false,
+    requestedAfter = null,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
 
     const getAccount = await getProfile(configId, profileId);
 
     let existing;
-    if (!recurring) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring) {
         existing = await reportsSchema.findOne({
             startDate,
             endDate,
@@ -507,10 +581,34 @@ async function sbGenerateReport(
             configId,
             reportTypeId: "sbTargeting",
             reportName: "Targeting Report",
-        }).lean();
+            ...(requestedAfter && {
+                $or: [
+                    { createdAt: { $gte: new Date(requestedAfter) } },
+                    { completedAt: { $gte: new Date(requestedAfter) } },
+                    {
+                        status: { $in: ["PENDING", "IN_PROGRESS", "PROCESSING", "STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"] },
+                        createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+                    },
+                ],
+            }),
+        }).sort({ createdAt: -1 }).lean();
 
         if (existing && existing.status == "COMPLETED") return "COMPLETED";
-        if (existing && existing.status == "STAGED") return "STAGED";
+        if (existing && requestedAfter && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) {
+            processStagedReportBatches(["sbTargeting"]).catch(() => { });
+            return existing.status;
+        }
+        if (existing && existing.status == "STAGED") {
+            const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+            const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+            if (lastActivity < twoHoursAgo) {
+                await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+                existing = null;
+            } else {
+                processStagedReportBatches(["sbTargeting"]).catch(() => { });
+                return "STAGED";
+            }
+        }
     } else {
         // 1️⃣ Check recent pending report (created within last 24 hours)
         const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -524,10 +622,14 @@ async function sbGenerateReport(
         }).sort({ createdAt: -1 }).lean();
     }
 
-    if (!existing) {
+    if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+
+  if (!existing) {
         let createResp;
         try {
-            createResp = await retryWithBackoff(() => amazonAxios({
+            const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
                 method: "POST",
                 url: `${getAccount.amazonUrl}/reporting/reports`,
                 headers: {
@@ -538,7 +640,7 @@ async function sbGenerateReport(
                 },
                 data: {
                     name: "",
-                    startDate,
+                    startDate: reqStartDate,
                     endDate,
                     configuration: {
                         adProduct: "SPONSORED_BRANDS",
@@ -572,6 +674,10 @@ async function sbGenerateReport(
                 },
                 meta: { configId, tokenKey: "adsAccessToken" },
             }));
+            createResp = historicalPhase?.postWithRetention
+                ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+                : await submitPost(startDate);
+            if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
         } catch (err) {
             cron_logs({
                 message: `[Targeting Report SB] Report creation failed for profile ${profileId}: ${getAxiosErrorMessage(err)}`,
@@ -580,15 +686,17 @@ async function sbGenerateReport(
             return "ERROR";
         }
 
+        if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
+
         await reportsSchema.create({
             profileId,
             configId,
             reportId: createResp?.data?.reportId,
-            startDate: createResp?.data?.startDate,
-            endDate: createResp?.data?.endDate,
+            startDate: historicalPhase ? startDate : createResp?.data?.startDate,
+            endDate: historicalPhase ? endDate : createResp?.data?.endDate,
             status: createResp?.data?.status,
             adProduct: createResp?.data?.configuration?.adProduct,
-            reportTypeId: createResp?.data?.configuration?.reportTypeId,
+            reportTypeId: historicalPhase ? "sbTargeting" : createResp?.data?.configuration?.reportTypeId,
             reportName: "Targeting Report",
         });
 
@@ -596,7 +704,7 @@ async function sbGenerateReport(
     }
 
     // 2️⃣ Poll status
-    const statusResp = await retryWithBackoff(() => amazonAxios({
+    const statusResp = await phaseRetry(() => amazonAxios({
         method: "GET",
         url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
         headers: {
@@ -607,21 +715,17 @@ async function sbGenerateReport(
         meta: { configId: configId, tokenKey: "adsAccessToken" }
     }));
 
+    if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
     if (statusResp.data.status !== "COMPLETED") {
         return statusResp.data.status;
     }
 
     // 3️⃣ Download file
-    const zipPath = path.resolve(__dirname, "../../uploads/targeting/sb-report", `${existing.reportId}.gz.json`);
-    const extractionPath = zipPath.replace(".gz.json", ".json");
-
-    await downloadFile(statusResp.data.url, zipPath);
-    await unzipReport(zipPath, extractionPath);
-
-    await stageTargetingReport({
+    const status = await stageTargetingReport({
+        url: statusResp.data.url, retryOnFailure: Boolean(historicalPhase),
         entity: "sbTargeting",
         report: existing,
-        filePath: extractionPath,
         profileId,
         configId,
         accountType: getAccount?.type,
@@ -630,6 +734,7 @@ async function sbGenerateReport(
         endDate,
         reportCreatedAt: statusResp.data?.createdAt || existing.createdAt,
     });
+    if (status !== "STAGED") return status;
 
     // ♻️ RECURRING POLL — SAFE RECURSION
     if (recurring) {
@@ -662,13 +767,22 @@ async function sdGenerateReport(
     checkConfigAds,
     configId,
     timezone,
-    recurring = false
+    recurring = false,
+    requestedAfter = null,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
     try {
         const getAccount = await getProfile(configId, profileId);
 
         let existing;
-        if (!recurring) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring) {
             existing = await reportsSchema.findOne({
                 startDate,
                 endDate,
@@ -676,10 +790,34 @@ async function sdGenerateReport(
                 configId,
                 reportTypeId: "sdTargeting",
                 reportName: "Targeting Report",
-            }).lean();
+                ...(requestedAfter && {
+                    $or: [
+                        { createdAt: { $gte: new Date(requestedAfter) } },
+                        { completedAt: { $gte: new Date(requestedAfter) } },
+                        {
+                            status: { $in: ["PENDING", "IN_PROGRESS", "PROCESSING", "STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"] },
+                            createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+                        },
+                    ],
+                }),
+            }).sort({ createdAt: -1 }).lean();
 
             if (existing && existing.status == "COMPLETED") return "COMPLETED";
-            if (existing && existing.status == "STAGED") return "STAGED";
+            if (existing && requestedAfter && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) {
+                processStagedReportBatches(["sdTargeting"]).catch(() => { });
+                return existing.status;
+            }
+            if (existing && existing.status == "STAGED") {
+                const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+                const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+                if (lastActivity < twoHoursAgo) {
+                    await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+                    existing = null;
+                } else {
+                    processStagedReportBatches(["sdTargeting"]).catch(() => { });
+                    return "STAGED";
+                }
+            }
         } else {
             // 1️⃣ Check recent pending report (created within last 24 hours)
             const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -693,8 +831,12 @@ async function sdGenerateReport(
             }).sort({ createdAt: -1 }).lean();
         }
 
-        if (!existing) {
-            const createResp = await retryWithBackoff(() => amazonAxios({
+        if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+
+  if (!existing) {
+            const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
                 method: "POST",
                 url: `${getAccount.amazonUrl}/reporting/reports`,
                 headers: {
@@ -705,7 +847,7 @@ async function sdGenerateReport(
                 },
                 data: {
                     name: "",
-                    startDate,
+                    startDate: reqStartDate,
                     endDate,
                     configuration: {
                         adProduct: "SPONSORED_DISPLAY",
@@ -732,16 +874,22 @@ async function sdGenerateReport(
                 },
                 meta: { configId, tokenKey: "adsAccessToken" },
             }));
+            const createResp = historicalPhase?.postWithRetention
+                ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+                : await submitPost(startDate);
+            if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
+
+            if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
 
             await reportsSchema.create({
                 profileId,
                 configId,
                 reportId: createResp?.data?.reportId,
-                startDate: createResp?.data?.startDate,
-                endDate: createResp?.data?.endDate,
+                startDate: historicalPhase ? startDate : createResp?.data?.startDate,
+                endDate: historicalPhase ? endDate : createResp?.data?.endDate,
                 status: createResp?.data?.status,
                 adProduct: createResp?.data?.configuration?.adProduct,
-                reportTypeId: createResp?.data?.configuration?.reportTypeId,
+                reportTypeId: historicalPhase ? "sdTargeting" : createResp?.data?.configuration?.reportTypeId,
                 reportName: "Targeting Report",
             });
 
@@ -749,7 +897,7 @@ async function sdGenerateReport(
         }
 
         // 2️⃣ Poll status
-        const statusResp = await retryWithBackoff(() => amazonAxios({
+        const statusResp = await phaseRetry(() => amazonAxios({
             method: "GET",
             url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
             headers: {
@@ -760,21 +908,17 @@ async function sdGenerateReport(
             meta: { configId: configId, tokenKey: "adsAccessToken" }
         }));
 
+        if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
+
         if (statusResp.data.status !== "COMPLETED") {
             return statusResp.data.status;
         }
 
         // 3️⃣ Download file
-        const zipPath = path.resolve(__dirname, "../../uploads/targeting/sd-report", `${existing.reportId}.gz.json`);
-        const extractionPath = zipPath.replace(".gz.json", ".json");
-
-        await downloadFile(statusResp.data.url, zipPath);
-        await unzipReport(zipPath, extractionPath);
-
-        await stageTargetingReport({
+        const status = await stageTargetingReport({
+            url: statusResp.data.url, retryOnFailure: Boolean(historicalPhase),
             entity: "sdTargeting",
             report: existing,
-            filePath: extractionPath,
             profileId,
             configId,
             accountType: getAccount?.type,
@@ -783,6 +927,7 @@ async function sdGenerateReport(
             endDate,
             reportCreatedAt: statusResp.data?.createdAt || existing.createdAt,
         });
+        if (status !== "STAGED") return status;
 
         // ♻️ RECURRING POLL — SAFE RECURSION
         if (recurring) {
@@ -816,48 +961,27 @@ async function sdGenerateReport(
 };
 
 const stageTargetingReport = async ({
-    entity, report, filePath, profileId, configId, accountType,
-    reportTypeId, startDate, endDate, reportCreatedAt,
+    entity, report, url, retryOnFailure, profileId, configId, accountType, startDate, endDate,
+    reportTypeId, reportCreatedAt,
 }) => {
-    const importRunId = `run_${entity}_${report.reportId}_${Date.now()}`;
-    try {
-        await stageReportFileInRedis({
-            importRunId,
-            entity,
-            filePath,
-            meta: {
-                profileId,
-                configId,
-                accountType,
-                reportId: report.reportId,
-                reportTypeId,
-                startDate,
-                endDate,
-                reportCreatedAt: reportCreatedAt || new Date().toISOString(),
-            },
+    const status = await stageDownloadedAdsReport({
+        report: report, url, entity, runPrefix: `run_${entity}`, downloadFile, retryOnFailure,
+        meta: {
+            profileId, configId, accountType, reportId: report.reportId, startDate, endDate,
+            reportTypeId: reportTypeId,
+            reportCreatedAt: reportCreatedAt || new Date().toISOString(),
+        },
+    });
+    if (status === "STAGED") {
+        processStagedReportBatches([entity]).catch((error) => {
+            cron_logs({ message: `[Targeting Report ${entity}] Background writer failed: ${error.message}`, log_type: "error" });
         });
-
-        await reportsSchema.updateOne(
-            { _id: report._id },
-            { $set: { status: "STAGED", importRunId } },
-        );
-
-        processStagedReportBatches([entity]).catch((err) => {
-            cron_logs({
-                message: `[Targeting Report ${entity}] Background writer failed for ${report.reportId}: ${err.message}`,
-                log_type: "error",
-            });
-        });
-    } catch (err) {
-        await reportsSchema.updateOne(
-            { _id: report._id },
-            { $set: { status: "FAILED" } },
-        );
-        throw err;
     }
+    return status;
 };
 
 exports.getTargeting = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getTargeting(req, res);
     const configId = req?.config?.configId;
     const { adTypeTargetingSchema } = req.models;
     const adType = req.adType;
@@ -883,6 +1007,7 @@ exports.getTargeting = async (req, res) => {
             filteredTargetingIds = [],
             query: Query,
             isExactSearchMatch = false,
+            groupByAdGroup = false,
         } = req.body;
 
         if (!profileId) {
@@ -945,20 +1070,32 @@ exports.getTargeting = async (req, res) => {
         const joinedFields = ["campaignName", "campaignStatus", "adGroupName", "adGroupStatus", "budget", "daysSinceCreation", "bidThreshold"];
         const queryStr = Query ? (typeof Query === "string" ? Query : JSON.stringify(Query)) : "";
         const isJoinedFilter = (fieldName && joinedFields.includes(fieldName)) || (queryStr && joinedFields.some(f => queryStr.includes(f)));
-        const isJoinedSort = (fieldName && joinedFields.includes(fieldName));
+        const isJoinedSort = (fieldName && joinedFields.includes(fieldName)) || Boolean(groupByAdGroup);
+        const isKeywordBidFilterOrSort = fieldName === "keywordBid" || (queryStr && queryStr.includes("keywordBid"));
         const needsEarlyLookup = Boolean(isJoinedFilter || isJoinedSort);
+        const needsEarlyAutoBid = Boolean(needsEarlyLookup || isKeywordBidFilterOrSort);
 
         const page = Math.max(1, Number(pageNo) || 1);
         const limitCount = Math.max(1, Number(perPage) || 10);
         const skipCount = (page - 1) * limitCount;
 
         const sortStage = {};
-        if (sortType === "ASC") {
-            sortStage[fieldName] = 1;
-        } else if (sortType === "DESC") {
-            sortStage[fieldName] = -1;
+        const targetField = fieldName === "totalSales" ? "sales" : fieldName;
+        if (groupByAdGroup) {
+            sortStage.adGroupName = 1;
+            if (targetField && targetField !== "adGroupName") {
+                sortStage[targetField] = sortType === "ASC" ? 1 : -1;
+            } else if (!targetField) {
+                sortStage.targetId = -1;
+            }
         } else {
-            sortStage.targetId = -1;
+            if (sortType === "ASC") {
+                sortStage[targetField] = 1;
+            } else if (sortType === "DESC") {
+                sortStage[targetField] = -1;
+            } else {
+                sortStage.targetId = -1;
+            }
         }
 
         const lookupStages = [
@@ -968,6 +1105,7 @@ exports.getTargeting = async (req, res) => {
                     let: {
                         cId: "$_id.campaignId",
                         pId: "$_id.profileId",
+                        ...(resolvedConfigId ? { cfg: resolvedConfigId } : {}),
                         end: lastDate
                     },
                     pipeline: [
@@ -975,6 +1113,7 @@ exports.getTargeting = async (req, res) => {
                             $match: {
                                 $expr: {
                                     $and: [
+                                        ...(resolvedConfigId ? [{ $eq: ["$configId", "$$cfg"] }] : []),
                                         { $eq: ["$campaignId", "$$cId"] },
                                         { $eq: ["$profileId", "$$pId"] },
                                         { $eq: ["$reportDate", "$$end"] }
@@ -1006,6 +1145,7 @@ exports.getTargeting = async (req, res) => {
                     let: {
                         agId: "$_id.adGroupId",
                         pId: "$_id.profileId",
+                        ...(resolvedConfigId ? { cfg: resolvedConfigId } : {}),
                         end: lastDate
                     },
                     pipeline: [
@@ -1013,6 +1153,7 @@ exports.getTargeting = async (req, res) => {
                             $match: {
                                 $expr: {
                                     $and: [
+                                        ...(resolvedConfigId ? [{ $eq: ["$configId", "$$cfg"] }] : []),
                                         { $eq: ["$adGroupId", "$$agId"] },
                                         { $eq: ["$profileId", "$$pId"] },
                                         { $eq: ["$reportDate", "$$end"] }
@@ -1033,13 +1174,15 @@ exports.getTargeting = async (req, res) => {
                 $lookup: {
                     from: "campaignbidthresholds",
                     let: {
-                        cId: "$campaign.campaignId"
+                        cId: "$campaign.campaignId",
+                        ...(resolvedConfigId ? { cfg: resolvedConfigId } : {})
                     },
                     pipeline: [
                         {
                             $match: {
                                 $expr: {
                                     $and: [
+                                        ...(resolvedConfigId ? [{ $eq: ["$configId", "$$cfg"] }] : []),
                                         {
                                             $eq: ["$campaignId", "$$cId"]
                                         }
@@ -1136,85 +1279,59 @@ exports.getTargeting = async (req, res) => {
             }
         }
 
-        const baseGroupPipeline = [
-            { $match: query },
-            { $sort: { reportDate: 1 } },
-            {
-                $group: {
-                    _id: {
-                        campaignId: "$campaignId",
-                        adGroupId: "$adGroupId",
-                        targetId: "$targetId",
-                        profileId: "$profileId",
-                    },
-                    impressions: { $sum: "$impressions" },
-                    clicks: { $sum: "$clicks" },
-                    orders: { $sum: "$orders" },
-                    spend: { $sum: "$spend" },
-                    sales: { $sum: "$sales" },
-                    topOfSearchImpressionShare: {
-                        $avg: {
-                            $toDouble: { $ifNull: ["$topOfSearchImpressionShare", "0"] }
-                        }
-                    },
-                    targeting: { $first: "$targeting" },
-                    keywordBid: { $last: "$keywordBid" },
-                    reportDate: { $last: "$reportDate" },
-                    status: { $last: "$status" },
-                    keywordType: { $last: "$keywordType" },
-                    matchType: { $last: "$matchType" },
-                    campaignId: { $last: "$campaignId" },
-                    adGroupId: { $last: "$adGroupId" }
-                }
-            },
-            {
-                $addFields: {
-                    targetId: "$_id.targetId",
-                    profileId: "$_id.profileId",
-                    acos: {
-                        $cond: [
-                            { $gt: ["$sales", 0] },
-                            { $round: [{ $multiply: [{ $divide: ["$spend", "$sales"] }, 100] }, 2] },
-                            0
-                        ]
-                    },
-                    roas: {
-                        $cond: [
-                            { $gt: ["$spend", 0] },
-                            { $round: [{ $divide: ["$sales", "$spend"] }, 2] },
-                            0
-                        ]
-                    },
-                    cpc: {
-                        $cond: [
-                            { $gt: ["$clicks", 0] },
-                            { $round: [{ $divide: ["$spend", "$clicks"] }, 2] },
-                            0
-                        ]
-                    },
-                    ctr: {
-                        $cond: [
-                            { $gt: ["$impressions", 0] },
-                            { $round: [{ $multiply: [{ $divide: ["$clicks", "$impressions"] }, 100] }, 2] },
-                            0
-                        ]
-                    },
-                    cvr: {
-                        $cond: [
-                            { $gt: ["$clicks", 0] },
-                            { $round: [{ $divide: ["$orders", "$clicks"] }, 100] },
-                            0
-                        ]
-                    },
-                    conversionRate: {
-                        $cond: [
-                            { $gt: ["$clicks", 0] },
-                            { $round: [{ $multiply: [{ $divide: ["$orders", "$clicks"] }, 100] }, 2] },
-                            0
-                        ]
-                    },
-                }
+        const derivedMetricsStage = {
+            $addFields: {
+                acos: {
+                    $cond: [
+                        { $gt: ["$sales", 0] },
+                        { $round: [{ $multiply: [{ $divide: ["$spend", "$sales"] }, 100] }, 2] },
+                        0
+                    ]
+                },
+                roas: {
+                    $cond: [
+                        { $gt: ["$spend", 0] },
+                        { $round: [{ $divide: ["$sales", "$spend"] }, 2] },
+                        0
+                    ]
+                },
+                cpc: {
+                    $cond: [
+                        { $gt: ["$clicks", 0] },
+                        { $round: [{ $divide: ["$spend", "$clicks"] }, 2] },
+                        0
+                    ]
+                },
+                ctr: {
+                    $cond: [
+                        { $gt: ["$impressions", 0] },
+                        { $round: [{ $multiply: [{ $divide: ["$clicks", "$impressions"] }, 100] }, 2] },
+                        0
+                    ]
+                },
+                cvr: {
+                    $cond: [
+                        { $gt: ["$clicks", 0] },
+                        { $round: [{ $divide: ["$orders", "$clicks"] }, 100] },
+                        0
+                    ]
+                },
+                conversionRate: {
+                    $cond: [
+                        { $gt: ["$clicks", 0] },
+                        { $round: [{ $multiply: [{ $divide: ["$orders", "$clicks"] }, 100] }, 2] },
+                        0
+                    ]
+                },
             }
+        };
+        // Query expressions can inspect the complete grouped row. Without one,
+        // calculate display-only ratios on the page unless a sort or filter uses them.
+        const needsEarlyRatios = Boolean(Query) || Object.hasOwn(derivedMetricsStage.$addFields, String(targetField).split(".")[0]);
+        const baseGroupPipeline = [
+            ...buildTargetingMetricsPipeline(query),
+            ...(adType === "SP" && needsEarlyAutoBid ? resolveSPAutoTargetBids(AD_TYPE_COLLECTIONS.SP.adGroup, resolvedConfigId) : []),
+            ...(needsEarlyRatios ? [derivedMetricsStage] : []),
         ];
 
         let pipeline = [];
@@ -1321,6 +1438,8 @@ exports.getTargeting = async (req, res) => {
                             { $sort: sortStage },
                             { $skip: skipCount },
                             { $limit: limitCount },
+                            ...(!needsEarlyRatios ? [derivedMetricsStage] : []),
+                            ...(adType === "SP" && !needsEarlyAutoBid ? resolveSPAutoTargetBids(AD_TYPE_COLLECTIONS.SP.adGroup, resolvedConfigId) : []),
                             ...lookupStages,
                         ],
                     }
@@ -1430,6 +1549,7 @@ exports.getTargeting = async (req, res) => {
                             { $sort: sortStage },
                             { $skip: skipCount },
                             { $limit: limitCount },
+                            ...(!needsEarlyRatios ? [derivedMetricsStage] : []),
                         ],
                     }
                 }
@@ -1462,6 +1582,7 @@ exports.getTargeting = async (req, res) => {
 };
 
 exports.targetingPipeline = (query, lastDate, adType = "SP") => {
+    const targetConfigId = query?.configId;
     const commonPipeline = [
         { $match: query },
         { $sort: { reportDate: 1 } },
@@ -1470,8 +1591,66 @@ exports.targetingPipeline = (query, lastDate, adType = "SP") => {
                 _id: {
                     campaignId: "$campaignId",
                     adGroupId: "$adGroupId",
-                    targetId: "$targetId",
                     profileId: "$profileId",
+                    targetingKey: {
+                        $cond: [
+                            { $and: [{ $ne: ["$targeting", null] }, { $ne: ["$targeting", ""] }] },
+                            { $toLower: { $trim: { input: "$targeting" } } },
+                            "$targetId"
+                        ]
+                    },
+                    keywordType: {
+                        $ifNull: [
+                            "$keywordType",
+                            {
+                                $switch: {
+                                    branches: [
+                                        { case: { $regexMatch: { input: { $ifNull: ["$matchType", ""] }, regex: /exact/i } }, then: "EXACT" },
+                                        { case: { $regexMatch: { input: { $ifNull: ["$matchType", ""] }, regex: /phrase/i } }, then: "PHRASE" },
+                                        { case: { $regexMatch: { input: { $ifNull: ["$matchType", ""] }, regex: /broad/i } }, then: "BROAD" },
+                                    ],
+                                    default: "$matchType"
+                                }
+                            }
+                        ]
+                    },
+                    reportDate: "$reportDate",
+                },
+                impressions: { $max: "$impressions" },
+                clicks: { $max: "$clicks" },
+                orders: { $max: "$orders" },
+                spend: { $max: "$spend" },
+                sales: { $max: "$sales" },
+                topOfSearchImpressionShare: {
+                    $max: {
+                        $toDouble: { $ifNull: ["$topOfSearchImpressionShare", "0"] }
+                    }
+                },
+                realTargetId: {
+                    $max: {
+                        $cond: [
+                            { $regexMatch: { input: { $ifNull: ["$targetId", ""] }, regex: /^R-/i } },
+                            null,
+                            "$targetId"
+                        ]
+                    }
+                },
+                fallbackTargetId: { $last: "$targetId" },
+                targeting: { $first: "$targeting" },
+                keywordBid: { $max: "$keywordBid" },
+                status: { $last: "$status" },
+                matchType: { $last: "$matchType" },
+            }
+        },
+        { $sort: { "_id.reportDate": 1 } },
+        {
+            $group: {
+                _id: {
+                    campaignId: "$_id.campaignId",
+                    adGroupId: "$_id.adGroupId",
+                    profileId: "$_id.profileId",
+                    targetingKey: "$_id.targetingKey",
+                    keywordType: "$_id.keywordType",
                 },
                 impressions: { $sum: "$impressions" },
                 clicks: { $sum: "$clicks" },
@@ -1479,18 +1658,23 @@ exports.targetingPipeline = (query, lastDate, adType = "SP") => {
                 spend: { $sum: "$spend" },
                 sales: { $sum: "$sales" },
                 topOfSearchImpressionShare: {
-                    $avg: {
-                        $toDouble: { $ifNull: ["$topOfSearchImpressionShare", "0"] }
-                    }
+                    $avg: "$topOfSearchImpressionShare"
                 },
+                realTargetId: { $max: "$realTargetId" },
+                fallbackTargetId: { $last: "$fallbackTargetId" },
                 targeting: { $first: "$targeting" },
                 keywordBid: { $last: "$keywordBid" },
-                reportDate: { $last: "$reportDate" },
+                reportDate: { $last: "$_id.reportDate" },
                 status: { $last: "$status" },
-                keywordType: { $last: "$keywordType" },
-                matchType: { $last: "$matchType" },
-                campaignId: { $last: "$campaignId" },
-                adGroupId: { $last: "$adGroupId" }
+                keywordType: { $last: "$_id.keywordType" },
+                matchType: { $last: "$_id.keywordType" },
+                campaignId: { $last: "$_id.campaignId" },
+                adGroupId: { $last: "$_id.adGroupId" }
+            }
+        },
+        {
+            $addFields: {
+                "_id.targetId": { $ifNull: ["$realTargetId", "$fallbackTargetId"] }
             }
         },
         {
@@ -1499,6 +1683,7 @@ exports.targetingPipeline = (query, lastDate, adType = "SP") => {
                 let: {
                     cId: "$_id.campaignId",
                     pId: "$_id.profileId",
+                    ...(targetConfigId ? { cfg: targetConfigId } : {}),
                     end: lastDate
                 },
                 pipeline: [
@@ -1506,6 +1691,7 @@ exports.targetingPipeline = (query, lastDate, adType = "SP") => {
                         $match: {
                             $expr: {
                                 $and: [
+                                    ...(targetConfigId ? [{ $eq: ["$configId", "$$cfg"] }] : []),
                                     { $eq: ["$campaignId", "$$cId"] },
                                     { $eq: ["$profileId", "$$pId"] },
                                     { $eq: ["$reportDate", "$$end"] }
@@ -1537,6 +1723,7 @@ exports.targetingPipeline = (query, lastDate, adType = "SP") => {
                 let: {
                     agId: "$_id.adGroupId",
                     pId: "$_id.profileId",
+                    ...(targetConfigId ? { cfg: targetConfigId } : {}),
                     end: lastDate
                 },
                 pipeline: [
@@ -1544,6 +1731,7 @@ exports.targetingPipeline = (query, lastDate, adType = "SP") => {
                         $match: {
                             $expr: {
                                 $and: [
+                                    ...(targetConfigId ? [{ $eq: ["$configId", "$$cfg"] }] : []),
                                     { $eq: ["$adGroupId", "$$agId"] },
                                     { $eq: ["$profileId", "$$pId"] },
                                     { $eq: ["$reportDate", "$$end"] }
@@ -1564,13 +1752,15 @@ exports.targetingPipeline = (query, lastDate, adType = "SP") => {
             $lookup: {
                 from: "campaignbidthresholds",
                 let: {
-                    cId: "$campaign.campaignId"
+                    cId: "$campaign.campaignId",
+                    ...(targetConfigId ? { cfg: targetConfigId } : {})
                 },
                 pipeline: [
                     {
                         $match: {
                             $expr: {
                                 $and: [
+                                    ...(targetConfigId ? [{ $eq: ["$configId", "$$cfg"] }] : []),
                                     {
                                         $eq: ["$campaignId", "$$cId"]
                                     }
@@ -1726,23 +1916,18 @@ exports.manualGenerateReport = async (req, res) => {
         const checkConfigAds = await getAccessToken(profile.configId);
 
         if (checkConfigAds && checkConfigAds.adsAccessToken) {
-            const getCronData = await cronJobHistorySchema.findOne({
+            const createCronHistory = new cronJobHistorySchema({
                 configId: profile.configId,
                 profileId: profile.profileId,
                 cronName: "Targeting Report",
                 status: "PENDING",
                 historyDate: startDate,
-            }).lean();
-            if (!getCronData) {
-                const createCronHistory = new cronJobHistorySchema({
-                    configId: profile.configId,
-                    profileId: profile.profileId,
-                    cronName: "Targeting Report",
-                    status: "PENDING",
-                    historyDate: startDate,
-                });
-                await createCronHistory.save();
-            }
+                details: {
+                    startedAt: new Date().toISOString(),
+                    manual: true,
+                },
+            });
+            await createCronHistory.save();
             let responseSPStatus = "PENDING";
             while (responseSPStatus != "COMPLETED") {
                 if (responseSPStatus != "COMPLETED") {
@@ -1755,7 +1940,6 @@ exports.manualGenerateReport = async (req, res) => {
                         profile.timezone,
                         profile.currencyCode
                     );
-                    console.log("SP", reportSpResponse);
                     responseSPStatus = reportSpResponse;
                 }
                 if (responseSPStatus != "COMPLETED") {
@@ -1764,18 +1948,12 @@ exports.manualGenerateReport = async (req, res) => {
                     }
                 }
             }
-            const getUpdateCronData = await cronJobHistorySchema.findOne({
-                configId: configId,
-                profileId: profileId,
-                cronName: "Targeting Report",
-                status: "PENDING",
-                historyDate: startDate,
-            }).lean();
-            if (getUpdateCronData) {
+            if (createCronHistory?._id) {
                 await cronJobHistorySchema.findByIdAndUpdate(
-                    { _id: getUpdateCronData._id },
+                    createCronHistory._id,
                     {
                         status: "COMPLETED",
+                        "details.completedAt": new Date().toISOString(),
                     },
                     { new: true }
                 );
@@ -1792,6 +1970,13 @@ exports.manualGenerateReport = async (req, res) => {
         }
     } catch (error) {
         write_logs({ message: `[manualGenerateReport Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+        if (configId && profileId) {
+            await cronJobHistorySchema.findOneAndUpdate(
+                { configId, profileId, cronName: "Targeting Report", status: "PENDING" },
+                { $set: { status: "FAILED", error: error.message, "details.failedAt": new Date().toISOString() } },
+                { sort: { updatedAt: -1 } }
+            );
+        }
         return res.status(203).send({
             error: "An internal server error occurred",
             message: "Something went wrong, please try again!",
@@ -1905,132 +2090,132 @@ exports.ruleHistory = async (req, res) => {
 
         pipeline.push({
             $facet: {
-                    data: [
-                        { $skip: perPage * (pageNo - 1) },
-                        { $limit: perPage },
-                        {
-                            $lookup: {
-                                from: "affectedcampaignbyrules",
-                                let: {
-                                    ruleId: "$ruleId",
-                                    ruleDate: "$ruleDate",
-                                    ruleTime: "$ruleTime",
-                                    profileId: "$profileId",
-                                },
-                                pipeline: [
-                                    {
-                                        $match: {
-                                            $expr: {
-                                                $and: [
-                                                    { $eq: ["$profileId", "$$profileId"] },
-                                                    { $eq: ["$ruleSchema", "TargetingRule"] },
-                                                    { $eq: ["$ruleId", "$$ruleId"] },
-                                                    { $eq: ["$ruleDate", "$$ruleDate"] },
-                                                    { $eq: ["$ruleTime", "$$ruleTime"] }
-                                                ]
-                                            }
-                                        }
-                                    },
-                                    {
-                                        $group: {
-                                            _id: "$campaignId",
-                                            campaignId: { $first: "$campaignId" },
-                                            name: { $first: "$name" },
-                                            type: { $first: "$type" },
-                                            ruleDate: { $first: "$ruleDate" },
-                                            ruleTime: { $first: "$ruleTime" },
-                                        }
-                                    },
-                                    {
-                                        $project: {
-                                            _id: 0,
-                                            campaignId: 1,
-                                            name: 1,
-                                            ruleDate: 1,
-                                            ruleTime: 1,
-                                            type: 1,
-                                        }
-                                    }
-                                ],
-                                as: "affectedCampaigns"
-                            }
-                        },
-                        {
-                            $lookup: {
-                                from: "affectedcampaignbyrules",
-                                let: {
-                                    ruleId: "$ruleId",
-                                    ruleDate: "$ruleDate",
-                                    ruleTime: "$ruleTime",
-                                    profileId: "$profileId",
-                                },
-                                pipeline: [
-                                    {
-                                        $match: {
-                                            $expr: {
-                                                $and: [
-                                                    { $eq: ["$profileId", "$$profileId"] },
-                                                    { $eq: ["$ruleSchema", "TargetingRule"] },
-                                                    { $eq: ["$ruleId", "$$ruleId"] },
-                                                    { $eq: ["$ruleDate", "$$ruleDate"] },
-                                                    { $eq: ["$ruleTime", "$$ruleTime"] }
-                                                ]
-                                            }
-                                        }
-                                    },
-                                    {
-                                        $project: {
-                                            _id: 1,
-                                            campaignId: 1,
-                                            adGroupId: 1,
-                                            adGroupName: 1,
-                                            targetId: 1,
-                                            name: 1,
-                                            targetName: 1,
-                                            targetType: 1,
-                                            oldValue: 1,
-                                            newValue: 1,
-                                            ruleDate: 1,
-                                            ruleTime: 1,
-                                            type: 1,
-                                            changed: 1,
-                                            isReverted: 1,
-                                            isActive: 1,
-                                            closedAt: 1,
-                                            impressions: 1,
-                                            clicks: 1,
-                                            spend: 1,
-                                            sales: 1,
-                                            orders: 1,
-                                            acos: 1,
-                                            roas: 1,
-                                            cpc: 1,
-                                            ctr: 1,
-                                        }
-                                    }
-                                ],
-                                as: "affectedTargets"
-                            }
-                        },
-                        {
-                            $lookup: {
-                                from: "campaignproducteligiblestatusbyrules",
-                                let: { ruleId: "$ruleId", ruleDate: "$ruleDate", profileId: "$profileId", configId: "$configId" },
-                                pipeline: [
-                                    {
-                                        $match: { $expr: { $and: [{ $eq: ["$ruleId", "$$ruleId"] }, { $eq: ["$ruleDate", "$$ruleDate"] }, { $eq: ["$profileId", "$$profileId"] }, { $eq: ["$configId", "$$configId"] }] } },
-                                    },
-                                    { $count: "count" },
-                                ],
-                                as: "lowProductStats",
+                data: [
+                    { $skip: perPage * (pageNo - 1) },
+                    { $limit: perPage },
+                    {
+                        $lookup: {
+                            from: "affectedcampaignbyrules",
+                            let: {
+                                ruleId: "$ruleId",
+                                ruleDate: "$ruleDate",
+                                ruleTime: "$ruleTime",
+                                profileId: "$profileId",
                             },
+                            pipeline: [
+                                {
+                                    $match: {
+                                        $expr: {
+                                            $and: [
+                                                { $eq: ["$profileId", "$$profileId"] },
+                                                { $eq: ["$ruleSchema", "TargetingRule"] },
+                                                { $eq: ["$ruleId", "$$ruleId"] },
+                                                { $eq: ["$ruleDate", "$$ruleDate"] },
+                                                { $eq: ["$ruleTime", "$$ruleTime"] }
+                                            ]
+                                        }
+                                    }
+                                },
+                                {
+                                    $group: {
+                                        _id: "$campaignId",
+                                        campaignId: { $first: "$campaignId" },
+                                        name: { $first: "$name" },
+                                        type: { $first: "$type" },
+                                        ruleDate: { $first: "$ruleDate" },
+                                        ruleTime: { $first: "$ruleTime" },
+                                    }
+                                },
+                                {
+                                    $project: {
+                                        _id: 0,
+                                        campaignId: 1,
+                                        name: 1,
+                                        ruleDate: 1,
+                                        ruleTime: 1,
+                                        type: 1,
+                                    }
+                                }
+                            ],
+                            as: "affectedCampaigns"
                         }
-                    ],
-                    totalCount: [
-                        { $count: "count" }
-                    ]
-                }
-            });
+                    },
+                    {
+                        $lookup: {
+                            from: "affectedcampaignbyrules",
+                            let: {
+                                ruleId: "$ruleId",
+                                ruleDate: "$ruleDate",
+                                ruleTime: "$ruleTime",
+                                profileId: "$profileId",
+                            },
+                            pipeline: [
+                                {
+                                    $match: {
+                                        $expr: {
+                                            $and: [
+                                                { $eq: ["$profileId", "$$profileId"] },
+                                                { $eq: ["$ruleSchema", "TargetingRule"] },
+                                                { $eq: ["$ruleId", "$$ruleId"] },
+                                                { $eq: ["$ruleDate", "$$ruleDate"] },
+                                                { $eq: ["$ruleTime", "$$ruleTime"] }
+                                            ]
+                                        }
+                                    }
+                                },
+                                {
+                                    $project: {
+                                        _id: 1,
+                                        campaignId: 1,
+                                        adGroupId: 1,
+                                        adGroupName: 1,
+                                        targetId: 1,
+                                        name: 1,
+                                        targetName: 1,
+                                        targetType: 1,
+                                        oldValue: 1,
+                                        newValue: 1,
+                                        ruleDate: 1,
+                                        ruleTime: 1,
+                                        type: 1,
+                                        changed: 1,
+                                        isReverted: 1,
+                                        isActive: 1,
+                                        closedAt: 1,
+                                        impressions: 1,
+                                        clicks: 1,
+                                        spend: 1,
+                                        sales: 1,
+                                        orders: 1,
+                                        acos: 1,
+                                        roas: 1,
+                                        cpc: 1,
+                                        ctr: 1,
+                                    }
+                                }
+                            ],
+                            as: "affectedTargets"
+                        }
+                    },
+                    {
+                        $lookup: {
+                            from: "campaignproducteligiblestatusbyrules",
+                            let: { ruleId: "$ruleId", ruleDate: "$ruleDate", profileId: "$profileId", configId: "$configId" },
+                            pipeline: [
+                                {
+                                    $match: { $expr: { $and: [{ $eq: ["$ruleId", "$$ruleId"] }, { $eq: ["$ruleDate", "$$ruleDate"] }, { $eq: ["$profileId", "$$profileId"] }, { $eq: ["$configId", "$$configId"] }] } },
+                                },
+                                { $count: "count" },
+                            ],
+                            as: "lowProductStats",
+                        },
+                    }
+                ],
+                totalCount: [
+                    { $count: "count" }
+                ]
+            }
+        });
 
         const result = await targetingRuleHistorySchema.aggregate(pipeline);
         const getRules = await enrichWithCampaignMetrics(result[0].data, profileId, "TargetingRule");
@@ -2060,6 +2245,7 @@ exports.adjustBid = async (req, res) => {
         const configId = req?.config?.configId;
         const userId = req.user._id;
         const { profileId, targetIds, bid, actionType } = req.body;
+        const selection = { configId, profileId: Number(profileId) };
 
         const getAccount = await getProfile(configId, profileId);
         const checkConfigAds = await getAccessToken(configId);
@@ -2094,10 +2280,11 @@ exports.adjustBid = async (req, res) => {
         let hadMinClamping = false;
 
         const bulkTargetOps = [];
+        const changedBids = [];
         if (targetList.length > 0) {
             const targetsToBatch = [];
             for (const targetId of targetList) {
-                const targeting = await targetingSchema.findOne({ targetId }).lean();
+                const targeting = await targetingSchema.findOne({ ...selection, targetId }).sort({ reportDate: -1, createdAt: -1 }).lean();
                 if (!targeting) continue;
 
                 const bidThreshold = await getBidThreshold(configId, profileId, targeting.campaignId);
@@ -2121,6 +2308,7 @@ exports.adjustBid = async (req, res) => {
                     bid: Number(newValue),
                     rawTargetId: targetId,
                     action,
+                    previousBid: targeting.keywordBid ?? null,
                     newValue
                 });
             }
@@ -2138,10 +2326,11 @@ exports.adjustBid = async (req, res) => {
                     await createBidHistory(item.rawTargetId, item.newValue, configId, profileId, item.action, userId);
                     bulkTargetOps.push({
                         updateMany: {
-                            filter: { targetId: item.rawTargetId },
+                            filter: { ...selection, targetId: item.rawTargetId },
                             update: { $set: { keywordBid: item.newValue } }
                         }
                     });
+                    changedBids.push({ targetId: item.rawTargetId, previousBid: item.previousBid, newBid: item.newValue });
                 }
             }
         }
@@ -2149,7 +2338,7 @@ exports.adjustBid = async (req, res) => {
         if (keywordList.length > 0) {
             const keywordsToBatch = [];
             for (const keywordId of keywordList) {
-                const targeting = await targetingSchema.findOne({ targetId: keywordId }).lean();
+                const targeting = await targetingSchema.findOne({ ...selection, targetId: keywordId }).sort({ reportDate: -1, createdAt: -1 }).lean();
                 if (!targeting) continue;
 
                 const bidThreshold = await getBidThreshold(configId, profileId, targeting.campaignId);
@@ -2173,6 +2362,7 @@ exports.adjustBid = async (req, res) => {
                     bid: Number(newValue),
                     rawKeywordId: keywordId,
                     action,
+                    previousBid: targeting.keywordBid ?? null,
                     newValue
                 });
             }
@@ -2190,10 +2380,11 @@ exports.adjustBid = async (req, res) => {
                     await createBidHistory(item.rawKeywordId, item.newValue, configId, profileId, item.action, userId);
                     bulkTargetOps.push({
                         updateMany: {
-                            filter: { targetId: item.rawKeywordId },
+                            filter: { ...selection, targetId: item.rawKeywordId },
                             update: { $set: { keywordBid: item.newValue } }
                         }
                     });
+                    changedBids.push({ targetId: item.rawKeywordId, previousBid: item.previousBid, newBid: item.newValue });
                 }
             }
         }
@@ -2201,11 +2392,20 @@ exports.adjustBid = async (req, res) => {
         if (bulkTargetOps.length > 0) {
             await targetingSchema.bulkWrite(bulkTargetOps);
         }
+        req.auditChange = {
+            ...selection, items: changedBids.slice(0, 50),
+            counts: { succeeded: changedBids.length, failed: Math.max(0, targetIds.length - changedBids.length) },
+        };
 
 
         const message = hadMinClamping
             ? `Bid adjusted successfully (bids falling below ${marketMin.toFixed(2)} were enforced to the minimum value).`
             : "Bid adjusted successfully.";
+
+        try {
+            await deletePatternWithLog(`kw_analysis:${profileId}_*`);
+            await deletePatternWithLog(`latest_camp_history:*_${profileId}_*`);
+        } catch (_) { }
 
         return res.status(200).send({
             isSuccess: true,
@@ -2221,17 +2421,24 @@ exports.adjustBid = async (req, res) => {
     }
 }
 
-const createBidHistory = async (targetingId, newValue, configId, profileId, title, userId, type, explicitSource) => {
+const createBidHistory = async (targetingId, newValue, configId, profileId, title, userId, type, explicitSource, ruleId) => {
     try {
         const getTargetingSchema = type === "SB" ? sbTargetingSchema : type === "SD" ? sdTargetingSchema : targetingSchema;
         const cleanTargetId = String(targetingId).replace(/^[TK]-/, "");
         const possibleIds = [targetingId, cleanTargetId, `T-${cleanTargetId}`, `K-${cleanTargetId}`];
+        if (!isNaN(Number(cleanTargetId))) {
+            possibleIds.push(Number(cleanTargetId));
+        }
+
+        const numericProfileId = Number(profileId);
+        const queryProfileId = !isNaN(numericProfileId) ? numericProfileId : profileId;
 
         // In targeting table, sorting using reportDate desc and createdAt / createdDate desc, getting first record
         const targeting = await getTargetingSchema
             .findOne({
                 targetId: { $in: possibleIds },
                 ...(configId ? { configId } : {}),
+                ...(queryProfileId ? { profileId: queryProfileId } : {}),
             })
             .sort({ reportDate: -1, createdAt: -1, createdDate: -1 })
             .lean();
@@ -2241,11 +2448,95 @@ const createBidHistory = async (targetingId, newValue, configId, profileId, titl
         }
 
         const newBidVal = Number(newValue);
-        const oldBidVal = targeting?.keywordBid !== undefined && targeting?.keywordBid !== null
+        if (isNaN(newBidVal)) return;
+
+        let oldBidVal = targeting?.keywordBid !== undefined && targeting?.keywordBid !== null
             ? Number(targeting.keywordBid)
             : (targeting?.bid !== undefined && targeting?.bid !== null ? Number(targeting.bid) : null);
 
-        if (oldBidVal !== null && oldBidVal === newBidVal) return;
+        // 1. If target's current active bid in targeting table already equals newBidVal, no change to record
+        if (oldBidVal !== null && !isNaN(oldBidVal) && oldBidVal === newBidVal) return;
+
+        const isDayparting = explicitSource === "DAYPARTING" || /dayparting/i.test(title);
+        const isRule = explicitSource === "RULE" || /rule|cron/i.test(title);
+
+        // Deduplication time window:
+        // Dayparting rules operate on hourly slots -> check within current hour slot or last 60 minutes
+        // General rules -> check last 15 minutes
+        // Manual/Other -> check last 60 seconds (increased from 30s)
+        const now = new Date();
+        const startOfCurrentHour = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), 0, 0, 0);
+        const dedupeSince = isDayparting
+            ? new Date(Math.min(now.getTime() - 60 * 60 * 1000, startOfCurrentHour.getTime()))
+            : isRule
+                ? new Date(now.getTime() - 15 * 60 * 1000)
+                : new Date(now.getTime() - 60 * 1000);
+
+        const targetIdQueries = [
+            { targetId: cleanTargetId },
+            { targetId: String(cleanTargetId) },
+            { targetId: targetingId },
+            { targetId: `T-${cleanTargetId}` },
+            { targetId: `K-${cleanTargetId}` },
+        ];
+        if (!isNaN(Number(cleanTargetId))) {
+            targetIdQueries.push({ targetId: Number(cleanTargetId) });
+        }
+        if (targeting?.campaignId && (targeting?.targeting || targeting?.keywordText)) {
+            targetIdQueries.push({
+                changeLevel: targeting.campaignId,
+                targeting: targeting?.targeting || targeting?.keywordText,
+            });
+        }
+
+        // 2. Check the latest history record for this target in campaignChangeHistory
+        const latestCampaignHistory = await campaignChangeHistorySchema?.findOne({
+            configId,
+            profileId: queryProfileId,
+            $or: targetIdQueries,
+        }).sort({ createdAt: -1, _id: -1 }).lean();
+
+        if (latestCampaignHistory) {
+            const latestNewVal = Number(latestCampaignHistory.newValue);
+            // If the latest history record already set the bid to newBidVal, skip to avoid duplicate
+            if (!isNaN(latestNewVal) && latestNewVal === newBidVal) {
+                return;
+            }
+            // Use latest recorded newValue as oldBidVal if available for continuity
+            if (!isNaN(latestNewVal)) {
+                oldBidVal = latestNewVal;
+                if (oldBidVal === newBidVal) return;
+            }
+        }
+
+        // 3. Also check targetingHistorySchema for latest recorded bid
+        const latestTargetingHistory = await targetingHistorySchema.findOne({
+            configId,
+            profileId: queryProfileId,
+            targetId: cleanTargetId,
+        }).sort({ createdAt: -1, _id: -1 }).lean();
+
+        if (latestTargetingHistory) {
+            const latestTargetingBid = Number(latestTargetingHistory.bid);
+            if (!isNaN(latestTargetingBid) && latestTargetingBid === newBidVal) {
+                return;
+            }
+        }
+
+        // 4. Check for existing record within the dedupe window (current hour slot for dayparting)
+        const existingCampaignChange = await campaignChangeHistorySchema?.findOne({
+            configId,
+            profileId: queryProfileId,
+            $or: targetIdQueries,
+            createdAt: { $gte: dedupeSince },
+        }).sort({ createdAt: -1 }).lean();
+
+        if (existingCampaignChange) {
+            const existingVal = Number(existingCampaignChange.newValue);
+            if (!isNaN(existingVal) && existingVal === newBidVal) {
+                return;
+            }
+        }
 
         // Get ACOS of first record of that filter
         let currentAcos = 0;
@@ -2255,18 +2546,20 @@ const createBidHistory = async (targetingId, newValue, configId, profileId, titl
             currentAcos = Number(((Number(targeting.spend) / Number(targeting.sales)) * 100).toFixed(2));
         }
 
-        // 1. Immediately record in targetingHistory table
+        // 5. Immediately record in targetingHistory table
         try {
             const existingRecent = await targetingHistorySchema.findOne({
+                configId,
+                profileId: queryProfileId,
                 targetId: cleanTargetId,
                 bid: newBidVal,
-                createdAt: { $gte: new Date(Date.now() - 60 * 1000) }
+                createdAt: { $gte: dedupeSince },
             });
 
             if (!existingRecent) {
                 await targetingHistorySchema.create({
                     configId,
-                    profileId,
+                    profileId: queryProfileId,
                     targetId: cleanTargetId,
                     campaignId: String(targeting?.campaignId || ""),
                     adGroupId: String(targeting?.adGroupId || ""),
@@ -2287,48 +2580,38 @@ const createBidHistory = async (targetingId, newValue, configId, profileId, titl
             console.error("Error creating targetingHistory entry in createBidHistory:", historyErr?.message || historyErr);
         }
 
-        // 2. Also record in campaignChangeHistorySchema
-        const existingCampaignChange = await campaignChangeHistorySchema?.findOne({
-            configId,
-            profileId,
-            changeLevel: targeting?.campaignId,
-            changeType: title,
-            newValue: newBidVal,
-            ...(targeting?.matchType ? { matchType: targeting.matchType } : {}),
-            createdAt: { $gte: new Date(Date.now() - 30 * 1000) }
-        }).lean();
-
-        if (!existingCampaignChange) {
-            const computedSource = explicitSource || (
-                /dayparting/i.test(title)
-                    ? "DAYPARTING"
-                    : /rule|cron/i.test(title)
+        // 6. Also record in campaignChangeHistorySchema
+        const computedSource = explicitSource || (
+            isDayparting
+                ? "DAYPARTING"
+                : isRule
                     ? "RULE"
                     : "MANUAL"
-            );
+        );
 
-            await campaignChangeHistorySchema?.create({
-                configId,
-                profileId,
-                changeLevel: targeting?.campaignId,
-                changeType: title,
-                targeting: targeting?.targeting || targeting?.keywordText,
-                matchType: targeting?.matchType || targeting?.targetType || null,
-                targetId: cleanTargetId || null,
-                oldValue: oldBidVal,
-                newValue: newBidVal,
-                updatedFrom: "Targeting",
-                source: computedSource,
-                userId,
-                type: type || "SP"
-            });
-        }
+        await campaignChangeHistorySchema?.create({
+            configId,
+            profileId: queryProfileId,
+            changeLevel: targeting?.campaignId,
+            changeType: title,
+            targeting: targeting?.targeting || targeting?.keywordText,
+            matchType: targeting?.matchType || targeting?.targetType || null,
+            targetId: cleanTargetId || null,
+            oldValue: oldBidVal !== null && oldBidVal !== undefined ? String(oldBidVal) : null,
+            newValue: String(newBidVal),
+            updatedFrom: "Targeting",
+            source: computedSource,
+            ruleId,
+            userId,
+            type: type || "SP",
+        });
     } catch (e) {
         console.error("Error in createBidHistory:", e?.message || e);
     }
-}
+};
 
-const createStatusHistory = async (targetingId, newValue, configId, profileId, title, userId, type, explicitSource) => {
+const createStatusHistory = async (targetingId, newValue, configId, profileId, title, userId, type, explicitSource, ruleId) => {
+    const cleanTargetId = String(targetingId).replace(/^[TK]-/, "");
     const getTargetingSchema = type === "SB" ? sbTargetingSchema : type === "SD" ? sdTargetingSchema : targetingSchema;
 
     const profile = await getProfile(configId, profileId);
@@ -2336,7 +2619,9 @@ const createStatusHistory = async (targetingId, newValue, configId, profileId, t
     const reportDate = moment(new Date()).tz(timezone).format("YYYY-MM-DD");
 
     const findTargeting = await getTargetingSchema?.find({
-        targetId: targetingId,
+        configId,
+        profileId,
+        targetId: { $in: [targetingId, cleanTargetId, "T-" + cleanTargetId, "K-" + cleanTargetId] },
         reportDate
     })
 
@@ -2350,6 +2635,7 @@ const createStatusHistory = async (targetingId, newValue, configId, profileId, t
                 changeLevel: targeting?.campaignId,
                 changeType: title,
                 newValue,
+                targetId: cleanTargetId,
                 ...(targeting?.matchType ? { matchType: targeting.matchType } : {}),
                 createdAt: { $gte: new Date(Date.now() - 30 * 1000) }
             }).lean();
@@ -2359,8 +2645,8 @@ const createStatusHistory = async (targetingId, newValue, configId, profileId, t
                     /dayparting/i.test(title)
                         ? "DAYPARTING"
                         : /rule|cron/i.test(title)
-                        ? "RULE"
-                        : "MANUAL"
+                            ? "RULE"
+                            : "MANUAL"
                 );
 
                 await campaignChangeHistorySchema?.create({
@@ -2375,6 +2661,7 @@ const createStatusHistory = async (targetingId, newValue, configId, profileId, t
                     newValue,
                     updatedFrom: "Targeting",
                     source: computedSource,
+                    ruleId,
                     userId,
                     type: type || "SP"
                 });
@@ -2383,7 +2670,7 @@ const createStatusHistory = async (targetingId, newValue, configId, profileId, t
     )
 }
 
-const createCampaignHistory = async (campaignId, changeType, oldValue, newValue, configId, profileId, userId, type, explicitSource) => {
+const createCampaignHistory = async (campaignId, changeType, oldValue, newValue, configId, profileId, userId, type, explicitSource, ruleId) => {
     if (oldValue == newValue) return;
 
     const existingCampaignChange = await campaignChangeHistorySchema?.findOne({
@@ -2400,8 +2687,8 @@ const createCampaignHistory = async (campaignId, changeType, oldValue, newValue,
             /dayparting/i.test(changeType)
                 ? "DAYPARTING"
                 : /rule|cron/i.test(changeType)
-                ? "RULE"
-                : "MANUAL"
+                    ? "RULE"
+                    : "MANUAL"
         );
 
         await campaignChangeHistorySchema?.create({
@@ -2413,13 +2700,14 @@ const createCampaignHistory = async (campaignId, changeType, oldValue, newValue,
             newValue,
             updatedFrom: "Campaign",
             source: computedSource,
+            ruleId,
             userId,
             type: type || "SP"
         });
     }
 }
 
-const createAdGroupHistory = async (campaignId, adGroupId, changeType, oldValue, newValue, configId, profileId, userId, type, explicitSource) => {
+const createAdGroupHistory = async (campaignId, adGroupId, changeType, oldValue, newValue, configId, profileId, userId, type, explicitSource, ruleId) => {
     if (oldValue == newValue) return;
 
     const existingAdGroupChange = await campaignChangeHistorySchema?.findOne({
@@ -2437,8 +2725,8 @@ const createAdGroupHistory = async (campaignId, adGroupId, changeType, oldValue,
             /dayparting/i.test(changeType)
                 ? "DAYPARTING"
                 : /rule|cron/i.test(changeType)
-                ? "RULE"
-                : "MANUAL"
+                    ? "RULE"
+                    : "MANUAL"
         );
 
         await campaignChangeHistorySchema?.create({
@@ -2451,6 +2739,7 @@ const createAdGroupHistory = async (campaignId, adGroupId, changeType, oldValue,
             newValue,
             updatedFrom: "AdGroup",
             source: computedSource,
+            ruleId,
             userId,
             type: type || "SP"
         });
@@ -2486,8 +2775,11 @@ exports.changeStatus = async (req, res) => {
         const keywordList = targetIds.filter(id => id.startsWith("K-"));
 
         // 3. Batch DB Lookup to check existing items (Optimized from N+1 query loop)
-        const existingItems = await targetingSchema.find({ targetId: { $in: targetIds } }).select("targetId").lean();
+        const selection = { configId, profileId: Number(profileId) };
+        const existingItems = await targetingSchema.find({ ...selection, targetId: { $in: targetIds } })
+            .sort({ reportDate: -1, createdAt: -1 }).select("targetId status").lean();
         const existingItemIds = new Set(existingItems.map(item => item.targetId));
+        const previousStatuses = new Map(existingItems.slice().reverse().map(item => [item.targetId, item.status]));
 
         let targetSuccessIds = [];
         let keywordSuccessIds = [];
@@ -2540,19 +2832,29 @@ exports.changeStatus = async (req, res) => {
             await Promise.all(
                 allSuccessIds.map(async (id) => {
                     await createStatusHistory(id, status, configId, profileId, `Update Targeting Status`, userId);
-                    await targetingSchema.updateMany({ targetId: id }, { $set: { status: status } });
+                    await targetingSchema.updateMany({ ...selection, targetId: id }, { $set: { status: status } });
                 })
             );
         }
 
         // 7. Structure response indicating execution details
         const totalRequested = targetList.length + keywordList.length;
+        req.auditChange = {
+            ...selection,
+            items: allSuccessIds.slice(0, 50).map(targetId => ({ targetId, previousStatus: previousStatuses.get(targetId), newStatus: status })),
+            counts: { succeeded: allSuccessIds.length, failed: totalRequested - allSuccessIds.length },
+        };
         if (allSuccessIds.length === 0) {
             return res.status(203).send({
                 isSuccess: false,
                 message: "Failed to update status on Amazon. Check API/credentials or item status.",
             });
         }
+
+        try {
+            await deletePatternWithLog(`kw_analysis:${profileId}_*`);
+            await deletePatternWithLog(`latest_camp_history:*_${profileId}_*`);
+        } catch (_) { }
 
         if (allSuccessIds.length < totalRequested) {
             return res.status(200).send({
@@ -2581,7 +2883,7 @@ exports.cronListTargetingFromAmazon = async (pastSyncObj) => {
     try {
 
         const { profileId, configId, cronjobid, recurring } = pastSyncObj ?? {};
-        const dates = pastSyncObj?.dates ?? [];
+        const requestedDates = pastSyncObj?.dates ?? [];
         const cronName = "Targeting Listing";
 
         const allowedProfiles = await getAllowedSyncProfiles("TARGETING", "ads", recurring);
@@ -2594,7 +2896,7 @@ exports.cronListTargetingFromAmazon = async (pastSyncObj) => {
             if (cronjobid) {
                 await cronJobHistorySchema.findByIdAndUpdate(
                     cronjobid,
-                    { status: "FAILED" },
+                    { status: "FAILED", error: syncNotCompletedReason("TARGETING", "ads") },
                     { new: true }
                 );
             }
@@ -2612,66 +2914,133 @@ exports.cronListTargetingFromAmazon = async (pastSyncObj) => {
                 checkConfigAds.adsAccessToken
             ) {
                 const currentDate = moment.tz(profile.timezone).format("YYYY-MM-DD");
-                if (dates.length == 0) {
-                    dates.push(currentDate);
-                }
-
-                await processSPTargetings({
-                    profile,
-                    checkConfigAds,
-                    dates,
-                    currentDate,
-                });
-
-                await processSBTargetings({
-                    profile,
-                    checkConfigAds,
-                    dates,
-                    currentDate,
-                });
-
-                await processSDTargetings({
-                    profile,
-                    checkConfigAds,
-                    dates,
-                    currentDate,
-                });
-
-                if (cronjobid) {
-                    await cronJobHistorySchema.findByIdAndUpdate(
-                        cronjobid,
-                        { status: "COMPLETED" },
-                        { new: true },
-                    );
-                } else {
-                    await cronJobHistorySchema.findOneAndUpdate(
-                        {
+                const dates = requestedDates.length ? requestedDates : [currentDate];
+                let profileCronDoc = null;
+                if (!cronjobid) {
+                    try {
+                        profileCronDoc = new cronJobHistorySchema({
                             configId: profile.configId,
                             profileId: profile.profileId,
                             cronName: cronName,
                             historyDate: currentDate,
-                        },
-                        {
-                            $set: {
-                                status: "COMPLETED",
-                            }
-                        },
-                        { new: true, upsert: true }
-                    ).lean();
+                            status: "PENDING",
+                            details: { startedAt: new Date().toISOString() },
+                        });
+                        await profileCronDoc.save();
+                    } catch (_e) { }
                 }
 
-                cron_logs({
-                    message: `Profile: ${profile.name}, Targeting listed successfully.`,
-                    log_type: "info"
+                const checkpoint = createListingCheckpointStore({
+                    cronJobHistorySchema,
+                    historyId: cronjobid || profileCronDoc?._id || null,
+                    logger: cron_logs,
                 });
+                await checkpoint.load();
 
+                try {
+                    await processSPTargetings({
+                        profile,
+                        checkConfigAds,
+                        dates,
+                        currentDate,
+                        checkpoint,
+                    });
+
+                    await processSBTargetings({
+                        profile,
+                        checkConfigAds,
+                        dates,
+                        currentDate,
+                        checkpoint,
+                    });
+
+                    await processSDTargetings({
+                        profile,
+                        checkConfigAds,
+                        dates,
+                        currentDate,
+                        checkpoint,
+                    });
+
+                    await checkpoint.clear();
+
+                    if (cronjobid) {
+                        await cronJobHistorySchema.findByIdAndUpdate(
+                            cronjobid,
+                            { status: "COMPLETED", $set: { "details.completedAt": new Date().toISOString() } },
+                            { new: true },
+                        );
+                    } else if (profileCronDoc?._id) {
+                        await cronJobHistorySchema.findByIdAndUpdate(
+                            profileCronDoc._id,
+                            {
+                                status: "COMPLETED",
+                                $set: { "details.completedAt": new Date().toISOString() },
+                            },
+                            { new: true }
+                        );
+                    } else {
+                        await cronJobHistorySchema.findOneAndUpdate(
+                            {
+                                configId: profile.configId,
+                                profileId: profile.profileId,
+                                cronName: cronName,
+                                historyDate: currentDate,
+                            },
+                            {
+                                $set: {
+                                    status: "COMPLETED",
+                                    "details.completedAt": new Date().toISOString(),
+                                }
+                            },
+                            { new: true, upsert: true }
+                        ).lean();
+                    }
+
+                    cron_logs({
+                        message: `Profile: ${profile.name}, Targeting listed successfully.`,
+                        log_type: "info"
+                    });
+                } catch (targetListErr) {
+                    const message = getAxiosErrorMessage(targetListErr);
+                    cron_logs({
+                        message: `Profile: ${profile.name}, Targeting listing error: ${message}`,
+                        log_type: "error"
+                    });
+                    if (cronjobid) {
+                        await cronJobHistorySchema.findByIdAndUpdate(
+                            cronjobid,
+                            {
+                                status: "FAILED",
+                                error: message,
+                                $set: { "details.failedAt": new Date().toISOString() },
+                            },
+                            { new: true },
+                        );
+                    } else if (profileCronDoc?._id) {
+                        await cronJobHistorySchema.findByIdAndUpdate(
+                            profileCronDoc._id,
+                            {
+                                status: "FAILED",
+                                error: message,
+                                $set: { "details.failedAt": new Date().toISOString() },
+                            },
+                            { new: true }
+                        );
+                    }
+                    if (!cronjobid) throw targetListErr;
+                    return false;
+                }
             } else {
                 return cron_logs({
                     message: `Account disconnected in Targeting listing for ${profile.name}`,
                 });
             }
         }));
-        await Promise.all(listPromises);
+        const results = await Promise.allSettled(listPromises);
+        const failure = results.find(result => result.status === "rejected");
+        if (failure) throw failure.reason;
+        if (results.some(result => result.value === false)) return;
 
         return cron_logs({
             message: "Targeting listing successfully.",
@@ -2679,10 +3048,11 @@ exports.cronListTargetingFromAmazon = async (pastSyncObj) => {
         });
 
     } catch (error) {
-        return cron_logs({
-            message: `"Targeting Report" err: ${error}`,
+        cron_logs({
+            message: `Targeting listing failed: ${getAxiosErrorMessage(error)}`,
             log_type: "error",
         });
+        throw error;
     }
 }
 
@@ -2691,6 +3061,7 @@ async function processSPTargetings({
     checkConfigAds,
     dates,
     currentDate,
+    checkpoint = null,
 }) {
     const getKeywordPage = await fetchSPKeywordsPage({
         configId: profile.configId,
@@ -2698,77 +3069,76 @@ async function processSPTargetings({
         checkConfigAds,
     });
 
-    let nextKeywordToken = null;
-    let page = 1;
+    await runNextTokenStage({
+        checkpoint,
+        stage: "SP_KEYWORDS",
+        fetchPage: getKeywordPage,
+        logger: cron_logs,
+        onPage: async ({ keywords }, page) => {
+            if (!keywords.length) return;
 
-    do {
-        const { keywords, nextToken: token } = await getKeywordPage(nextKeywordToken);
-        nextKeywordToken = token;
+            const targetingBulkOps = [];
+            const campaignMaxBidMap = {};
 
-        if (!keywords.length) continue;
+            keywords.map((item) => {
+                dates.map((reportDate) => {
+                    targetingBulkOps.push({
+                        updateOne: {
+                            filter: {
+                                configId: profile.configId,
+                                profileId: profile.profileId,
+                                campaignId: item.campaignId,
+                                adGroupId: item.adGroupId,
+                                targetId: item.targetId,
+                                reportDate,
+                            },
+                            update: {
+                                $set: {
+                                    ...item,
+                                    reportDate,
+                                },
+                            },
+                            upsert: true, new: true
+                        },
+                    });
 
-        const targetingBulkOps = [];
-        const campaignMaxBidMap = {};
+                    const bid = item.keywordBid ?? 0;
+                    if (!campaignMaxBidMap[item.campaignId] || campaignMaxBidMap[item.campaignId] < bid) {
+                        campaignMaxBidMap[item.campaignId] = bid;
+                    }
+                });
+            });
 
-        keywords.map((item) => {
-            dates.map((reportDate) => {
-                targetingBulkOps.push({
+            if (targetingBulkOps.length) {
+                cron_logs({
+                    message: `Profile: ${profile.name}, Page: ${page}, Keyword Count: ${targetingBulkOps.length}`,
+                    log_type: "info"
+                });
+                await parallelBulkWrite(targetingSchema, targetingBulkOps);
+            }
+
+            // ✅ Campaign bulk update (MAX keywordBid)
+            const campaignBulkOps = Object.entries(campaignMaxBidMap).map(
+                ([campaignId, maxBid]) => ({
                     updateOne: {
                         filter: {
                             configId: profile.configId,
                             profileId: profile.profileId,
-                            campaignId: item.campaignId,
-                            adGroupId: item.adGroupId,
-                            targetId: item.targetId,
-                            reportDate,
+                            campaignId,
+                            reportDate: currentDate,
                         },
                         update: {
-                            $set: {
-                                ...item,
-                                reportDate,
-                            },
+                            $max: { keywordBid: maxBid },
                         },
-                        upsert: true, new: true
                     },
-                });
+                })
+            );
 
-                const bid = item.keywordBid ?? 0;
-                if (!campaignMaxBidMap[item.campaignId] || campaignMaxBidMap[item.campaignId] < bid) {
-                    campaignMaxBidMap[item.campaignId] = bid;
-                }
-            });
-        })
-
-        if (targetingBulkOps.length) {
-            cron_logs({
-                message: `Profile: ${profile.name}, Page: ${page++}, Keyword Count: ${targetingBulkOps.length}`,
-                log_type: "info"
-            });
-            await parallelBulkWrite(targetingSchema, targetingBulkOps);
-        }
-
-        // ✅ Campaign bulk update (MAX keywordBid)
-        const campaignBulkOps = Object.entries(campaignMaxBidMap).map(
-            ([campaignId, maxBid]) => ({
-                updateOne: {
-                    filter: {
-                        configId: profile.configId,
-                        profileId: profile.profileId,
-                        campaignId,
-                        reportDate: currentDate,
-                    },
-                    update: {
-                        $max: { keywordBid: maxBid },
-                    },
-                },
-            })
-        );
-
-        if (campaignBulkOps.length) {
-            await parallelBulkWrite(campaignSchema, campaignBulkOps);
-        }
-
-    } while (nextKeywordToken);
+            if (campaignBulkOps.length) {
+                await parallelBulkWrite(campaignSchema, campaignBulkOps);
+            }
+        },
+    });
 
     const getTargetsPage = await fetchSPTargetsPage({
         configId: profile.configId,
@@ -2776,77 +3146,83 @@ async function processSPTargetings({
         checkConfigAds,
     });
 
-    let nextTargetsToken = null;
-    page = 1;
+    await runNextTokenStage({
+        checkpoint,
+        stage: "SP_TARGETS",
+        fetchPage: getTargetsPage,
+        logger: cron_logs,
+        onPage: async ({ targetingClauses }, page) => {
+            if (!targetingClauses.length) return;
 
-    do {
-        const { targetingClauses, nextToken: token } = await getTargetsPage(nextTargetsToken);
-        nextTargetsToken = token;
+            // Reconcile and heal any existing R- records for these targets
+            await reconcileTargetingRRecordsForClauses({
+                configId: profile.configId,
+                profileId: profile.profileId,
+                targetingClauses,
+            });
 
-        if (!targetingClauses.length) continue;
+            const targetingBulkOps = [];
+            const campaignMaxBidMap = {};
 
-        const targetingBulkOps = [];
-        const campaignMaxBidMap = {};
+            targetingClauses.map((item) => {
+                dates.map((reportDate) => {
+                    targetingBulkOps.push({
+                        updateOne: {
+                            filter: {
+                                configId: profile.configId,
+                                profileId: profile.profileId,
+                                campaignId: item.campaignId,
+                                adGroupId: item.adGroupId,
+                                targetId: item.targetId,
+                                reportDate,
+                            },
+                            update: {
+                                $set: {
+                                    ...item,
+                                    reportDate,
+                                },
+                            },
+                            upsert: true, new: true
+                        },
+                    });
 
-        targetingClauses.map((item) => {
-            dates.map((reportDate) => {
-                targetingBulkOps.push({
+                    const bid = item.keywordBid ?? 0;
+                    if (!campaignMaxBidMap[item.campaignId] || campaignMaxBidMap[item.campaignId] < bid) {
+                        campaignMaxBidMap[item.campaignId] = bid;
+                    }
+                });
+            });
+
+            if (targetingBulkOps.length) {
+                cron_logs({
+                    message: `Profile: ${profile.name}, Page: ${page}, Target Count: ${targetingBulkOps.length}`,
+                    log_type: "info"
+                });
+                await parallelBulkWrite(targetingSchema, targetingBulkOps);
+            }
+
+            // ✅ Campaign bulk update (MAX keywordBid)
+            const campaignBulkOps = Object.entries(campaignMaxBidMap).map(
+                ([campaignId, maxBid]) => ({
                     updateOne: {
                         filter: {
                             configId: profile.configId,
                             profileId: profile.profileId,
-                            campaignId: item.campaignId,
-                            adGroupId: item.adGroupId,
-                            targetId: item.targetId,
-                            reportDate,
+                            campaignId,
+                            reportDate: currentDate,
                         },
                         update: {
-                            $set: {
-                                ...item,
-                                reportDate,
-                            },
+                            $max: { keywordBid: maxBid },
                         },
-                        upsert: true, new: true
                     },
-                });
+                })
+            );
 
-                const bid = item.keywordBid ?? 0;
-                if (!campaignMaxBidMap[item.campaignId] || campaignMaxBidMap[item.campaignId] < bid) {
-                    campaignMaxBidMap[item.campaignId] = bid;
-                }
-            });
-        })
-
-        if (targetingBulkOps.length) {
-            cron_logs({
-                message: `Profile: ${profile.name}, Page: ${page++}, Target Count: ${targetingBulkOps.length}`,
-                log_type: "info"
-            });
-            await parallelBulkWrite(targetingSchema, targetingBulkOps);
-        }
-
-        // ✅ Campaign bulk update (MAX keywordBid)
-        const campaignBulkOps = Object.entries(campaignMaxBidMap).map(
-            ([campaignId, maxBid]) => ({
-                updateOne: {
-                    filter: {
-                        configId: profile.configId,
-                        profileId: profile.profileId,
-                        campaignId,
-                        reportDate: currentDate,
-                    },
-                    update: {
-                        $max: { keywordBid: maxBid },
-                    },
-                },
-            })
-        );
-
-        if (campaignBulkOps.length) {
-            await parallelBulkWrite(campaignSchema, campaignBulkOps);
-        }
-
-    } while (nextTargetsToken);
+            if (campaignBulkOps.length) {
+                await parallelBulkWrite(campaignSchema, campaignBulkOps);
+            }
+        },
+    });
 }
 
 async function processSBTargetings({
@@ -2854,6 +3230,7 @@ async function processSBTargetings({
     checkConfigAds,
     dates,
     currentDate,
+    checkpoint = null,
 }) {
     const getKeywordPage = await fetchSBKeywordsPage({
         configId: profile.configId,
@@ -2861,76 +3238,77 @@ async function processSBTargetings({
         checkConfigAds,
     });
 
-    let page = 0;
+    await runOffsetStage({
+        checkpoint,
+        stage: "SB_KEYWORDS",
+        fetchPage: getKeywordPage,
+        onPage: async ({ keywords, pageIndex }) => {
+            if (!keywords.length) return false;
 
-    do {
-        const { keywords, pageIndex } = await getKeywordPage(page);
-        page = pageIndex;
+            const targetingBulkOps = [];
+            const campaignMaxBidMap = {};
 
-        if (!keywords.length) break;
+            keywords.map((item) => {
+                dates.map((reportDate) => {
+                    targetingBulkOps.push({
+                        updateOne: {
+                            filter: {
+                                configId: profile.configId,
+                                profileId: profile.profileId,
+                                campaignId: item.campaignId,
+                                adGroupId: item.adGroupId,
+                                targetId: item.targetId,
+                                reportDate,
+                            },
+                            update: {
+                                $set: {
+                                    ...item,
+                                    reportDate,
+                                },
+                            },
+                            upsert: true, new: true
+                        },
+                    });
 
-        const targetingBulkOps = [];
-        const campaignMaxBidMap = {};
+                    const bid = item.keywordBid ?? 0;
+                    if (!campaignMaxBidMap[item.campaignId] || campaignMaxBidMap[item.campaignId] < bid) {
+                        campaignMaxBidMap[item.campaignId] = bid;
+                    }
+                });
+            });
 
-        keywords.map((item) => {
-            dates.map((reportDate) => {
-                targetingBulkOps.push({
+            if (targetingBulkOps.length) {
+                cron_logs({
+                    message: `Profile: ${profile.name}, Page: ${pageIndex}, SB-Keyword Count: ${targetingBulkOps.length}`,
+                    log_type: "info"
+                });
+                await parallelBulkWrite(sbTargetingSchema, targetingBulkOps);
+            }
+
+            // ✅ Campaign bulk update (MAX keywordBid)
+            const campaignBulkOps = Object.entries(campaignMaxBidMap).map(
+                ([campaignId, maxBid]) => ({
                     updateOne: {
                         filter: {
                             configId: profile.configId,
                             profileId: profile.profileId,
-                            campaignId: item.campaignId,
-                            adGroupId: item.adGroupId,
-                            targetId: item.targetId,
-                            reportDate,
+                            campaignId,
+                            reportDate: currentDate,
                         },
                         update: {
-                            $set: {
-                                ...item,
-                                reportDate,
-                            },
+                            $max: { keywordBid: maxBid },
                         },
-                        upsert: true, new: true
                     },
-                });
+                })
+            );
 
-                const bid = item.keywordBid ?? 0;
-                if (!campaignMaxBidMap[item.campaignId] || campaignMaxBidMap[item.campaignId] < bid) {
-                    campaignMaxBidMap[item.campaignId] = bid;
-                }
-            });
-        })
+            if (campaignBulkOps.length) {
+                await parallelBulkWrite(sbCampaignSchema, campaignBulkOps);
+            }
 
-        if (targetingBulkOps.length) {
-            cron_logs({
-                message: `Profile: ${profile.name}, Page: ${page}, SB-Keyword Count: ${targetingBulkOps.length}`,
-                log_type: "info"
-            });
-            await parallelBulkWrite(sbTargetingSchema, targetingBulkOps);
-        }
-
-        // ✅ Campaign bulk update (MAX keywordBid)
-        const campaignBulkOps = Object.entries(campaignMaxBidMap).map(
-            ([campaignId, maxBid]) => ({
-                updateOne: {
-                    filter: {
-                        configId: profile.configId,
-                        profileId: profile.profileId,
-                        campaignId,
-                        reportDate: currentDate,
-                    },
-                    update: {
-                        $max: { keywordBid: maxBid },
-                    },
-                },
-            })
-        );
-
-        if (campaignBulkOps.length) {
-            await parallelBulkWrite(sbCampaignSchema, campaignBulkOps);
-        }
-
-    } while (true);
+            return true;
+        },
+    });
 
     const getTargetsPage = await fetchSBTargetsPage({
         configId: profile.configId,
@@ -2938,77 +3316,76 @@ async function processSBTargetings({
         checkConfigAds,
     });
 
-    let nextTargetsToken = null;
-    page = 1;
+    await runNextTokenStage({
+        checkpoint,
+        stage: "SB_TARGETS",
+        fetchPage: getTargetsPage,
+        logger: cron_logs,
+        onPage: async ({ targetingClauses }, page) => {
+            if (!targetingClauses.length) return;
 
-    do {
-        const { targetingClauses, nextToken: token } = await getTargetsPage(nextTargetsToken);
-        nextTargetsToken = token;
+            const targetingBulkOps = [];
+            const campaignMaxBidMap = {};
 
-        if (!targetingClauses.length) continue;
+            targetingClauses.map((item) => {
+                dates.map((reportDate) => {
+                    targetingBulkOps.push({
+                        updateOne: {
+                            filter: {
+                                configId: profile.configId,
+                                profileId: profile.profileId,
+                                campaignId: item.campaignId,
+                                adGroupId: item.adGroupId,
+                                targetId: item.targetId,
+                                reportDate,
+                            },
+                            update: {
+                                $set: {
+                                    ...item,
+                                    reportDate,
+                                },
+                            },
+                            upsert: true, new: true
+                        },
+                    });
 
-        const targetingBulkOps = [];
-        const campaignMaxBidMap = {};
+                    const bid = item.keywordBid ?? 0;
+                    if (!campaignMaxBidMap[item.campaignId] || campaignMaxBidMap[item.campaignId] < bid) {
+                        campaignMaxBidMap[item.campaignId] = bid;
+                    }
+                });
+            });
 
-        targetingClauses.map((item) => {
-            dates.map((reportDate) => {
-                targetingBulkOps.push({
+            if (targetingBulkOps.length) {
+                cron_logs({
+                    message: `Profile: ${profile.name}, Page: ${page}, SB-Target Count: ${targetingBulkOps.length}`,
+                    log_type: "info"
+                });
+                await parallelBulkWrite(sbTargetingSchema, targetingBulkOps);
+            }
+
+            // ✅ Campaign bulk update (MAX keywordBid)
+            const campaignBulkOps = Object.entries(campaignMaxBidMap).map(
+                ([campaignId, maxBid]) => ({
                     updateOne: {
                         filter: {
                             configId: profile.configId,
                             profileId: profile.profileId,
-                            campaignId: item.campaignId,
-                            adGroupId: item.adGroupId,
-                            targetId: item.targetId,
-                            reportDate,
+                            campaignId,
+                            reportDate: currentDate,
                         },
                         update: {
-                            $set: {
-                                ...item,
-                                reportDate,
-                            },
+                            $max: { keywordBid: maxBid },
                         },
-                        upsert: true, new: true
                     },
-                });
+                })
+            );
 
-                const bid = item.keywordBid ?? 0;
-                if (!campaignMaxBidMap[item.campaignId] || campaignMaxBidMap[item.campaignId] < bid) {
-                    campaignMaxBidMap[item.campaignId] = bid;
-                }
-            });
-        })
-
-        if (targetingBulkOps.length) {
-            cron_logs({
-                message: `Profile: ${profile.name}, Page: ${page++}, SB-Target Count: ${targetingBulkOps.length}`,
-                log_type: "info"
-            });
-            await parallelBulkWrite(sbTargetingSchema, targetingBulkOps);
-        }
-
-        // ✅ Campaign bulk update (MAX keywordBid)
-        const campaignBulkOps = Object.entries(campaignMaxBidMap).map(
-            ([campaignId, maxBid]) => ({
-                updateOne: {
-                    filter: {
-                        configId: profile.configId,
-                        profileId: profile.profileId,
-                        campaignId,
-                        reportDate: currentDate,
-                    },
-                    update: {
-                        $max: { keywordBid: maxBid },
-                    },
-                },
-            })
-        );
-
-        if (campaignBulkOps.length) {
-            await parallelBulkWrite(sbCampaignSchema, campaignBulkOps);
-        }
-
-    } while (nextTargetsToken);
+            if (campaignBulkOps.length) {
+                await parallelBulkWrite(sbCampaignSchema, campaignBulkOps);
+            }
+        },
+    });
 }
 
 async function processSDTargetings({
@@ -3016,6 +3393,7 @@ async function processSDTargetings({
     checkConfigAds,
     dates,
     currentDate,
+    checkpoint = null,
 }) {
     const getTargetsPage = await fetchSDTargetsPage({
         configId: profile.configId,
@@ -3023,75 +3401,79 @@ async function processSDTargetings({
         checkConfigAds,
     });
 
-    let page = 0;
+    let loggedPage = 0;
 
-    do {
-        const { targetingClauses } = await getTargetsPage(page);
+    await runOffsetStage({
+        checkpoint,
+        stage: "SD_TARGETS",
+        fetchPage: getTargetsPage,
+        onPage: async ({ targetingClauses }) => {
+            if (!targetingClauses.length) return false;
 
-        if (!targetingClauses.length) break;
+            const targetingBulkOps = [];
+            const campaignMaxBidMap = {};
 
-        const targetingBulkOps = [];
-        const campaignMaxBidMap = {};
+            targetingClauses.map((item) => {
+                dates.map((reportDate) => {
+                    targetingBulkOps.push({
+                        updateOne: {
+                            filter: {
+                                configId: profile.configId,
+                                profileId: profile.profileId,
+                                campaignId: item.campaignId,
+                                adGroupId: item.adGroupId,
+                                targetId: item.targetId,
+                                reportDate,
+                            },
+                            update: {
+                                $set: {
+                                    ...item,
+                                    reportDate,
+                                },
+                            },
+                            upsert: true, new: true
+                        },
+                    });
 
-        targetingClauses.map((item) => {
-            dates.map((reportDate) => {
-                targetingBulkOps.push({
+                    const bid = item.keywordBid ?? 0;
+                    if (!campaignMaxBidMap[item.campaignId] || campaignMaxBidMap[item.campaignId] < bid) {
+                        campaignMaxBidMap[item.campaignId] = bid;
+                    }
+                });
+            });
+
+            if (targetingBulkOps.length) {
+                cron_logs({
+                    message: `Profile: ${profile.name}, Page: ${++loggedPage}, SD-Target Count: ${targetingBulkOps.length}`,
+                    log_type: "info"
+                });
+                await parallelBulkWrite(sdTargetingSchema, targetingBulkOps);
+            }
+
+            // ✅ Campaign bulk update (MAX keywordBid)
+            const campaignBulkOps = Object.entries(campaignMaxBidMap).map(
+                ([campaignId, maxBid]) => ({
                     updateOne: {
                         filter: {
                             configId: profile.configId,
                             profileId: profile.profileId,
-                            campaignId: item.campaignId,
-                            adGroupId: item.adGroupId,
-                            targetId: item.targetId,
-                            reportDate,
+                            campaignId,
+                            reportDate: currentDate,
                         },
                         update: {
-                            $set: {
-                                ...item,
-                                reportDate,
-                            },
+                            $max: { keywordBid: maxBid },
                         },
-                        upsert: true, new: true
                     },
-                });
+                })
+            );
 
-                const bid = item.keywordBid ?? 0;
-                if (!campaignMaxBidMap[item.campaignId] || campaignMaxBidMap[item.campaignId] < bid) {
-                    campaignMaxBidMap[item.campaignId] = bid;
-                }
-            });
-        })
+            if (campaignBulkOps.length) {
+                await parallelBulkWrite(sdCampaignSchema, campaignBulkOps);
+            }
 
-        if (targetingBulkOps.length) {
-            cron_logs({
-                message: `Profile: ${profile.name}, Page: ${++page}, SD-Target Count: ${targetingBulkOps.length}`,
-                log_type: "info"
-            });
-            await parallelBulkWrite(sdTargetingSchema, targetingBulkOps);
-        }
-
-        // ✅ Campaign bulk update (MAX keywordBid)
-        const campaignBulkOps = Object.entries(campaignMaxBidMap).map(
-            ([campaignId, maxBid]) => ({
-                updateOne: {
-                    filter: {
-                        configId: profile.configId,
-                        profileId: profile.profileId,
-                        campaignId,
-                        reportDate: currentDate,
-                    },
-                    update: {
-                        $max: { keywordBid: maxBid },
-                    },
-                },
-            })
-        );
-
-        if (campaignBulkOps.length) {
-            await parallelBulkWrite(sdCampaignSchema, campaignBulkOps);
-        }
-
-    } while (true);
+            return true;
+        },
+    });
 }
 
 async function fetchSPKeywordsPage({
@@ -3297,6 +3679,25 @@ async function fetchSBKeywordsPage({
     };
 }
 
+function extractAmazonErrorText(error) {
+    const data = error?.response?.data;
+    if (typeof data === "string") return data.trim();
+    if (!data || typeof data !== "object") return "";
+    return [data.details, data.detail, data.message, data.error_description, data.error]
+        .filter((value) => typeof value === "string" && value.trim())
+        .map((value) => value.trim())
+        .join(" | ");
+}
+
+function isTargetingEndpointUnavailableError(error) {
+    if (error?.response?.status !== 400) return false;
+    const text = extractAmazonErrorText(error);
+    if (!text) return false;
+    const exactMarketplacePattern = /^Marketplace\s+\S+\s+do(?:es)? not have access to Sponsored (?:Brands|Display) product targeting functionality\.?$/i;
+    const genericUnavailablePattern = /\b(does not have access|do not have access|not have access|not available|not supported|not enabled|unsupported|unavailable)\b/i;
+    return exactMarketplacePattern.test(text) || genericUnavailablePattern.test(text);
+}
+
 async function fetchSBTargetsPage({
     configId,
     profileId,
@@ -3310,18 +3711,33 @@ async function fetchSBTargetsPage({
             ...(nextToken && { nextToken }),
         };
 
-        const response = await retryWithBackoff(() => amazonAxios({
-            method: "POST",
-            url: `${getAccount.amazonUrl}/sb/targets/list`,
-            headers: {
-                "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-                "Amazon-Advertising-API-Scope": profileId,
-                "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
-                "Content-Type": "application/json",
-            },
-            data: bodyData,
-            meta: { configId: configId, tokenKey: "adsAccessToken" }
-        }));
+        let response;
+        try {
+            response = await retryWithBackoff(() => amazonAxios({
+                method: "POST",
+                url: `${getAccount.amazonUrl}/sb/targets/list`,
+                headers: {
+                    "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+                    "Amazon-Advertising-API-Scope": profileId,
+                    "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
+                    "Content-Type": "application/json",
+                },
+                data: bodyData,
+                meta: { configId: configId, tokenKey: "adsAccessToken" }
+            }));
+        } catch (error) {
+            if (error.response?.status === 400) {
+                cron_logs({
+                    message: `Profile ${profileId}, SB targets 400 response: ${JSON.stringify(error.response?.data || error.message)}`,
+                    log_type: "warn"
+                });
+            }
+            if (nextToken || !isTargetingEndpointUnavailableError(error)) {
+                throw error;
+            }
+            cron_logs({ message: `Profile ${profileId}, SB product targeting unavailable: ${extractAmazonErrorText(error)}`, log_type: "info" });
+            return { targetingClauses: [], nextToken: null };
+        }
 
         if (response.status !== 200) return { targetingClauses: [], nextToken: null };
 
@@ -3360,17 +3776,32 @@ async function fetchSDTargetsPage({
 
     return async function getPage(pageIndex) {
 
-        const response = await retryWithBackoff(() => amazonAxios({
-            method: "GET",
-            url: `${getAccount.amazonUrl}/sd/targets?startIndex=${pageIndex * Number(process.env.BATCH)}&count=${Number(process.env.BATCH)}`,
-            headers: {
-                "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-                "Amazon-Advertising-API-Scope": profileId,
-                Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
-                "Content-Type": "application/json",
-            },
-            meta: { configId: configId, tokenKey: "adsAccessToken" }
-        }));
+        let response;
+        try {
+            response = await retryWithBackoff(() => amazonAxios({
+                method: "GET",
+                url: `${getAccount.amazonUrl}/sd/targets?startIndex=${pageIndex * Number(process.env.BATCH)}&count=${Number(process.env.BATCH)}`,
+                headers: {
+                    "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+                    "Amazon-Advertising-API-Scope": profileId,
+                    Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
+                    "Content-Type": "application/json",
+                },
+                meta: { configId: configId, tokenKey: "adsAccessToken" }
+            }));
+        } catch (error) {
+            if (error.response?.status === 400) {
+                cron_logs({
+                    message: `Profile ${profileId}, SD targets 400 response: ${JSON.stringify(error.response?.data || error.message)}`,
+                    log_type: "warn"
+                });
+            }
+            if (pageIndex > 0 || !isTargetingEndpointUnavailableError(error)) {
+                throw error;
+            }
+            cron_logs({ message: `Profile ${profileId}, SD product targeting unavailable: ${extractAmazonErrorText(error)}`, log_type: "info" });
+            return { targetingClauses: [] };
+        }
 
         if (response.status !== 200) return { targetingClauses: [], nextToken: null };
 
@@ -3725,6 +4156,9 @@ exports.getTargetingRule = async (req, res) => {
 
 
 exports.createTargetingRule = async (req, res) => {
+    const scheduleError = validateCustomHourlySchedule(req.body.hourlyConfig);
+    if (scheduleError) return res.status(203).send({ isSuccess: false, message: scheduleError });
+
     const configId = req?.config?.configId;
     const userId = req.user._id;
     const {
@@ -3779,6 +4213,7 @@ exports.createTargetingRule = async (req, res) => {
             ruleType,
             startDate,
             endDate,
+            autoRevertOnEnd: ruleType === "T" && req.body.autoRevertOnEnd === true,
             allowMultiTimeChanges,
             daysSinceCreation,
             isDaysSinceCreation,
@@ -3804,6 +4239,7 @@ exports.createTargetingRule = async (req, res) => {
                     ruleType,
                     startDate,
                     endDate,
+                    autoRevertOnEnd: rule.autoRevertOnEnd,
                     allowMultiTimeChanges,
                     daysSinceCreation,
                     reportDate,
@@ -3836,6 +4272,9 @@ exports.createTargetingRule = async (req, res) => {
 };
 
 exports.updateTargetingRule = async (req, res) => {
+    const scheduleError = validateCustomHourlySchedule(req.body.hourlyConfig);
+    if (scheduleError) return res.status(203).send({ isSuccess: false, message: scheduleError });
+
     const ruleId = req.params.ruleId;
     const configId = req?.config?.configId;
     const userId = req.user._id;
@@ -3858,8 +4297,16 @@ exports.updateTargetingRule = async (req, res) => {
         delete updateData._id;
         delete updateData.isActive;
 
+        const ruleFilter = { _id: ruleId, ...(configId && { configId }) };
+        const previousValue = await readAuditValues(targetingRuleSchema, ruleFilter, ruleAuditFields);
+        if (updateData.ruleType !== undefined && updateData.ruleType !== "T") {
+            updateData.autoRevertOnEnd = false;
+        } else if (updateData.autoRevertOnEnd !== undefined) {
+            const effectiveRuleType = updateData.ruleType ?? previousValue?.ruleType;
+            updateData.autoRevertOnEnd = effectiveRuleType === "T" && updateData.autoRevertOnEnd === true;
+        }
         await targetingRuleSchema
-            .findOneAndUpdate({ _id: ruleId, ...(configId && { configId }) }, updateData, { new: true })
+            .findOneAndUpdate(ruleFilter, updateData, { new: true })
             .then(async (rule) => {
                 if (!rule) {
                     return res
@@ -3893,6 +4340,8 @@ exports.updateTargetingRule = async (req, res) => {
                 };
 
                 await logAudit("TARGETING_RULE_UPDATE", `Updated targeting rule: ${rule.ruleName}`, {
+                    configId: rule.configId, profileId: rule.profileId, resourceType: "rule", resourceId: String(rule._id),
+                    previousValue, newValue: auditValues(rule, ruleAuditFields),
                     ruleName: rule?.ruleName,
                     conditions: rule?.conditions,
                     actionType: rule?.actionType,
@@ -3901,6 +4350,7 @@ exports.updateTargetingRule = async (req, res) => {
                     ruleType: rule?.ruleType,
                     startDate: rule?.startDate,
                     endDate: rule?.endDate,
+                    autoRevertOnEnd: rule?.autoRevertOnEnd,
                     allowMultiTimeChanges: rule?.allowMultiTimeChanges,
                     daysSinceCreation: rule?.daysSinceCreation,
                     reportDate: rule?.reportDate,
@@ -4421,7 +4871,10 @@ const getTypeBasedRuleData = async (rule, type, model, capture = false) => {
             $match: {
                 profileId: Number(rule.profileId),
                 ...(rule.configId ? { configId: new ObjectId(rule.configId) } : {}),
-                campaignId: { $in: rule.campaignIds[type].map(Number) }
+                campaignId: { $in: rule.campaignIds[type].map(Number) },
+                // Metrics-only campaign rows may precede the listing that records their state.
+                // Keep explicit archived and unknown states in the sort so they still block eligibility.
+                status: { $exists: true, $nin: [null, ""] },
             }
         },
         { $sort: { reportDate: -1 } },
@@ -4466,10 +4919,9 @@ const getTypeBasedRuleData = async (rule, type, model, capture = false) => {
 
     const pipeline = await this.targetingPipeline(query, toDate, type);
 
-
     const conditionStages = [];
 
-  if (rule.query && rule?.query?.[type]) {
+    if (rule.query && rule?.query?.[type]) {
         let parsedQuery = sanitizeQueryObject(safeJsonParse(rule?.query?.[type]));
         conditionStages.push({ $match: parsedQuery });
     }
@@ -4478,28 +4930,59 @@ const getTypeBasedRuleData = async (rule, type, model, capture = false) => {
         conditionStages.push({ $match: { daysSinceCreation: { $gte: Number(rule.daysSinceCreation || 0) } } });
     }
 
-    const isKeywordTargeting = rule.isHourlyBid
-        ? (rule.hourlyConfig?.targetingType === "KEYWORDS")
-        : (rule.type === "KEYWORDS" || rule.targetingIds?.[type]?.length > 0);
-    const targetIds = (rule.hourlyConfig?.targetingType === "KEYWORDS" ? rule.hourlyConfig?.targetingIds?.[type] : null) || rule.targetingIds?.[type] || [];
-    if (isKeywordTargeting && targetIds.length > 0) {
-        pipeline.push({
+    const appendTargetingSelection = (targetingPipeline) => {
+        const isKeywordTargeting = rule.isHourlyBid
+            ? (rule.hourlyConfig?.targetingType === "KEYWORDS")
+            : (rule.type === "KEYWORDS" || rule.targetingIds?.[type]?.length > 0);
+        const targetIds = (rule.hourlyConfig?.targetingType === "KEYWORDS" ? rule.hourlyConfig?.targetingIds?.[type] : null) || rule.targetingIds?.[type] || [];
+        if (isKeywordTargeting && targetIds.length > 0) {
+            targetingPipeline.push({
+                $match: {
+                    $or: [
+                        { targetId: { $in: targetIds.map(String) } },
+                        { targetId: { $in: targetIds.map(Number).filter(n => !isNaN(n)) } },
+                        { keywordId: { $in: targetIds.map(String) } },
+                        { keywordId: { $in: targetIds.map(Number).filter(n => !isNaN(n)) } },
+                    ]
+                }
+            });
+        }
+        targetingPipeline.push({
             $match: {
-                $or: [
-                    { targetId: { $in: targetIds.map(String) } },
-                    { targetId: { $in: targetIds.map(Number).filter(n => !isNaN(n)) } },
-                    { keywordId: { $in: targetIds.map(String) } },
-                    { keywordId: { $in: targetIds.map(Number).filter(n => !isNaN(n)) } },
-                ]
+                status: { $in: ["ENABLED", "enabled"] }
             }
         });
-    }
+        return targetingPipeline;
+    };
+    appendTargetingSelection(pipeline);
 
-    pipeline.push({
-        $match: {
-            status: { $in: ["ENABLED", "enabled"] }
-        }
-    });
+    if (isNoConditionRule(rule) && !capture) {
+        const targetingList = await aggregateNoConditionCampaignChunks({
+            model,
+            campaignIds: targetCampaignIds,
+            chunkSize: 100,
+            buildPipeline: async (campaignIds) => {
+                const chunkPipeline = await this.targetingPipeline(
+                    { ...query, campaignId: { $in: campaignIds } },
+                    toDate,
+                    type
+                );
+                appendTargetingSelection(chunkPipeline);
+                return [...chunkPipeline, ...conditionStages];
+            },
+        });
+        const campaignIds = targetingList.map(c => c.campaignId).filter((id, index, arr) => arr.indexOf(id) === index);
+        const lowStockIds = await checkLowStockInChunks({
+            checkFn: checkCampaignProductAvailability,
+            configId: rule.configId,
+            profileId: rule.profileId,
+            campaignIds,
+            currentDate,
+            type,
+            chunkSize: 500,
+        });
+        return targetingList.map(c => ({ ...c, isEligible: !lowStockIds.has(c.campaignId) }));
+    }
 
     const targetingList = await getConditionRows({ rule, ruleType: "targeting", adType: type, model, pipeline, conditionStages, capture, useSavedConditions: false, ruleModel: targetingRuleSchema });
 
@@ -4586,7 +5069,10 @@ exports.manualRunTargetingRule = async (req, res) => {
 
             if (rule.isHourlyBid) {
                 const nowHour = now.hour();
-                const activeSlot = getActiveSlot(rule.hourlyConfig?.slots || [], nowHour);
+                const activeSlot = rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE ? findCustomHourlySlot(rule, now, await isHourlyIntervalDue(rule, now, ruleRunHistorySchema, "TargetingRule")) : getActiveSlot(rule.hourlyConfig?.slots || [], nowHour);
+                if (rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE && (!activeSlot || isBaselineWindow(rule, activeSlot))) {
+                  return res.status(203).send({ isSuccess: false, message: "There is no active time slot." });
+                }
                 if (activeSlot && activeSlot.enabled) {
                     // Retain activeSlot configuration without overriding currentTime with slot startTime
                     const isTargetState = ["Enabled", "Paused"].includes(rule.actionType?.actionName);
@@ -4656,7 +5142,36 @@ exports.manualRunTargetingRule = async (req, res) => {
     }
 }
 
-const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDate, currentTime, data, isManual = false) => {
+// A 207 response may contain rejected items. Confirm the requested entity, not just HTTP status.
+const assertTargetingUpdateConfirmed = (response, options) => {
+    if (![200, 207].includes(response?.status)) throw new Error("Amazon targeting update was not confirmed");
+    const payload = options.data;
+    const request = Array.isArray(payload) ? payload[0] : Object.values(payload || {}).find(Array.isArray)?.[0];
+    const idKey = ["targetId", "keywordId", "adGroupId", "campaignId"].find(key => request?.[key] !== undefined);
+    if (!idKey) throw new Error("Amazon targeting update has no entity identity");
+    const id = String(request[idKey]);
+    const data = response.data;
+    const explicitSuccess = item => String(item?.[idKey]) === id && !item?.error && !item?.errorDetails &&
+        (item?.code === undefined || item.code === "SUCCESS" || item.code === 200);
+    if (Array.isArray(data)) {
+        if (data.length === 1 && explicitSuccess(data[0])) return;
+    } else {
+        const groups = [data, ...Object.values(data || {}).filter(value => value && typeof value === "object")];
+        for (const group of groups) {
+            if ((group.error || group.errors || []).length) continue;
+            if (Array.isArray(group.success) && group.success.some(explicitSuccess)) return;
+        }
+    }
+    throw new Error("Amazon rejected or did not confirm the requested targeting update");
+};
+
+const recordTargetingExecutionChange = async (execution, input) => {
+    const record = await recordRuleExecutionChange(input);
+    if (execution.assertActive && !record) throw new Error("Targeting lifecycle persistence failed after update; recovery required");
+    return record;
+};
+
+const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDate, currentTime, data, isManual = false, execution = {}) => {
     let targetingList = []
     if (Array.isArray(data)) {
         // if (!data?.length) return true
@@ -4670,7 +5185,7 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
         log_type: "info",
     });
 
-    const campaignIds = targetingList.map(t => t.campaignId).filter((id, index, arr) => arr.indexOf(id) === index);
+    const campaignIds = [...new Set(targetingList.map(t => t.campaignId).filter(id => !Number.isNaN(id)))];
     const { lowStockCampaigns } = await checkCampaignProductAvailability(rule.configId, rule.profileId, campaignIds, currentDate);
 
     const lowStockIds = new Set(lowStockCampaigns.map(c => c.campaignId));
@@ -4721,7 +5236,7 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
             $set: {
                 conditionSnapshot: rule.conditionSnapshot,
                 ruleName: rule.ruleName,
-                status: "COMPLETED",
+                status: isManual ? "COMPLETED" : "RUNNING",
                 remark: remark
             }
         },
@@ -4762,6 +5277,7 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
                 const oldStatus = isCampaign ? (existingActive ? existingActive.oldValue : targeting?.campaignStatus) : isAdGroup ? (existingActive ? existingActive.oldValue : targeting?.adGroupStatus) : (existingActive ? existingActive.oldValue : targeting.status);
                 let status = isCampaign ? targeting?.campaignStatus : isAdGroup ? targeting?.adGroupStatus : targeting.status;
                 let keywordBid = targeting.keywordBid;
+                let originalScheduledBid;
                 const isDayparting = Boolean(rule.isHourlyBid || rule.hourlyConfig?.slots?.length);
                 const runPrefix = isDayparting
                     ? (isManual ? `Manual Dayparting Run (${rule.ruleName})` : `Dayparting Rule Run (${rule.ruleName})`)
@@ -4773,7 +5289,7 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
                     status = actionType.actionName.toUpperCase();
                     if (status) {
                         if (existingActive && String(existingActive.newValue) === String(status) && String(targeting.status).toUpperCase() === String(status)) {
-                            await recordRuleExecutionChange({
+                            await recordTargetingExecutionChange(execution, {
                                 conditionSnapshot: targeting.conditionSnapshot,
                                 configId: rule.configId,
                                 profileId: rule.profileId,
@@ -4814,7 +5330,10 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
 
                 if (["Increase", "Decrease", "SetBid"].includes(actionType.actionName)) {
                     let actionValue = actionType.actionValue;
-                    const baseline = existingActive ? (parseFloat(existingActive.oldValue) || parseFloat(targeting.keywordBid)) : parseFloat(targeting.keywordBid);
+                    const baseline = rule.isHourlyBid && !isManual
+                        ? await resolveHourlyTargetingBaseline({ rule, type: "SP", targeting, existingActive })
+                        : (existingActive ? (parseFloat(existingActive.oldValue) || parseFloat(targeting.keywordBid)) : parseFloat(targeting.keywordBid));
+                    if (rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE && !isManual) originalScheduledBid = baseline;
                     let calculatedBid = baseline;
 
                     if (actionType.actionValueType == "Percentage") {
@@ -4856,8 +5375,8 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
                         });
                     }
 
-                    if (existingActive && Number(existingActive.newValue) === calculatedBid && Number(targeting.keywordBid) === calculatedBid) {
-                        await recordRuleExecutionChange({
+                    if (existingActive && Number(existingActive.newValue) === calculatedBid && (Number(targeting.keywordBid) === calculatedBid || isDayparting)) {
+                        await recordTargetingExecutionChange(execution, {
                             conditionSnapshot: targeting.conditionSnapshot,
                             configId: rule.configId,
                             profileId: rule.profileId,
@@ -4908,7 +5427,7 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
                 }
 
                 const context = {
-                    targeting, existingActive, oldValue: existingActive ? (["Enabled", "Paused", "CampaignEnabled", "CampaignPaused", "AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName) ? existingActive.oldValue : parseFloat(existingActive.oldValue)) : (["Enabled", "Paused", "CampaignEnabled", "CampaignPaused", "AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName) ? oldStatus : targeting.keywordBid),
+                    targeting, oldValue: originalScheduledBid ?? (existingActive ? (["Enabled", "Paused", "CampaignEnabled", "CampaignPaused", "AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName) ? existingActive.oldValue : parseFloat(existingActive.oldValue)) : (["Enabled", "Paused", "CampaignEnabled", "CampaignPaused", "AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName) ? oldStatus : targeting.keywordBid)),
                     newValue: ["Enabled", "Paused", "CampaignEnabled", "CampaignPaused", "AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName) ? status : Number(keywordBid),
                     changed, status, keywordBid, isCampaign, isAdGroup, actionType, oldStatus, keywordBidUpdatedFrom,
                     isDayparting, runPrefix
@@ -4951,7 +5470,7 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
             if (!ctx) return;
             const { targeting, oldValue, newValue, changed, status, keywordBid, isCampaign, isAdGroup, actionType, keywordBidUpdatedFrom, isDayparting, runPrefix } = ctx;
 
-            await recordRuleExecutionChange({
+            await recordTargetingExecutionChange(execution, {
                 conditionSnapshot: targeting.conditionSnapshot,
                 configId: rule.configId,
                 profileId: rule.profileId,
@@ -4995,7 +5514,8 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
                     `${runPrefix || (isManual ? `Manual Run (${rule.ruleName})` : `Rule Run (${rule.ruleName})`)}: Update Targeting Status`,
                     rule.userId,
                     "SP",
-                    isDayparting ? "DAYPARTING" : "RULE"
+                    isDayparting ? "DAYPARTING" : "RULE",
+                    rule._id,
                 );
                 bulkTargetingOps.push({
                     updateMany: {
@@ -5013,11 +5533,15 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
                     keywordBidUpdatedFrom,
                     rule.userId,
                     "SP",
-                    isDayparting ? "DAYPARTING" : "RULE"
+                    isDayparting ? "DAYPARTING" : "RULE",
+                    rule._id,
                 );
+                const rawTId = String(targeting?.targetId || "").replace(/^[TK]-/, "");
+                const allTIds = [targeting?.targetId, rawTId, `T-${rawTId}`, `K-${rawTId}`];
+                if (!isNaN(Number(rawTId))) allTIds.push(Number(rawTId));
                 bulkTargetingOps.push({
                     updateMany: {
-                        filter: { targetId: targeting?.targetId },
+                        filter: { targetId: { $in: Array.from(new Set(allTIds)) } },
                         update: { $set: { keywordBid: Number(keywordBid) } }
                     }
                 });
@@ -5032,7 +5556,8 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
                     rule.profileId,
                     rule.userId,
                     "SP",
-                    isDayparting ? "DAYPARTING" : "RULE"
+                    isDayparting ? "DAYPARTING" : "RULE",
+                    rule._id,
                 );
                 bulkCampaignOps.push({
                     updateOne: {
@@ -5059,7 +5584,8 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
                     rule.profileId,
                     rule.userId,
                     "SP",
-                    isDayparting ? "DAYPARTING" : "RULE"
+                    isDayparting ? "DAYPARTING" : "RULE",
+                    rule._id,
                 );
                 bulkAdGroupOps.push({
                     updateOne: {
@@ -5091,64 +5617,86 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
             }
         };
 
+        const flushSuccessfulUpdates = async () => {
+            if (bulkTargetingOps.length) { await targetingSchema.bulkWrite(bulkTargetingOps); bulkTargetingOps.length = 0; }
+            if (bulkCampaignOps.length) { await campaignSchema.bulkWrite(bulkCampaignOps); bulkCampaignOps.length = 0; }
+            if (bulkAdGroupOps.length) { await adGroupsSchema.bulkWrite(bulkAdGroupOps); bulkAdGroupOps.length = 0; }
+        };
+
         if (stagedSPTargets.length > 0) {
-            const { successfulItems } = await processBatchUpdates({
+            const { successfulItems, failedCount, failedItems } = await processBatchUpdates({
                 updates: stagedSPTargets,
                 entityType: "SP_TARGETS",
                 profile,
                 checkConfigAds,
-                configId: rule.configId
+                configId: rule.configId,
+                beforeRequest: execution.beforeRequest || execution.assertActive
             });
+            await execution.assertActive?.();
             for (const item of successfulItems) {
                 await handleSuccessItem(item);
             }
+            if (failedCount || failedItems?.length) {
+                await flushSuccessfulUpdates();
+                throw new Error("SP targeting rule has unconfirmed or failed updates; recovery required");
+            }
         }
         if (stagedSPKeywords.length > 0) {
-            const { successfulItems } = await processBatchUpdates({
+            const { successfulItems, failedCount, failedItems } = await processBatchUpdates({
                 updates: stagedSPKeywords,
                 entityType: "SP_KEYWORDS",
                 profile,
                 checkConfigAds,
-                configId: rule.configId
+                configId: rule.configId,
+                beforeRequest: execution.beforeRequest || execution.assertActive
             });
+            await execution.assertActive?.();
             for (const item of successfulItems) {
                 await handleSuccessItem(item);
             }
+            if (failedCount || failedItems?.length) {
+                await flushSuccessfulUpdates();
+                throw new Error("SP targeting rule has unconfirmed or failed updates; recovery required");
+            }
         }
         if (stagedSPCampaigns.length > 0) {
-            const { successfulItems } = await processBatchUpdates({
+            const { successfulItems, failedCount, failedItems } = await processBatchUpdates({
                 updates: stagedSPCampaigns,
                 entityType: "SP_CAMPAIGNS",
                 profile,
                 checkConfigAds,
-                configId: rule.configId
+                configId: rule.configId,
+                beforeRequest: execution.beforeRequest || execution.assertActive
             });
+            await execution.assertActive?.();
             for (const item of successfulItems) {
                 await handleSuccessItem(item);
             }
+            if (failedCount || failedItems?.length) {
+                await flushSuccessfulUpdates();
+                throw new Error("SP targeting rule has unconfirmed or failed updates; recovery required");
+            }
         }
         if (stagedSPAdGroups.length > 0) {
-            const { successfulItems } = await processBatchUpdates({
+            const { successfulItems, failedCount, failedItems } = await processBatchUpdates({
                 updates: stagedSPAdGroups,
                 entityType: "SP_ADGROUPS",
                 profile,
                 checkConfigAds,
-                configId: rule.configId
+                configId: rule.configId,
+                beforeRequest: execution.beforeRequest || execution.assertActive
             });
+            await execution.assertActive?.();
             for (const item of successfulItems) {
                 await handleSuccessItem(item);
             }
+            if (failedCount || failedItems?.length) {
+                await flushSuccessfulUpdates();
+                throw new Error("SP targeting rule has unconfirmed or failed updates; recovery required");
+            }
         }
 
-        if (bulkTargetingOps.length > 0) {
-            await targetingSchema.bulkWrite(bulkTargetingOps);
-        }
-        if (bulkCampaignOps.length > 0) {
-            await campaignSchema.bulkWrite(bulkCampaignOps);
-        }
-        if (bulkAdGroupOps.length > 0) {
-            await adGroupsSchema.bulkWrite(bulkAdGroupOps);
-        }
+        await flushSuccessfulUpdates();
 
 
     }
@@ -5157,7 +5705,7 @@ const runSponsoredProductRule = async (rule, checkConfigAds, profile, currentDat
 
 }
 
-const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate, currentTime, data, isManual = false) => {
+const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate, currentTime, data, isManual = false, execution = {}) => {
     let targetingList = []
     if (Array.isArray(data)) {
         if (!data?.length) return true
@@ -5168,7 +5716,7 @@ const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate,
 
     await updateSnapshotHistory(rule, targetingRuleHistorySchema, currentDate, currentTime);
 
-    const campaignIds = targetingList.map(t => t.campaignId).filter((id, index, arr) => arr.indexOf(id) === index);
+    const campaignIds = [...new Set(targetingList.map(t => t.campaignId).filter(id => !Number.isNaN(id)))];
     const { lowStockCampaigns } = await checkCampaignProductAvailability(rule.configId, rule.profileId, campaignIds, currentDate, "SB");
 
     const lowStockIds = new Set(lowStockCampaigns.map(c => c.campaignId));
@@ -5202,383 +5750,400 @@ const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate,
     if (eligibleTargeting.length > 0) {
         const bidThreshold = await getRuleSettings(rule?.configId, rule?.profileId, "targetingRuleSetting");
 
-        const runSchedule = await Promise.all(
-            eligibleTargeting.map(async (targeting) => {
-                cron_logs({
-                    message: `Rule ID: ${rule?._id}, Rule Name: ${rule?.ruleName}, SB-Targeting: ${JSON.stringify(targeting)}`,
-                    log_type: "info",
-                });
+        const runSchedule = await settleTargetingItems(eligibleTargeting, async (targeting) => {
+            cron_logs({
+                message: `Rule ID: ${rule?._id}, Rule Name: ${rule?.ruleName}, SB-Targeting: ${JSON.stringify(targeting)}`,
+                log_type: "info",
+            });
 
-                const affectedCampaign = await affectedCampaignByRuleSchema.findOne({
-                    configId: rule.configId,
-                    profileId: rule.profileId,
-                    userId: rule.userId,
-                    ruleSchema: "TargetingRule",
-                    ruleId: rule._id,
-                    ruleDate: currentDate,
-                    type: "SB",
-                    campaignId: targeting.campaignId,
-                    targetId: targeting.targetId
-                }).lean();
+            const affectedCampaign = await affectedCampaignByRuleSchema.findOne({
+                configId: rule.configId,
+                profileId: rule.profileId,
+                userId: rule.userId,
+                ruleSchema: "TargetingRule",
+                ruleId: rule._id,
+                ruleDate: currentDate,
+                type: "SB",
+                campaignId: targeting.campaignId,
+                targetId: targeting.targetId
+            }).lean();
 
-                if (!affectedCampaign || rule.allowMultiTimeChanges || 1 == 1) {
+            if (!affectedCampaign || rule.allowMultiTimeChanges || 1 == 1) {
 
-                    const actionType = rule.actionType;
-                    const isCampaign = ["CampaignEnabled", "CampaignPaused"].includes(actionType.actionName);
-                    const isAdGroup = ["AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName);
+                const actionType = rule.actionType;
+                const isCampaign = ["CampaignEnabled", "CampaignPaused"].includes(actionType.actionName);
+                const isAdGroup = ["AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName);
 
-                    const oldStatus = isCampaign ? targeting?.campaignStatus : isAdGroup ? targeting?.adGroupStatus : targeting.status;
-                    let status = isCampaign ? targeting?.campaignStatus : isAdGroup ? targeting?.adGroupStatus : targeting.status;
-                    let keywordBid = targeting.keywordBid;
-                    const isDayparting = Boolean(rule.isHourlyBid || rule.hourlyConfig?.slots?.length);
-                    const runPrefix = isDayparting
-                        ? (isManual ? `Manual Dayparting Run (${rule.ruleName})` : `Dayparting Rule Run (${rule.ruleName})`)
-                        : (isManual ? `Manual Run (${rule.ruleName})` : `Rule Run (${rule.ruleName})`);
-                    let keywordBidUpdatedFrom = `${runPrefix}: Targeting bid adjusted`;
-                    let changed;
+                const oldStatus = isCampaign ? targeting?.campaignStatus : isAdGroup ? targeting?.adGroupStatus : targeting.status;
+                let status = isCampaign ? targeting?.campaignStatus : isAdGroup ? targeting?.adGroupStatus : targeting.status;
+                let keywordBid = targeting.keywordBid;
+                    let originalScheduledBid;
+                const isDayparting = Boolean(rule.isHourlyBid || rule.hourlyConfig?.slots?.length);
+                const runPrefix = isDayparting
+                    ? (isManual ? `Manual Dayparting Run (${rule.ruleName})` : `Dayparting Rule Run (${rule.ruleName})`)
+                    : (isManual ? `Manual Run (${rule.ruleName})` : `Rule Run (${rule.ruleName})`);
+                let keywordBidUpdatedFrom = `${runPrefix}: Targeting bid adjusted`;
+                let changed;
 
-                    if (true) {
-                        let options;
-                        if (targeting?.targetId?.startsWith("T-")) {
-                            options = {
-                                method: "PUT",
-                                url: `${profile.amazonUrl}/sb/targets`,
-                                headers: {
-                                    "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-                                    "Amazon-Advertising-API-Scope": profile.profileId,
-                                    "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
-                                    "Content-Type": "application/json",
-                                },
-                                meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
-                            };
-                        }
-                        else if (targeting?.targetId?.startsWith("K-")) {
-                            options = {
-                                method: "PUT",
-                                url: `${profile.amazonUrl}/sb/keywords`,
-                                headers: {
-                                    "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-                                    "Amazon-Advertising-API-Scope": profile.profileId,
-                                    "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
-                                    "Content-Type": "application/json",
-                                },
-                                meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
-                            };
-                        }
+                if (true) {
+                    let options;
+                    if (targeting?.targetId?.startsWith("T-")) {
+                        options = {
+                            method: "PUT",
+                            url: `${profile.amazonUrl}/sb/targets`,
+                            headers: {
+                                "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+                                "Amazon-Advertising-API-Scope": profile.profileId,
+                                "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
+                                "Content-Type": "application/json",
+                            },
+                            meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
+                        };
+                    }
+                    else if (targeting?.targetId?.startsWith("K-")) {
+                        options = {
+                            method: "PUT",
+                            url: `${profile.amazonUrl}/sb/keywords`,
+                            headers: {
+                                "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+                                "Amazon-Advertising-API-Scope": profile.profileId,
+                                "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
+                                "Content-Type": "application/json",
+                            },
+                            meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
+                        };
+                    }
 
-                        if (["Enabled", "Paused"].includes(actionType.actionName)) {
-                            status = actionType.actionName.toUpperCase();
-                            if (status) {
-                                if (targeting?.targetId?.startsWith("T-")) {
-                                    options.data = {
-                                        targets: [
-                                            {
-                                                targetId: parseInt(targeting.targetId.replace("T-", "")),
-                                                adGroupId: targeting?.adGroupId,
-                                                campaignId: targeting?.campaignId,
-                                                state: `${status}`.toLowerCase(),
-                                            },
-                                        ]
-                                    };
-                                }
-                                else if (targeting?.targetId?.startsWith("K-")) {
-                                    options.data = [
+                    if (["Enabled", "Paused"].includes(actionType.actionName)) {
+                        status = actionType.actionName.toUpperCase();
+                        if (status) {
+                            if (targeting?.targetId?.startsWith("T-")) {
+                                options.data = {
+                                    targets: [
                                         {
-                                            keywordId: parseInt(targeting.targetId.replace("K-", "")),
+                                            targetId: parseInt(targeting.targetId.replace("T-", "")),
                                             adGroupId: targeting?.adGroupId,
                                             campaignId: targeting?.campaignId,
                                             state: `${status}`.toLowerCase(),
                                         },
-                                    ];
-                                }
-                                changed = "state";
+                                    ]
+                                };
                             }
+                            else if (targeting?.targetId?.startsWith("K-")) {
+                                options.data = [
+                                    {
+                                        keywordId: parseInt(targeting.targetId.replace("K-", "")),
+                                        adGroupId: targeting?.adGroupId,
+                                        campaignId: targeting?.campaignId,
+                                        state: `${status}`.toLowerCase(),
+                                    },
+                                ];
+                            }
+                            changed = "state";
                         }
-                        if (["Increase", "Decrease", "SetBid"].includes(actionType.actionName)) {
-                            let actionValue = actionType.actionValue;
-                            if (actionType.actionValueType == "Percentage") {
-                                actionValue = (targeting.keywordBid * actionValue) / 100;
-                            }
-                            if (actionType.actionName === "Increase") {
-                                actionValue =
-                                    parseFloat(targeting.keywordBid) + parseFloat(actionValue);
-                            }
-                            if (actionType.actionName === "Decrease") {
-                                actionValue =
-                                    parseFloat(targeting.keywordBid) - parseFloat(actionValue);
-                            }
-                            if (actionType.actionName == "SetBid") {
-                                actionValue = parseFloat(actionValue);
+                    }
+                    if (["Increase", "Decrease", "SetBid"].includes(actionType.actionName)) {
+                        const baseline = rule.isHourlyBid && !isManual
+                            ? await resolveHourlyTargetingBaseline({ rule, type: "SB", targeting, existingActive: affectedCampaign })
+                            : targeting.keywordBid;
+                        if (rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE && !isManual) originalScheduledBid = baseline;
+                        let actionValue = actionType.actionValue;
+                        if (actionType.actionValueType == "Percentage") {
+                            actionValue = (baseline * actionValue) / 100;
+                        }
+                        if (actionType.actionName === "Increase") {
+                            actionValue =
+                                parseFloat(baseline) + parseFloat(actionValue);
+                        }
+                        if (actionType.actionName === "Decrease") {
+                            actionValue =
+                                parseFloat(baseline) - parseFloat(actionValue);
+                        }
+                        if (actionType.actionName == "SetBid") {
+                            actionValue = parseFloat(actionValue);
+                        }
+
+                        if (rule.isHourlyBid && !isManual) actionValue = Number(Number(actionValue).toFixed(2));
+
+                        if (bidThreshold?.maxBid && actionValue > bidThreshold?.maxBid) {
+                            actionValue = bidThreshold?.maxBid;
+                        }
+
+                        if (bidThreshold?.minBid && actionValue < bidThreshold?.minBid) {
+                            actionValue = bidThreshold?.minBid;
+                        }
+
+                        if (actionValue) {
+                            keywordBid = actionValue;
+
+                            const marketMin = getMarketplaceMinBid(profile?.currencyCode, profile?.countryCode);
+                            const maxCap = (targeting?.bidThreshold?.maxBid && Number(targeting.bidThreshold.maxBid) > 0) ? Number(targeting.bidThreshold.maxBid) : 50;
+                            const minCap = Math.max(marketMin, (targeting?.bidThreshold?.minBid && Number(targeting.bidThreshold.minBid) > 0) ? Number(targeting.bidThreshold.minBid) : marketMin);
+                            const originalAttemptedBid = keywordBid;
+                            if (keywordBid > maxCap) {
+                                keywordBid = maxCap;
+                                keywordBidUpdatedFrom = `${runPrefix}: Targeting bid adjusted and capped at maximum bid`;
                             }
 
-                            if (bidThreshold?.maxBid && actionValue > bidThreshold?.maxBid) {
-                                actionValue = bidThreshold?.maxBid;
+                            if (keywordBid < minCap) {
+                                keywordBid = minCap;
+                                keywordBidUpdatedFrom = `${runPrefix}: Targeting bid adjusted and raised to minimum bid`;
+                                await sendMinBidClampedNotification({
+                                    profile,
+                                    rule,
+                                    targeting,
+                                    calculatedBid: originalAttemptedBid,
+                                    clampedBid: keywordBid,
+                                    marketMin,
+                                    adType: "SB",
+                                });
                             }
 
-                            if (bidThreshold?.minBid && actionValue < bidThreshold?.minBid) {
-                                actionValue = bidThreshold?.minBid;
-                            }
-
-                            if (actionValue) {
-                                keywordBid = actionValue;
-
-                                const marketMin = getMarketplaceMinBid(profile?.currencyCode, profile?.countryCode);
-                                const maxCap = (targeting?.bidThreshold?.maxBid && Number(targeting.bidThreshold.maxBid) > 0) ? Number(targeting.bidThreshold.maxBid) : 50;
-                                const minCap = Math.max(marketMin, (targeting?.bidThreshold?.minBid && Number(targeting.bidThreshold.minBid) > 0) ? Number(targeting.bidThreshold.minBid) : marketMin);
-                                const originalAttemptedBid = keywordBid;
-                                if (keywordBid > maxCap) {
-                                    keywordBid = maxCap;
-                                    keywordBidUpdatedFrom = `${runPrefix}: Targeting bid adjusted and capped at maximum bid`;
-                                }
-
-                                if (keywordBid < minCap) {
-                                    keywordBid = minCap;
-                                    keywordBidUpdatedFrom = `${runPrefix}: Targeting bid adjusted and raised to minimum bid`;
-                                    await sendMinBidClampedNotification({
-                                        profile,
-                                        rule,
-                                        targeting,
-                                        calculatedBid: originalAttemptedBid,
-                                        clampedBid: keywordBid,
-                                        marketMin,
-                                        adType: "SB",
-                                    });
-                                }
-
-                                if (targeting?.targetId?.startsWith("T-")) {
-                                    options.data = {
-                                        targets: [
-                                            {
-                                                targetId: parseInt(targeting.targetId.replace("T-", "")),
-                                                adGroupId: targeting?.adGroupId,
-                                                campaignId: targeting?.campaignId,
-                                                bid: Number(keywordBid),
-                                            },
-                                        ]
-                                    };
-                                }
-                                else if (targeting?.targetId?.startsWith("K-")) {
-                                    options.data = [
+                            if (targeting?.targetId?.startsWith("T-")) {
+                                options.data = {
+                                    targets: [
                                         {
-                                            keywordId: parseInt(targeting.targetId.replace("K-", "")),
+                                            targetId: parseInt(targeting.targetId.replace("T-", "")),
                                             adGroupId: targeting?.adGroupId,
                                             campaignId: targeting?.campaignId,
                                             bid: Number(keywordBid),
                                         },
-                                    ];
-                                }
-                                changed = "bid"
+                                    ]
+                                };
                             }
+                            else if (targeting?.targetId?.startsWith("K-")) {
+                                options.data = [
+                                    {
+                                        keywordId: parseInt(targeting.targetId.replace("K-", "")),
+                                        adGroupId: targeting?.adGroupId,
+                                        campaignId: targeting?.campaignId,
+                                        bid: Number(keywordBid),
+                                    },
+                                ];
+                            }
+                            changed = "bid"
                         }
+                    }
 
-                        if (isCampaign) {
-                            status = `${actionType.actionName}`.replace("Campaign", "").toUpperCase();
-                            options = {
-                                method: "PUT",
-                                url: `${profile.amazonUrl}/sb/v4/campaigns`,
-                                headers: {
-                                    "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-                                    "Amazon-Advertising-API-Scope": profile.profileId,
-                                    "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
-                                    "Prefer": "return=representation",
-                                    "Accept": "application/vnd.sbcampaignresource.v4+json",
-                                    "Content-Type": "application/vnd.sbcampaignresource.v4+json",
-                                },
-                                data: { campaigns: [{ campaignId: String(targeting.campaignId), state: status }] },
-                                meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
-                            };
-                            changed = "campaignState";
-                        }
-                        if (isAdGroup) {
-                            status = `${actionType.actionName}`.replace("AdGroup", "").toUpperCase();
-                            options = {
-                                method: "PUT",
-                                url: `${profile.amazonUrl}/sb/v4/adGroups`,
-                                headers: {
-                                    "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-                                    "Amazon-Advertising-API-Scope": profile.profileId,
-                                    "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
-                                    "Prefer": "return=representation",
-                                    "Accept": "application/vnd.sbadgroupresource.v4+json",
-                                    "Content-Type": "application/vnd.sbadgroupresource.v4+json",
-                                },
-                                data: { adGroups: [{ adGroupId: String(targeting.adGroupId), state: status }] },
-                                meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
-                            };
-                            changed = "adGroupState";
-                        }
+                    if (isCampaign) {
+                        status = `${actionType.actionName}`.replace("Campaign", "").toUpperCase();
+                        options = {
+                            method: "PUT",
+                            url: `${profile.amazonUrl}/sb/v4/campaigns`,
+                            headers: {
+                                "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+                                "Amazon-Advertising-API-Scope": profile.profileId,
+                                "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
+                                "Prefer": "return=representation",
+                                "Accept": "application/vnd.sbcampaignresource.v4+json",
+                                "Content-Type": "application/vnd.sbcampaignresource.v4+json",
+                            },
+                            data: { campaigns: [{ campaignId: String(targeting.campaignId), state: status }] },
+                            meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
+                        };
+                        changed = "campaignState";
+                    }
+                    if (isAdGroup) {
+                        status = `${actionType.actionName}`.replace("AdGroup", "").toUpperCase();
+                        options = {
+                            method: "PUT",
+                            url: `${profile.amazonUrl}/sb/v4/adGroups`,
+                            headers: {
+                                "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+                                "Amazon-Advertising-API-Scope": profile.profileId,
+                                "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
+                                "Prefer": "return=representation",
+                                "Accept": "application/vnd.sbadgroupresource.v4+json",
+                                "Content-Type": "application/vnd.sbadgroupresource.v4+json",
+                            },
+                            data: { adGroups: [{ adGroupId: String(targeting.adGroupId), state: status }] },
+                            meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
+                        };
+                        changed = "adGroupState";
+                    }
 
-                        if (options?.data) {
-                            try {
-                                const response = await retryWithBackoff(() => amazonAxios(options));
+                    if (options?.data) {
+                        if (execution.assertActive) options.meta = { ...options.meta, beforeRequest: execution.beforeRequest || execution.assertActive };
+                        try {
+                            const response = await retryWithBackoff(async () => {
+                                await execution.assertActive?.();
+                                return amazonAxios(options);
+                            });
+                            await execution.assertActive?.();
+                            assertTargetingUpdateConfirmed(response, options);
+
+                            cron_logs({
+                                message: `runSponsoredBrandRule -> Targeting Response: ${JSON.stringify(response.data)}`,
+                                log_type: "info",
+                            });
+
+                            if ([200, 207].includes(response.status)) {
+
+                                const isStatusChange = ["Enabled", "Paused", "CampaignEnabled", "CampaignPaused", "AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName);
+                                const oldValue = isStatusChange ? oldStatus : (originalScheduledBid ?? targeting.keywordBid);
+                                const newValue = isStatusChange ? status : Number(keywordBid);
+
+                                await recordTargetingExecutionChange(execution, {
+                                    conditionSnapshot: targeting.conditionSnapshot,
+                                    configId: rule.configId,
+                                    profileId: rule.profileId,
+                                    userId: rule.userId,
+                                    ruleSchema: "TargetingRule",
+                                    ruleId: rule._id,
+                                    ruleDate: currentDate,
+                                    ruleTime: currentTime,
+                                    type: "SB",
+                                    campaignId: targeting.campaignId,
+                                    adGroupId: targeting?.adGroupId,
+                                    targetId: targeting.targetId,
+                                    name: targeting.campaignName,
+                                    adGroupName: targeting?.adGroupName,
+                                    targetName: targeting?.targeting,
+                                    targetType: targeting?.matchType,
+                                    oldValue: oldValue,
+                                    newValue: newValue,
+                                    changed,
+                                    metrics: {
+                                        impressions: targeting?.impressions,
+                                        clicks: targeting?.clicks,
+                                        spend: targeting?.spend,
+                                        sales: targeting?.sales,
+                                        orders: targeting?.orders,
+                                        acos: targeting?.acos,
+                                        roas: targeting?.roas,
+                                        cpc: targeting?.cpc,
+                                        ctr: targeting?.ctr,
+                                    },
+                                    notes: `SB Targeting rule executed: ${rule.ruleName}`,
+                                });
+
+                                if (actionType.actionName === "Enabled" || actionType.actionName === "Paused") {
+                                    await createStatusHistory(
+                                        targeting?.targetId,
+                                        status,
+                                        rule.configId,
+                                        profile?.profileId,
+                                        `${runPrefix}: Update Targeting Status`,
+                                        rule.userId,
+                                        "SB",
+                                        isDayparting ? "DAYPARTING" : "RULE",
+                                        rule._id,
+                                    );
+                                    await sbTargetingSchema.updateMany(
+                                        { targetId: targeting?.targetId },
+                                        { $set: { status: status } }
+                                    );
+                                }
+                                if (actionType.actionName === "Increase" || actionType.actionName === "Decrease" || actionType.actionName == "SetBid") {
+                                    await createBidHistory(
+                                        targeting?.targetId,
+                                        keywordBid,
+                                        rule.configId,
+                                        profile?.profileId,
+                                        keywordBidUpdatedFrom,
+                                        rule.userId,
+                                        "SB",
+                                        isDayparting ? "DAYPARTING" : "RULE",
+                                        rule._id,
+                                    );
+                                    await sbTargetingSchema.updateMany(
+                                        { targetId: targeting?.targetId },
+                                        { $set: { keywordBid: Number(keywordBid) } }
+                                    );
+                                }
+                                if (isCampaign) {
+                                    await createCampaignHistory(
+                                        targeting.campaignId,
+                                        isDayparting ? `${runPrefix}: Update Campaign Status` : "Update Campaign Status",
+                                        oldValue,
+                                        newValue,
+                                        rule.configId,
+                                        rule.profileId,
+                                        rule.userId,
+                                        "SB",
+                                        isDayparting ? "DAYPARTING" : "RULE",
+                                        rule._id,
+                                    );
+                                }
+                                if (isAdGroup) {
+                                    await createAdGroupHistory(
+                                        targeting.campaignId,
+                                        targeting.adGroupId,
+                                        isDayparting ? `${runPrefix}: Update AdGroup Status` : "Update AdGroup Status",
+                                        oldValue,
+                                        newValue,
+                                        rule.configId,
+                                        rule.profileId,
+                                        rule.userId,
+                                        "SB",
+                                        isDayparting ? "DAYPARTING" : "RULE",
+                                        rule._id,
+                                    );
+                                }
+
+                                let result;
+                                if (isCampaign) {
+                                    result = await sbCampaignSchema.findOneAndUpdate(
+                                        {
+                                            configId: rule.configId,
+                                            profileId: rule.profileId,
+                                            campaignId: targeting.campaignId,
+                                            reportDate: currentDate
+                                        },
+                                        { $set: { status: status } },
+                                        { new: true, upsert: true }
+                                    ).lean();
+                                } else if (isAdGroup) {
+                                    result = await sbAdGroupsSchema.findOneAndUpdate(
+                                        {
+                                            configId: rule.configId,
+                                            profileId: rule.profileId,
+                                            campaignId: targeting.campaignId,
+                                            adGroupId: targeting.adGroupId,
+                                            reportDate: currentDate
+                                        },
+                                        { $set: { status: status } },
+                                        { new: true, upsert: true }
+                                    ).lean();
+                                } else {
+                                    result = await sbTargetingSchema.findOneAndUpdate(
+                                        {
+                                            configId: rule.configId,
+                                            profileId: rule.profileId,
+                                            targeting: targeting.targeting,
+                                            targetId: targeting.targetId,
+                                            reportDate: currentDate
+                                        },
+                                        { $set: { status: status, keywordBid: keywordBid } },
+                                        { new: true, upsert: true }
+                                    ).lean();
+                                }
 
                                 cron_logs({
-                                    message: `runSponsoredBrandRule -> Targeting Response: ${JSON.stringify(response.data)}`,
+                                    message: `runSponsoredBrandRule -> Targeting Updated: ${JSON.stringify(result)}`,
                                     log_type: "info",
                                 });
 
-                                if (response.status == 207) {
-
-                                    const isStatusChange = ["Enabled", "Paused", "CampaignEnabled", "CampaignPaused", "AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName);
-                                    const oldValue = isStatusChange ? oldStatus : targeting.keywordBid;
-                                    const newValue = isStatusChange ? status : Number(keywordBid);
-
-                                    await recordRuleExecutionChange({
-                                        conditionSnapshot: targeting.conditionSnapshot,
-                                        configId: rule.configId,
-                                        profileId: rule.profileId,
-                                        userId: rule.userId,
-                                        ruleSchema: "TargetingRule",
-                                        ruleId: rule._id,
-                                        ruleDate: currentDate,
-                                        ruleTime: currentTime,
-                                        type: "SB",
-                                        campaignId: targeting.campaignId,
-                                        adGroupId: targeting?.adGroupId,
-                                        targetId: targeting.targetId,
-                                        name: targeting.campaignName,
-                                        adGroupName: targeting?.adGroupName,
-                                        targetName: targeting?.targeting,
-                                        targetType: targeting?.matchType,
-                                        oldValue: oldValue,
-                                        newValue: newValue,
-                                        changed,
-                                        metrics: {
-                                            impressions: targeting?.impressions,
-                                            clicks: targeting?.clicks,
-                                            spend: targeting?.spend,
-                                            sales: targeting?.sales,
-                                            orders: targeting?.orders,
-                                            acos: targeting?.acos,
-                                            roas: targeting?.roas,
-                                            cpc: targeting?.cpc,
-                                            ctr: targeting?.ctr,
-                                        },
-                                        notes: `SB Targeting rule executed: ${rule.ruleName}`,
-                                    });
-
-                                    if (actionType.actionName === "Enabled" || actionType.actionName === "Paused") {
-                                        await createStatusHistory(
-                                            targeting?.targetId,
-                                            status,
-                                            rule.configId,
-                                            profile?.profileId,
-                                            `${runPrefix}: Update Targeting Status`,
-                                            rule.userId,
-                                            "SB",
-                                            isDayparting ? "DAYPARTING" : "RULE"
-                                        );
-                                        await sbTargetingSchema.updateMany(
-                                            { targetId: targeting?.targetId },
-                                            { $set: { status: status } }
-                                        );
-                                    }
-                                    if (actionType.actionName === "Increase" || actionType.actionName === "Decrease" || actionType.actionName == "SetBid") {
-                                        await createBidHistory(
-                                            targeting?.targetId,
-                                            keywordBid,
-                                            rule.configId,
-                                            profile?.profileId,
-                                            keywordBidUpdatedFrom,
-                                            rule.userId,
-                                            "SB",
-                                            isDayparting ? "DAYPARTING" : "RULE"
-                                        );
-                                        await sbTargetingSchema.updateMany(
-                                            { targetId: targeting?.targetId },
-                                            { $set: { keywordBid: Number(keywordBid) } }
-                                        );
-                                    }
-                                    if (isCampaign) {
-                                        await createCampaignHistory(
-                                            targeting.campaignId,
-                                            isDayparting ? `${runPrefix}: Update Campaign Status` : "Update Campaign Status",
-                                            oldValue,
-                                            newValue,
-                                            rule.configId,
-                                            rule.profileId,
-                                            rule.userId,
-                                            "SB",
-                                            isDayparting ? "DAYPARTING" : "RULE"
-                                        );
-                                    }
-                                    if (isAdGroup) {
-                                        await createAdGroupHistory(
-                                            targeting.campaignId,
-                                            targeting.adGroupId,
-                                            isDayparting ? `${runPrefix}: Update AdGroup Status` : "Update AdGroup Status",
-                                            oldValue,
-                                            newValue,
-                                            rule.configId,
-                                            rule.profileId,
-                                            rule.userId,
-                                            "SB",
-                                            isDayparting ? "DAYPARTING" : "RULE"
-                                        );
-                                    }
-
-                                    let result;
-                                    if (isCampaign) {
-                                        result = await sbCampaignSchema.findOneAndUpdate(
-                                            {
-                                                configId: rule.configId,
-                                                profileId: rule.profileId,
-                                                campaignId: targeting.campaignId,
-                                                reportDate: currentDate
-                                            },
-                                            { $set: { status: status } },
-                                            { new: true, upsert: true }
-                                        ).lean();
-                                    } else if (isAdGroup) {
-                                        result = await sbAdGroupsSchema.findOneAndUpdate(
-                                            {
-                                                configId: rule.configId,
-                                                profileId: rule.profileId,
-                                                campaignId: targeting.campaignId,
-                                                adGroupId: targeting.adGroupId,
-                                                reportDate: currentDate
-                                            },
-                                            { $set: { status: status } },
-                                            { new: true, upsert: true }
-                                        ).lean();
-                                    } else {
-                                        result = await sbTargetingSchema.findOneAndUpdate(
-                                            {
-                                                configId: rule.configId,
-                                                profileId: rule.profileId,
-                                                targeting: targeting.targeting,
-                                                targetId: targeting.targetId,
-                                                reportDate: currentDate
-                                            },
-                                            { $set: { status: status, keywordBid: keywordBid } },
-                                            { new: true, upsert: true }
-                                        ).lean();
-                                    }
-
-                                    cron_logs({
-                                        message: `runSponsoredBrandRule -> Targeting Updated: ${JSON.stringify(result)}`,
-                                        log_type: "info",
-                                    });
-
-                                }
-                                else {
-                                    return false;
-                                }
-                            } catch (error) {
-                                cron_logs({
-                                    message: `runSponsoredBrandRule -> Error: ${error.message}`,
-                                    log_type: "error",
-                                });
+                            }
+                            else {
                                 return false;
                             }
+                        } catch (error) {
+                            cron_logs({
+                                message: `runSponsoredBrandRule -> Error: ${error.message}`,
+                                log_type: "error",
+                            });
+                            return false;
                         }
                     }
                 }
-                return true;
-            })
-        );
+            }
+            return true;
+        });
 
-        await Promise.all(runSchedule);
+        if (runSchedule.some(result => result.status === "rejected" || result.value === false)) {
+            throw new Error("SB targeting rule has unconfirmed or failed updates; recovery required");
+        }
 
     }
 
@@ -5586,7 +6151,7 @@ const runSponsoredBrandRule = async (rule, checkConfigAds, profile, currentDate,
 
 }
 
-const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDate, currentTime, data, isManual = false) => {
+const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDate, currentTime, data, isManual = false, execution = {}) => {
     let targetingList = []
     if (Array.isArray(data)) {
         if (!data?.length) return true
@@ -5597,7 +6162,7 @@ const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDat
 
     await updateSnapshotHistory(rule, targetingRuleHistorySchema, currentDate, currentTime);
 
-    const campaignIds = targetingList.map(t => t.campaignId).filter((id, index, arr) => arr.indexOf(id) === index);
+    const campaignIds = [...new Set(targetingList.map(t => t.campaignId).filter(id => !Number.isNaN(id)))];
     const { lowStockCampaigns } = await checkCampaignProductAvailability(rule.configId, rule.profileId, campaignIds, currentDate, "SD");
 
     const lowStockIds = new Set(lowStockCampaigns.map(c => c.campaignId));
@@ -5631,338 +6196,355 @@ const runSponsoredDisplayRule = async (rule, checkConfigAds, profile, currentDat
     if (eligibleTargeting.length > 0) {
         const bidThreshold = await getRuleSettings(rule?.configId, rule?.profileId, "targetingRuleSetting");
 
-        const runSchedule = await Promise.all(
-            eligibleTargeting.map(async (targeting) => {
-                cron_logs({
-                    message: `Rule ID: ${rule?._id}, Rule Name: ${rule?.ruleName}, SD-Targeting: ${JSON.stringify(targeting)}`,
-                    log_type: "info",
-                });
+        const runSchedule = await settleTargetingItems(eligibleTargeting, async (targeting) => {
+            cron_logs({
+                message: `Rule ID: ${rule?._id}, Rule Name: ${rule?.ruleName}, SD-Targeting: ${JSON.stringify(targeting)}`,
+                log_type: "info",
+            });
 
-                const affectedCampaign = await affectedCampaignByRuleSchema.findOne({
-                    configId: rule.configId,
-                    profileId: rule.profileId,
-                    userId: rule.userId,
-                    ruleSchema: "TargetingRule",
-                    ruleId: rule._id,
-                    ruleDate: currentDate,
-                    type: "SD",
-                    campaignId: targeting.campaignId,
-                    targetId: targeting.targetId
-                }).lean();
+            const affectedCampaign = await affectedCampaignByRuleSchema.findOne({
+                configId: rule.configId,
+                profileId: rule.profileId,
+                userId: rule.userId,
+                ruleSchema: "TargetingRule",
+                ruleId: rule._id,
+                ruleDate: currentDate,
+                type: "SD",
+                campaignId: targeting.campaignId,
+                targetId: targeting.targetId
+            }).lean();
 
-                if (!affectedCampaign || rule.allowMultiTimeChanges || 1 == 1) {
+            if (!affectedCampaign || rule.allowMultiTimeChanges || 1 == 1) {
 
-                    const actionType = rule.actionType;
-                    const isCampaign = ["CampaignEnabled", "CampaignPaused"].includes(actionType.actionName);
-                    const isAdGroup = ["AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName);
+                const actionType = rule.actionType;
+                const isCampaign = ["CampaignEnabled", "CampaignPaused"].includes(actionType.actionName);
+                const isAdGroup = ["AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName);
 
-                    const oldStatus = isCampaign ? targeting?.campaignStatus : isAdGroup ? targeting?.adGroupStatus : targeting.status;
-                    let status = isCampaign ? targeting?.campaignStatus : isAdGroup ? targeting?.adGroupStatus : targeting.status;
-                    let keywordBid = targeting.keywordBid;
-                    const isDayparting = Boolean(rule.isHourlyBid || rule.hourlyConfig?.slots?.length);
-                    const runPrefix = isDayparting
-                        ? (isManual ? `Manual Dayparting Run (${rule.ruleName})` : `Dayparting Rule Run (${rule.ruleName})`)
-                        : (isManual ? `Manual Run (${rule.ruleName})` : `Rule Run (${rule.ruleName})`);
-                    let keywordBidUpdatedFrom = `${runPrefix}: Targeting bid adjusted`;
-                    let changed;
+                const oldStatus = isCampaign ? targeting?.campaignStatus : isAdGroup ? targeting?.adGroupStatus : targeting.status;
+                let status = isCampaign ? targeting?.campaignStatus : isAdGroup ? targeting?.adGroupStatus : targeting.status;
+                let keywordBid = targeting.keywordBid;
+                    let originalScheduledBid;
+                const isDayparting = Boolean(rule.isHourlyBid || rule.hourlyConfig?.slots?.length);
+                const runPrefix = isDayparting
+                    ? (isManual ? `Manual Dayparting Run (${rule.ruleName})` : `Dayparting Rule Run (${rule.ruleName})`)
+                    : (isManual ? `Manual Run (${rule.ruleName})` : `Rule Run (${rule.ruleName})`);
+                let keywordBidUpdatedFrom = `${runPrefix}: Targeting bid adjusted`;
+                let changed;
 
-                    if (true) {
-                        let options;
-                        if (targeting?.targetId?.startsWith("T-")) {
-                            options = {
-                                method: "PUT",
-                                url: `${profile.amazonUrl}/sd/targets`,
-                                headers: {
-                                    "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-                                    "Amazon-Advertising-API-Scope": profile.profileId,
-                                    "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
-                                    "Content-Type": "application/json",
-                                },
-                                meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
-                            };
+                if (true) {
+                    let options;
+                    if (targeting?.targetId?.startsWith("T-")) {
+                        options = {
+                            method: "PUT",
+                            url: `${profile.amazonUrl}/sd/targets`,
+                            headers: {
+                                "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+                                "Amazon-Advertising-API-Scope": profile.profileId,
+                                "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
+                                "Content-Type": "application/json",
+                            },
+                            meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
+                        };
+                    }
+
+                    if (["Enabled", "Paused"].includes(actionType.actionName)) {
+                        status = actionType.actionName.toUpperCase();
+                        if (status) {
+                            if (targeting?.targetId?.startsWith("T-")) {
+                                options.data = [
+                                    {
+                                        targetId: parseInt(targeting.targetId.replace("T-", "")),
+                                        state: `${status}`.toLowerCase(),
+                                    },
+                                ];
+                            }
+                        }
+                        changed = "state";
+                    }
+                    if (["Increase", "Decrease", "SetBid"].includes(actionType.actionName)) {
+                        const baseline = rule.isHourlyBid && !isManual
+                            ? await resolveHourlyTargetingBaseline({ rule, type: "SD", targeting, existingActive: affectedCampaign })
+                            : targeting.keywordBid;
+                        if (rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE && !isManual) originalScheduledBid = baseline;
+                        let actionValue = actionType.actionValue;
+                        if (actionType.actionValueType == "Percentage") {
+                            actionValue = (baseline * actionValue) / 100;
+                        }
+                        if (actionType.actionName === "Increase") {
+                            actionValue =
+                                parseFloat(baseline) + parseFloat(actionValue);
+                        }
+                        if (actionType.actionName === "Decrease") {
+                            actionValue =
+                                parseFloat(baseline) - parseFloat(actionValue);
+                        }
+                        if (actionType.actionName == "SetBid") {
+                            actionValue = parseFloat(actionValue);
                         }
 
-                        if (["Enabled", "Paused"].includes(actionType.actionName)) {
-                            status = actionType.actionName.toUpperCase();
-                            if (status) {
-                                if (targeting?.targetId?.startsWith("T-")) {
-                                    options.data = [
+                        if (rule.isHourlyBid && !isManual) actionValue = Number(Number(actionValue).toFixed(2));
+
+                        if (bidThreshold?.maxBid && actionValue > bidThreshold?.maxBid) {
+                            actionValue = bidThreshold?.maxBid;
+                        }
+
+                        if (bidThreshold?.minBid && actionValue < bidThreshold?.minBid) {
+                            actionValue = bidThreshold?.minBid;
+                        }
+
+                        if (actionValue) {
+                            keywordBid = actionValue;
+
+                            const marketMin = getMarketplaceMinBid(profile?.currencyCode, profile?.countryCode);
+                            const maxCap = (targeting?.bidThreshold?.maxBid && Number(targeting.bidThreshold.maxBid) > 0) ? Number(targeting.bidThreshold.maxBid) : 50;
+                            const minCap = Math.max(marketMin, (targeting?.bidThreshold?.minBid && Number(targeting.bidThreshold.minBid) > 0) ? Number(targeting.bidThreshold.minBid) : marketMin);
+                            const originalAttemptedBid = keywordBid;
+                            if (keywordBid > maxCap) {
+                                keywordBid = maxCap;
+                                keywordBidUpdatedFrom = `${runPrefix}: Targeting bid adjusted and capped at maximum bid`;
+                            }
+
+                            if (keywordBid < minCap) {
+                                keywordBid = minCap;
+                                keywordBidUpdatedFrom = `${runPrefix}: Targeting bid adjusted and raised to minimum bid`;
+                                await sendMinBidClampedNotification({
+                                    profile,
+                                    rule,
+                                    targeting,
+                                    calculatedBid: originalAttemptedBid,
+                                    clampedBid: keywordBid,
+                                    marketMin,
+                                    adType: "SD",
+                                });
+                            }
+
+                            if (targeting?.targetId?.startsWith("T-")) {
+                                options.data = [
+                                    {
+                                        targetId: parseInt(targeting.targetId.replace("T-", "")),
+                                        bid: Number(keywordBid),
+                                    },
+                                ];
+                            }
+                            changed = "bid"
+                        }
+                    }
+
+                    if (isCampaign) {
+                        status = `${actionType.actionName}`.replace("Campaign", "").toUpperCase();
+                        options = {
+                            method: "PUT",
+                            url: `${profile.amazonUrl}/sd/campaigns`,
+                            headers: {
+                                "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+                                "Amazon-Advertising-API-Scope": profile.profileId,
+                                "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
+                                "Content-Type": "application/json",
+                            },
+                            data: [{ campaignId: parseInt(targeting.campaignId), state: status.toLowerCase() }],
+                            meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
+                        };
+                        changed = "campaignState";
+                    }
+
+                    if (isAdGroup) {
+                        status = `${actionType.actionName}`.replace("AdGroup", "").toUpperCase();
+                        options = {
+                            method: "PUT",
+                            url: `${profile.amazonUrl}/sd/adGroups`,
+                            headers: {
+                                "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
+                                "Amazon-Advertising-API-Scope": profile.profileId,
+                                "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
+                                "Content-Type": "application/json",
+                            },
+                            data: [{ adGroupId: parseInt(targeting.adGroupId), state: status.toLowerCase() }],
+                            meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
+                        };
+                        changed = "adGroupState";
+                    }
+
+                    if (options?.data) {
+                        if (execution.assertActive) options.meta = { ...options.meta, beforeRequest: execution.beforeRequest || execution.assertActive };
+                        try {
+                            const response = await retryWithBackoff(async () => {
+                                await execution.assertActive?.();
+                                return amazonAxios(options);
+                            });
+                            await execution.assertActive?.();
+                            assertTargetingUpdateConfirmed(response, options);
+
+                            cron_logs({
+                                message: `runSponsoredDisplayRule -> Targeting Response: ${JSON.stringify(response.data)}`,
+                                log_type: "info",
+                            });
+
+                            if ([200, 207].includes(response.status)) {
+
+                                const isStatusChange = ["Enabled", "Paused", "CampaignEnabled", "CampaignPaused", "AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName);
+                                const oldValue = isStatusChange ? oldStatus : (originalScheduledBid ?? targeting.keywordBid);
+                                const newValue = isStatusChange ? status : Number(keywordBid);
+
+                                await recordTargetingExecutionChange(execution, {
+                                    conditionSnapshot: targeting.conditionSnapshot,
+                                    configId: rule.configId,
+                                    profileId: rule.profileId,
+                                    userId: rule.userId,
+                                    ruleSchema: "TargetingRule",
+                                    ruleId: rule._id,
+                                    ruleDate: currentDate,
+                                    ruleTime: currentTime,
+                                    type: "SD",
+                                    campaignId: targeting.campaignId,
+                                    adGroupId: targeting?.adGroupId,
+                                    targetId: targeting.targetId,
+                                    name: targeting.campaignName,
+                                    adGroupName: targeting?.adGroupName,
+                                    targetName: targeting?.targeting,
+                                    targetType: targeting?.matchType,
+                                    oldValue: oldValue,
+                                    newValue: newValue,
+                                    changed,
+                                    metrics: {
+                                        impressions: targeting?.impressions,
+                                        clicks: targeting?.clicks,
+                                        spend: targeting?.spend,
+                                        sales: targeting?.sales,
+                                        orders: targeting?.orders,
+                                        acos: targeting?.acos,
+                                        roas: targeting?.roas,
+                                        cpc: targeting?.cpc,
+                                        ctr: targeting?.ctr,
+                                    },
+                                    notes: `SD Targeting rule executed: ${rule.ruleName}`,
+                                });
+
+                                if (actionType.actionName === "Enabled" || actionType.actionName === "Paused") {
+                                    await createStatusHistory(
+                                        targeting?.targetId,
+                                        status,
+                                        rule.configId,
+                                        profile?.profileId,
+                                        `${runPrefix}: Update Targeting Status`,
+                                        rule.userId,
+                                        "SD",
+                                        isDayparting ? "DAYPARTING" : "RULE",
+                                        rule._id,
+                                    );
+                                    await sdTargetingSchema.updateMany(
+                                        { targetId: targeting?.targetId },
+                                        { $set: { status: status } }
+                                    );
+                                }
+                                if (actionType.actionName === "Increase" || actionType.actionName === "Decrease" || actionType.actionName === "SetBid") {
+                                    await createBidHistory(
+                                        targeting?.targetId,
+                                        keywordBid,
+                                        rule.configId,
+                                        profile?.profileId,
+                                        keywordBidUpdatedFrom,
+                                        rule.userId,
+                                        "SD",
+                                        isDayparting ? "DAYPARTING" : "RULE",
+                                        rule._id,
+                                    );
+                                    await sdTargetingSchema.updateMany(
+                                        { targetId: targeting?.targetId },
+                                        { $set: { keywordBid: Number(keywordBid) } }
+                                    );
+                                }
+                                if (isCampaign) {
+                                    await createCampaignHistory(
+                                        targeting.campaignId,
+                                        isDayparting ? `${runPrefix}: Update Campaign Status` : "Update Campaign Status",
+                                        oldValue,
+                                        newValue,
+                                        rule.configId,
+                                        rule.profileId,
+                                        rule.userId,
+                                        "SD",
+                                        isDayparting ? "DAYPARTING" : "RULE",
+                                        rule._id,
+                                    );
+                                }
+                                if (isAdGroup) {
+                                    await createAdGroupHistory(
+                                        targeting.campaignId,
+                                        targeting.adGroupId,
+                                        isDayparting ? `${runPrefix}: Update AdGroup Status` : "Update AdGroup Status",
+                                        oldValue,
+                                        newValue,
+                                        rule.configId,
+                                        rule.profileId,
+                                        rule.userId,
+                                        "SD",
+                                        isDayparting ? "DAYPARTING" : "RULE",
+                                        rule._id,
+                                    );
+                                }
+
+                                let result;
+                                if (isCampaign) {
+                                    result = await sdCampaignSchema.findOneAndUpdate(
                                         {
-                                            targetId: parseInt(targeting.targetId.replace("T-", "")),
-                                            state: `${status}`.toLowerCase(),
+                                            configId: rule.configId,
+                                            profileId: rule.profileId,
+                                            campaignId: targeting.campaignId,
+                                            reportDate: currentDate
                                         },
-                                    ];
-                                }
-                            }
-                            changed = "state";
-                        }
-                        if (["Increase", "Decrease", "SetBid"].includes(actionType.actionName)) {
-                            let actionValue = actionType.actionValue;
-                            if (actionType.actionValueType == "Percentage") {
-                                actionValue = (targeting.keywordBid * actionValue) / 100;
-                            }
-                            if (actionType.actionName === "Increase") {
-                                actionValue =
-                                    parseFloat(targeting.keywordBid) + parseFloat(actionValue);
-                            }
-                            if (actionType.actionName === "Decrease") {
-                                actionValue =
-                                    parseFloat(targeting.keywordBid) - parseFloat(actionValue);
-                            }
-                            if (actionType.actionName == "SetBid") {
-                                actionValue = parseFloat(actionValue);
-                            }
-
-                            if (bidThreshold?.maxBid && actionValue > bidThreshold?.maxBid) {
-                                actionValue = bidThreshold?.maxBid;
-                            }
-
-                            if (bidThreshold?.minBid && actionValue < bidThreshold?.minBid) {
-                                actionValue = bidThreshold?.minBid;
-                            }
-
-                            if (actionValue) {
-                                keywordBid = actionValue;
-
-                                const marketMin = getMarketplaceMinBid(profile?.currencyCode, profile?.countryCode);
-                                const maxCap = (targeting?.bidThreshold?.maxBid && Number(targeting.bidThreshold.maxBid) > 0) ? Number(targeting.bidThreshold.maxBid) : 50;
-                                const minCap = Math.max(marketMin, (targeting?.bidThreshold?.minBid && Number(targeting.bidThreshold.minBid) > 0) ? Number(targeting.bidThreshold.minBid) : marketMin);
-                                const originalAttemptedBid = keywordBid;
-                                if (keywordBid > maxCap) {
-                                    keywordBid = maxCap;
-                                    keywordBidUpdatedFrom = `${runPrefix}: Targeting bid adjusted and capped at maximum bid`;
-                                }
-
-                                if (keywordBid < minCap) {
-                                    keywordBid = minCap;
-                                    keywordBidUpdatedFrom = `${runPrefix}: Targeting bid adjusted and raised to minimum bid`;
-                                    await sendMinBidClampedNotification({
-                                        profile,
-                                        rule,
-                                        targeting,
-                                        calculatedBid: originalAttemptedBid,
-                                        clampedBid: keywordBid,
-                                        marketMin,
-                                        adType: "SD",
-                                    });
-                                }
-
-                                if (targeting?.targetId?.startsWith("T-")) {
-                                    options.data = [
+                                        { $set: { status: status } },
+                                        { new: true, upsert: true }
+                                    ).lean();
+                                } else if (isAdGroup) {
+                                    result = await sdAdGroupsSchema.findOneAndUpdate(
                                         {
-                                            targetId: parseInt(targeting.targetId.replace("T-", "")),
-                                            bid: Number(keywordBid),
+                                            configId: rule.configId,
+                                            profileId: rule.profileId,
+                                            campaignId: targeting.campaignId,
+                                            adGroupId: targeting.adGroupId,
+                                            reportDate: currentDate
                                         },
-                                    ];
+                                        { $set: { status: status } },
+                                        { new: true, upsert: true }
+                                    ).lean();
+                                } else {
+                                    result = await sdTargetingSchema.findOneAndUpdate(
+                                        {
+                                            configId: rule.configId,
+                                            profileId: rule.profileId,
+                                            targetId: targeting.targetId,
+                                            reportDate: currentDate
+                                        },
+                                        { $set: { status: status, keywordBid: keywordBid } },
+                                        { new: true, upsert: true }
+                                    ).lean();
                                 }
-                                changed = "bid"
-                            }
-                        }
-
-                        if (isCampaign) {
-                            status = `${actionType.actionName}`.replace("Campaign", "").toUpperCase();
-                            options = {
-                                method: "PUT",
-                                url: `${profile.amazonUrl}/sd/campaigns`,
-                                headers: {
-                                    "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-                                    "Amazon-Advertising-API-Scope": profile.profileId,
-                                    "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
-                                    "Content-Type": "application/json",
-                                },
-                                data: [{ campaignId: parseInt(targeting.campaignId), state: status.toLowerCase() }],
-                                meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
-                            };
-                            changed = "campaignState";
-                        }
-
-                        if (isAdGroup) {
-                            status = `${actionType.actionName}`.replace("AdGroup", "").toUpperCase();
-                            options = {
-                                method: "PUT",
-                                url: `${profile.amazonUrl}/sd/adGroups`,
-                                headers: {
-                                    "Amazon-Advertising-API-ClientId": checkConfigAds.adsClientId,
-                                    "Amazon-Advertising-API-Scope": profile.profileId,
-                                    "Authorization": `Bearer ${checkConfigAds.adsAccessToken}`,
-                                    "Content-Type": "application/json",
-                                },
-                                data: [{ adGroupId: parseInt(targeting.adGroupId), state: status.toLowerCase() }],
-                                meta: { configId: rule.configId, tokenKey: "adsAccessToken" }
-                            };
-                            changed = "adGroupState";
-                        }
-
-                        if (options?.data) {
-                            try {
-                                const response = await retryWithBackoff(() => amazonAxios(options));
 
                                 cron_logs({
-                                    message: `runSponsoredDisplayRule -> Targeting Response: ${JSON.stringify(response.data)}`,
+                                    message: `runSponsoredDisplayRule -> Targeting Updated: ${JSON.stringify(result)}`,
                                     log_type: "info",
                                 });
 
-                                if (response.status == 207) {
-
-                                    const isStatusChange = ["Enabled", "Paused", "CampaignEnabled", "CampaignPaused", "AdGroupEnabled", "AdGroupPaused"].includes(actionType.actionName);
-                                    const oldValue = isStatusChange ? oldStatus : targeting.keywordBid;
-                                    const newValue = isStatusChange ? status : Number(keywordBid);
-
-                                    await recordRuleExecutionChange({
-                                        conditionSnapshot: targeting.conditionSnapshot,
-                                        configId: rule.configId,
-                                        profileId: rule.profileId,
-                                        userId: rule.userId,
-                                        ruleSchema: "TargetingRule",
-                                        ruleId: rule._id,
-                                        ruleDate: currentDate,
-                                        ruleTime: currentTime,
-                                        type: "SD",
-                                        campaignId: targeting.campaignId,
-                                        adGroupId: targeting?.adGroupId,
-                                        targetId: targeting.targetId,
-                                        name: targeting.campaignName,
-                                        adGroupName: targeting?.adGroupName,
-                                        targetName: targeting?.targeting,
-                                        targetType: targeting?.matchType,
-                                        oldValue: oldValue,
-                                        newValue: newValue,
-                                        changed,
-                                        metrics: {
-                                            impressions: targeting?.impressions,
-                                            clicks: targeting?.clicks,
-                                            spend: targeting?.spend,
-                                            sales: targeting?.sales,
-                                            orders: targeting?.orders,
-                                            acos: targeting?.acos,
-                                            roas: targeting?.roas,
-                                            cpc: targeting?.cpc,
-                                            ctr: targeting?.ctr,
-                                        },
-                                        notes: `SD Targeting rule executed: ${rule.ruleName}`,
-                                    });
-
-                                    if (actionType.actionName === "Enabled" || actionType.actionName === "Paused") {
-                                        await createStatusHistory(
-                                            targeting?.targetId,
-                                            status,
-                                            rule.configId,
-                                            profile?.profileId,
-                                            `${runPrefix}: Update Targeting Status`,
-                                            rule.userId,
-                                            "SD",
-                                            isDayparting ? "DAYPARTING" : "RULE"
-                                        );
-                                        await sdTargetingSchema.updateMany(
-                                            { targetId: targeting?.targetId },
-                                            { $set: { status: status } }
-                                        );
-                                    }
-                                    if (actionType.actionName === "Increase" || actionType.actionName === "Decrease" || actionType.actionName === "SetBid") {
-                                        await createBidHistory(
-                                            targeting?.targetId,
-                                            keywordBid,
-                                            rule.configId,
-                                            profile?.profileId,
-                                            keywordBidUpdatedFrom,
-                                            rule.userId,
-                                            "SD",
-                                            isDayparting ? "DAYPARTING" : "RULE"
-                                        );
-                                        await sdTargetingSchema.updateMany(
-                                            { targetId: targeting?.targetId },
-                                            { $set: { keywordBid: Number(keywordBid) } }
-                                        );
-                                    }
-                                    if (isCampaign) {
-                                        await createCampaignHistory(
-                                            targeting.campaignId,
-                                            isDayparting ? `${runPrefix}: Update Campaign Status` : "Update Campaign Status",
-                                            oldValue,
-                                            newValue,
-                                            rule.configId,
-                                            rule.profileId,
-                                            rule.userId,
-                                            "SD",
-                                            isDayparting ? "DAYPARTING" : "RULE"
-                                        );
-                                    }
-                                    if (isAdGroup) {
-                                        await createAdGroupHistory(
-                                            targeting.campaignId,
-                                            targeting.adGroupId,
-                                            isDayparting ? `${runPrefix}: Update AdGroup Status` : "Update AdGroup Status",
-                                            oldValue,
-                                            newValue,
-                                            rule.configId,
-                                            rule.profileId,
-                                            rule.userId,
-                                            "SD",
-                                            isDayparting ? "DAYPARTING" : "RULE"
-                                        );
-                                    }
-
-                                    let result;
-                                    if (isCampaign) {
-                                        result = await sdCampaignSchema.findOneAndUpdate(
-                                            {
-                                                configId: rule.configId,
-                                                profileId: rule.profileId,
-                                                campaignId: targeting.campaignId,
-                                                reportDate: currentDate
-                                            },
-                                            { $set: { status: status } },
-                                            { new: true, upsert: true }
-                                        ).lean();
-                                    } else if (isAdGroup) {
-                                        result = await sdAdGroupsSchema.findOneAndUpdate(
-                                            {
-                                                configId: rule.configId,
-                                                profileId: rule.profileId,
-                                                campaignId: targeting.campaignId,
-                                                adGroupId: targeting.adGroupId,
-                                                reportDate: currentDate
-                                            },
-                                            { $set: { status: status } },
-                                            { new: true, upsert: true }
-                                        ).lean();
-                                    } else {
-                                        result = await sdTargetingSchema.findOneAndUpdate(
-                                            {
-                                                configId: rule.configId,
-                                                profileId: rule.profileId,
-                                                targetId: targeting.targetId,
-                                                reportDate: currentDate
-                                            },
-                                            { $set: { status: status, keywordBid: keywordBid } },
-                                            { new: true, upsert: true }
-                                        ).lean();
-                                    }
-
-                                    cron_logs({
-                                        message: `runSponsoredDisplayRule -> Targeting Updated: ${JSON.stringify(result)}`,
-                                        log_type: "info",
-                                    });
-
-                                }
-                                else {
-                                    return false;
-                                }
-                            } catch (error) {
-                                cron_logs({
-                                    message: `runSponsoredDisplayRule -> Error: ${error.message}`,
-                                    log_type: "error",
-                                });
+                            }
+                            else {
                                 return false;
                             }
+                        } catch (error) {
+                            cron_logs({
+                                message: `runSponsoredDisplayRule -> Error: ${error.message}`,
+                                log_type: "error",
+                            });
+                            return false;
                         }
                     }
                 }
-                return true;
-            })
-        );
+            }
+            return true;
+        });
 
-        await Promise.all(runSchedule);
+        if (runSchedule.some(result => result.status === "rejected" || result.value === false)) {
+            throw new Error("SD targeting rule has unconfirmed or failed updates; recovery required");
+        }
 
     }
 
@@ -5977,13 +6559,26 @@ exports.executeTargetingRulesForProfile = async (profile, scheduledFor = new Dat
     const currentDate = now.format("YYYY-MM-DD");
     const currentTime = now.format("HH:mm");
     const currentDay = now.format("dddd");
+    let profileCronDoc = null;
+    try {
+        profileCronDoc = new cronJobHistorySchema({
+            configId: profile.configId,
+            profileId: profile.profileId,
+            cronName: "Targeting Rule Schedules",
+            historyDate: currentDate,
+            status: "PENDING",
+            details: { startedAt: new Date().toISOString() },
+        });
+        await profileCronDoc.save();
+    } catch (_e) { }
 
     const rules = await targetingRuleSchema.find({
         configId: profile.configId,
         profileId: profile.profileId,
         $or: [
             { times: { $exists: true, $ne: [] } },
-            { isHourlyBid: true }
+            { isHourlyBid: true },
+            { ruleType: "T", autoRevertOnEnd: true, endDate: { $lt: currentDate } },
         ],
         isActive: true,
         ...(!isQueue && { isRunning: false })
@@ -5994,19 +6589,55 @@ exports.executeTargetingRulesForProfile = async (profile, scheduledFor = new Dat
         profileId: profile.profileId,
         ruleDate: currentDate,
         ruleSchema: "TargetingRule",
-        isRun: true
-    }).lean();
+        $or: [{ isRun: true }, { slotState: "RECOVERY_REQUIRED" }],
+    }, { ruleId: 1, ruleTime: 1, isRun: 1, slotState: 1 }).lean();
 
     const executedMap = new Map();
-    todayHistory.forEach(h => {
-        executedMap.set(
-            `${h.ruleId.toString()}_${h.ruleTime}`,
-            true
-        );
-    });
+    const recoverySlots = new Set();
+    for (const history of todayHistory) {
+        const key = `${history.ruleId.toString()}_${history.ruleTime}`;
+        if (history.isRun === true) {
+            markRuleExecutedInSlotAndHour(executedMap, history.ruleId, history.ruleTime);
+            executedMap.set(key, true);
+        } else if (history.slotState === "RECOVERY_REQUIRED") {
+            recoverySlots.add(key);
+        }
+    }
 
     const finalRulesToRun = [];
+    const blockedSlots = new Set();
     for (const rule of rules) {
+        if (rule.autoRevertOnEnd && isExpiredAutoRevertRule(rule, currentDate)) {
+            try {
+                await autoRevertExpiredTimeBasedRule({
+                    rule, ruleSchema: "TargetingRule", profile, currentDate, getAccessToken,
+                    handlers: { SP: revertedSPRuleEffect, SB: revertedSBRuleEffect, SD: revertedSDRuleEffect },
+                });
+            } catch (error) {
+                write_logs({
+                    message: `[TargetingRule] Auto-revert failed for rule ${rule._id}: ${error?.message || error}`,
+                    log_type: "error",
+                });
+            }
+            continue;
+        }
+
+        const isCustomHourly = rule.isHourlyBid && rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE;
+        const intervalDue = isCustomHourly && await isHourlyIntervalDue(rule, now, ruleRunHistorySchema, "TargetingRule");
+        const customSlot = isCustomHourly ? findCustomHourlySlot(rule, now, intervalDue) : undefined;
+        if (isCustomHourly) {
+          const liveNow = moment().tz(profile.timezone);
+          const liveSlot = findCustomHourlySlot(rule, liveNow, intervalDue);
+          if (liveNow.format("YYYY-MM-DD") !== currentDate || liveSlot?.startTime !== customSlot?.startTime) continue;
+        }
+        if (isCustomHourly && (!customSlot || isBaselineWindow(rule, customSlot))) {
+          await restoreCustomHourlyChanges({
+            model: affectedCampaignByRuleSchema, rule, ruleSchema: "TargetingRule", profile, getAccessToken,
+            handlers: { SP: revertedSPRuleEffect, SB: revertedSBRuleEffect, SD: revertedSDRuleEffect },
+          });
+          continue;
+        }
+
         if (rule.ruleType === "T" && !moment(currentDate).isBetween(rule.startDate, rule.endDate, "day", "[]")) {
             continue;
         }
@@ -6016,16 +6647,20 @@ exports.executeTargetingRulesForProfile = async (profile, scheduledFor = new Dat
             const isWeekend = ["Saturday", "Sunday"].includes(currentDay);
             if (frequency === "WEEKDAY" && isWeekend) continue;
             if (frequency === "WEEKEND" && !isWeekend) continue;
-            if (rule.days && rule.days.length > 0 && !rule.days.includes(currentDay)) continue;
+            if (!isCustomHourly && rule.days?.length && !rule.days.includes(currentDay)) continue;
 
             const nowHour = now.hour();
-            const activeSlot = getActiveSlot(rule.hourlyConfig?.slots || [], nowHour);
+            const activeSlot = isCustomHourly ? customSlot : getActiveSlot(rule.hourlyConfig?.slots || [], nowHour);
 
             if (activeSlot && activeSlot.enabled) {
                 const historyKey = `${rule._id.toString()}_${activeSlot.startTime}`;
-                const alreadyExecuted = executedMap.has(historyKey);
+                const alreadyExecuted = hasRuleExecutedInSlotOrHour(executedMap, rule._id, activeSlot.startTime, !isCustomHourly);
 
                 if (!alreadyExecuted) {
+                    if (recoverySlots.has(historyKey)) {
+                        blockedSlots.add(historyKey);
+                        continue;
+                    }
                     const hourlyRule = { ...rule };
                     const isTargetState = ["Enabled", "Paused"].includes(rule.actionType?.actionName);
                     const isCampaignState = ["CampaignEnabled", "CampaignPaused"].includes(rule.actionType?.actionName);
@@ -6050,7 +6685,7 @@ exports.executeTargetingRulesForProfile = async (profile, scheduledFor = new Dat
 
                     finalRulesToRun.push({
                         rule: hourlyRule,
-                        scheduledTime: activeSlot.startTime
+                        scheduledTime: (markRuleExecutedInSlotAndHour(executedMap, rule._id, activeSlot.startTime), activeSlot.startTime)
                     });
 
                     if (!isQueue) {
@@ -6086,9 +6721,15 @@ exports.executeTargetingRulesForProfile = async (profile, scheduledFor = new Dat
 
                 const isPastOrNow = ruleDateTime.isSameOrBefore(now);
                 const historyKey = `${rule._id.toString()}_${time}`;
-                const alreadyExecuted = executedMap.has(historyKey);
+                const isTimeExecuted = executedMap.has(historyKey);
+                const alreadyExecuted = hasRuleExecutedInSlotOrHour(executedMap, rule._id, typeof activeSlot !== "undefined" ? activeSlot.startTime : time, Boolean(rule.isHourlyBid));
 
-                if (isPastOrNow && !alreadyExecuted) {
+                if (isPastOrNow && !isTimeExecuted) {
+                    if (recoverySlots.has(historyKey)) {
+                        blockedSlots.add(historyKey);
+                        continue;
+                    }
+                    markRuleExecutedInSlotAndHour(executedMap, rule._id, time);
                     finalRulesToRun.push({
                         rule,
                         scheduledTime: time
@@ -6113,99 +6754,109 @@ exports.executeTargetingRulesForProfile = async (profile, scheduledFor = new Dat
 
     let executedCount = 0;
     if (finalRulesToRun.length > 0) {
-        await Promise.all(
-            finalRulesToRun.map((finalRule) =>
-                ruleLimit(async () => {
-                    try {
+        // Drain every sibling before surfacing an error so the profile lease is
+        // not released while another rule is still sending Amazon updates.
+        const results = await Promise.allSettled(finalRulesToRun.map(finalRule => ruleLimit(async () => {
+            const rule = finalRule.rule;
+            const historyIdentity = {
+                configId: profile.configId, profileId: profile.profileId,
+                ruleId: rule._id, ruleDate: currentDate, ruleTime: finalRule.scheduledTime, lastRun: finalRule.scheduledTime
+            };
+            try {
+                const result = await runWithRuleSlot({
+                    configId: profile.configId, profileId: profile.profileId,
+                    ruleSchema: "TargetingRule", ruleId: rule._id, ruleDate: currentDate, scheduledTime: finalRule.scheduledTime
+                },
+                    async ({ assertActive }) => {
                         if (global.updateTaskProgress) global.updateTaskProgress("TargetingRuleSchedules");
-                        const rule = finalRule.rule;
-                        if (rule.ruleType != "T" || (rule.ruleType == "T" && moment(currentDate).isBetween(rule.startDate, rule.endDate, "day", "[]"))) {
-
-                            const configId = rule.configId;
-                            const checkConfigAds = await getAccessToken(configId);
-                            if (
-                                checkConfigAds &&
-                                checkConfigAds.adsAccessToken
-                            ) {
-
-                                const spStatus = await runSponsoredProductRule(rule, checkConfigAds, profile, currentDate, finalRule?.scheduledTime);
-                                const sbStatus = await runSponsoredBrandRule(rule, checkConfigAds, profile, currentDate, finalRule?.scheduledTime);
-                                const sdStatus = await runSponsoredDisplayRule(rule, checkConfigAds, profile, currentDate, finalRule?.scheduledTime);
-
-                                if (!spStatus || !sbStatus || !sdStatus) {
-                                    throw new Error(`ProfileId: ${profile.name} -> rule: ${rule.ruleName}, Something went wrong while running this rule`);
-                                }
-
-                                await ruleRunHistorySchema.findOneAndUpdate(
-                                    {
-                                        configId: profile.configId,
-                                        profileId: profile.profileId,
-                                        ruleId: rule._id,
-                                        ruleSchema: "TargetingRule",
-                                        ruleDate: currentDate,
-                                        ruleTime: finalRule.scheduledTime
-                                    },
-                                    {
-                                        $set: { isRun: true }
-                                    },
-                                    { new: true, upsert: true }
-                                ).lean();
-
-                                executedCount++;
-
-                                cron_logs({
-                                    message: `ProfileId: ${profile.name} -> rule: ${rule.ruleName}, rule run successfully`,
-                                    log_type: "info",
-                                });
-
-                            }
-                            else {
-                                cron_logs({
-                                    message: `Account disconnected for Profile: ${profile.name}`,
-                                    log_type: "info",
-                                });
-                            }
-
+                        await targetingRuleHistorySchema.findOneAndUpdate(historyIdentity,
+                            { $set: { ruleName: rule.ruleName, status: "RUNNING" } }, { new: true, upsert: true }).lean();
+                        const checkConfigAds = await getAccessToken(rule.configId);
+                        if (!checkConfigAds?.adsAccessToken) throw new Error("Account disconnected; targeting rule slot requires recovery");
+                        if (rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE) {
+                          await restoreCustomHourlyChanges({
+                            model: affectedCampaignByRuleSchema, rule, ruleSchema: "TargetingRule",
+                            profile, getAccessToken: async () => checkConfigAds,
+                            handlers: { SP: revertedSPRuleEffect, SB: revertedSBRuleEffect, SD: revertedSDRuleEffect },
+                            currentSlot: { date: currentDate, startTime: finalRule.scheduledTime },
+                          });
                         }
-                        return;
-                    } catch (err) {
-                        cron_logs({
-                            message: `Error in TargetingRule: ${err.message}`,
-                            log_type: "error",
-                        });
-                        throw err;
-                    } finally {
-                        if (!isQueue) {
-                            await targetingRuleSchema.findByIdAndUpdate(
-                                { _id: finalRule.rule._id },
-                                { isRunning: false },
-                                { new: true, upsert: true }
-                            );
+                        const execution = { assertActive };
+                        if (rule.hourlyConfig?.slotType === CUSTOM_SLOT_TYPE) {
+                          execution.beforeRequest = async () => {
+                            await assertActive();
+                            assertCustomWindowOpen(rule, moment().tz(profile.timezone), currentDate, finalRule.scheduledTime);
+                          };
                         }
-                    }
-                })
-            )
-        );
+                        await assertActive();
+                        const spStatus = await runSponsoredProductRule(rule, checkConfigAds, profile, currentDate, finalRule.scheduledTime, undefined, false, execution);
+                        await assertActive();
+                        const sbStatus = await runSponsoredBrandRule(rule, checkConfigAds, profile, currentDate, finalRule.scheduledTime, undefined, false, execution);
+                        await assertActive();
+                        const sdStatus = await runSponsoredDisplayRule(rule, checkConfigAds, profile, currentDate, finalRule.scheduledTime, undefined, false, execution);
+                        if (!spStatus || !sbStatus || !sdStatus) throw new Error("Targeting rule has unconfirmed updates; recovery required");
+                        await assertActive();
+                        await targetingRuleHistorySchema.findOneAndUpdate(historyIdentity,
+                            { $set: { status: "COMPLETED" } }, { new: true }).lean();
+                    });
+                if (!result.skipped) executedCount++;
+            } catch (err) {
+                await targetingRuleHistorySchema.findOneAndUpdate(historyIdentity,
+                    { $set: { status: "FAILED" } }, { new: true }).lean();
+                cron_logs({ message: "Error in TargetingRule: " + err.message, log_type: "error" });
+                throw err;
+            } finally {
+                if (!isQueue) await targetingRuleSchema.findByIdAndUpdate({ _id: rule._id },
+                    { isRunning: false }, { new: true }).lean();
+            }
+        })));
+        const failure = results.find(result => result.status === "rejected");
+        if (failure) throw failure.reason;
     }
 
-    await cronJobHistorySchema.findOneAndUpdate(
-        {
-            configId: profile.configId,
-            profileId: profile.profileId,
-            cronName: "Targeting Rule Schedules",
-            historyDate: currentDate,
-        },
-        {
-            $set: { status: "COMPLETED", }
-        },
-        { new: true, upsert: true }
-    ).lean();
+    if (profileCronDoc?._id) {
+        await cronJobHistorySchema.findByIdAndUpdate(
+            profileCronDoc._id,
+            {
+                status: "COMPLETED",
+                recordsCount: executedCount,
+                $set: {
+                    "details.completedAt": new Date().toISOString(),
+                    "details.executedCount": executedCount,
+                    "details.totalRulesEvaluated": rules.length,
+                    "details.recoveryRequiredCount": blockedSlots.size,
+                },
+            },
+            { new: true }
+        );
+    } else {
+        await cronJobHistorySchema.findOneAndUpdate(
+            {
+                configId: profile.configId,
+                profileId: profile.profileId,
+                cronName: "Targeting Rule Schedules",
+                historyDate: currentDate,
+            },
+            {
+                $set: {
+                    status: "COMPLETED",
+                    recordsCount: executedCount,
+                    "details.completedAt": new Date().toISOString(),
+                    "details.executedCount": executedCount,
+                    "details.totalRulesEvaluated": rules.length,
+                    "details.recoveryRequiredCount": blockedSlots.size,
+                }
+            },
+            { new: true, upsert: true }
+        ).lean();
+    }
 
     return {
         success: true,
         totalRulesEvaluated: rules.length,
         finalRulesToRunCount: finalRulesToRun.length,
         executedCount,
+        recoveryRequiredCount: blockedSlots.size,
     };
 };
 
@@ -6229,6 +6880,22 @@ exports.CronTargetingRule = async (req, res) => {
                             log_type: "error",
                         });
                     }
+                    await cronJobHistorySchema.findOneAndUpdate(
+                        {
+                            configId: profile.configId,
+                            profileId: profile.profileId,
+                            cronName: "Targeting Rule Schedules",
+                            status: "PENDING"
+                        },
+                        {
+                            $set: {
+                                status: "FAILED",
+                                error: err.message,
+                                "details.failedAt": new Date().toISOString(),
+                            }
+                        },
+                        { sort: { updatedAt: -1 } }
+                    );
                 })
             )
         );
@@ -6346,7 +7013,7 @@ exports.ruleReverted = async (req, res) => {
     }
 };
 
-const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
+const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile, { beforeRequest } = {}) => {
     const now = moment().tz(profile.timezone);
     const currentDate = now.format("YYYY-MM-DD");
 
@@ -6387,7 +7054,7 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
                 "Accept": "application/vnd.sptargetingClause.v3+json",
             },
             data: { targetingClauses: targetList.map(buildTargetPayload) },
-            meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+            meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
         };
 
         const keywordOption = {
@@ -6401,7 +7068,7 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
                 "Accept": "application/vnd.spKeyword.v3+json",
             },
             data: { keywords: keywordList.map(buildKeywordPayload) },
-            meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+            meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
         };
 
         const campaignStateOption = {
@@ -6416,7 +7083,7 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
                 "Content-Type": "application/vnd.spCampaign.v3+json",
             },
             data: { campaigns: campaignStateList.map(item => ({ campaignId: String(item.campaignId), state: String(item.oldValue) })) },
-            meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+            meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
         };
 
         const adGroupStateOption = {
@@ -6431,7 +7098,7 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
                 "Content-Type": "application/vnd.spAdGroup.v3+json",
             },
             data: { adGroups: adGroupStateList.map(item => ({ adGroupId: String(item.adGroupId), state: String(item.oldValue) })) },
-            meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+            meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
         };
 
         // ── Fire requests in parallel ────────────────────────────────────────
@@ -6569,7 +7236,9 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
                         rule.profileId,
                         "Revert: Targeting bid adjusted",
                         rule.userId,
-                        "SP"
+                        "SP",
+                        "RULE",
+                        rule._id,
                     );
                     await targetingSchema.findOneAndUpdate(
                         {
@@ -6590,7 +7259,9 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
                         rule.configId,
                         rule.profileId,
                         rule.userId,
-                        "SP"
+                        "SP",
+                        "RULE",
+                        rule._id,
                     );
                     await campaignSchema.findOneAndUpdate(
                         {
@@ -6612,7 +7283,9 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
                         rule.configId,
                         rule.profileId,
                         rule.userId,
-                        "SP"
+                        "SP",
+                        "RULE",
+                        rule._id,
                     );
                     await adGroupsSchema.findOneAndUpdate(
                         {
@@ -6633,7 +7306,9 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
                         rule.profileId,
                         "Revert: Targeting state adjusted",
                         rule.userId,
-                        "SP"
+                        "SP",
+                        "RULE",
+                        rule._id,
                     );
                     await targetingSchema.findOneAndUpdate(
                         {
@@ -6660,7 +7335,7 @@ const revertedSPRuleEffect = async (SPList, rule, checkConfigAds, profile) => {
     return { succeeded, failed };
 };
 
-const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
+const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile, { beforeRequest } = {}) => {
     const now = moment().tz(profile.timezone);
     const currentDate = now.format("YYYY-MM-DD");
 
@@ -6704,7 +7379,7 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
                 "Content-Type": "application/json",
             },
             data: { targets: targetList.map(buildTargetPayload) },
-            meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+            meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
         };
 
         const keywordOption = {
@@ -6717,7 +7392,7 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
                 "Content-Type": "application/json",
             },
             data: keywordList.map(buildKeywordPayload),
-            meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+            meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
         };
 
         const campaignStateOption = {
@@ -6737,7 +7412,7 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
                     state: String(item.oldValue).toUpperCase()
                 }))
             },
-            meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+            meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
         };
 
         const adGroupStateOption = {
@@ -6757,7 +7432,7 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
                     state: String(item.oldValue).toUpperCase()
                 }))
             },
-            meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+            meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
         };
 
         // ── Fire requests in parallel ────────────────────────────────────────
@@ -6887,7 +7562,9 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
                         rule.profileId,
                         "Revert: Targeting bid adjusted",
                         rule.userId,
-                        "SB"
+                        "SB",
+                        "RULE",
+                        rule._id,
                     );
                     await sbTargetingSchema.findOneAndUpdate(
                         {
@@ -6908,7 +7585,9 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
                         rule.configId,
                         rule.profileId,
                         rule.userId,
-                        "SB"
+                        "SB",
+                        "RULE",
+                        rule._id,
                     );
                     await sbCampaignSchema.findOneAndUpdate(
                         {
@@ -6929,7 +7608,9 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
                         rule.configId,
                         rule.profileId,
                         rule.userId,
-                        "SB"
+                        "SB",
+                        "RULE",
+                        rule._id,
                     );
                     await sbAdGroupsSchema.findOneAndUpdate(
                         {
@@ -6949,7 +7630,9 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
                         rule.profileId,
                         "Revert: Targeting state adjusted",
                         rule.userId,
-                        "SB"
+                        "SB",
+                        "RULE",
+                        rule._id,
                     );
                     await sbTargetingSchema.findOneAndUpdate(
                         {
@@ -6976,7 +7659,7 @@ const revertedSBRuleEffect = async (SBList, rule, checkConfigAds, profile) => {
     return { succeeded, failed };
 };
 
-const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile) => {
+const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile, { beforeRequest } = {}) => {
     const now = moment().tz(profile.timezone);
     const currentDate = now.format("YYYY-MM-DD");
 
@@ -7008,7 +7691,7 @@ const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile) => {
                 "Content-Type": "application/json",
             },
             data: targetList.map(buildTargetPayload),
-            meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+            meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
         };
 
         const campaignStateOption = {
@@ -7024,7 +7707,7 @@ const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile) => {
                 campaignId: parseInt(item.campaignId),
                 state: String(item.oldValue).toLowerCase()
             })),
-            meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+            meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
         };
 
         const adGroupStateOption = {
@@ -7040,7 +7723,7 @@ const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile) => {
                 adGroupId: parseInt(item.adGroupId),
                 state: String(item.oldValue).toLowerCase()
             })),
-            meta: { configId: rule.configId, tokenKey: "adsAccessToken" },
+            meta: { configId: rule.configId, tokenKey: "adsAccessToken", ...(beforeRequest && { beforeRequest }) },
         };
 
         // ── Fire requests in parallel ────────────────────────────────────────
@@ -7128,7 +7811,9 @@ const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile) => {
                         rule.profileId,
                         "Revert: Targeting bid adjusted",
                         rule.userId,
-                        "SD"
+                        "SD",
+                        "RULE",
+                        rule._id,
                     );
                     await sdTargetingSchema.findOneAndUpdate(
                         {
@@ -7148,7 +7833,9 @@ const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile) => {
                         rule.configId,
                         rule.profileId,
                         rule.userId,
-                        "SD"
+                        "SD",
+                        "RULE",
+                        rule._id,
                     );
                     await sdCampaignSchema.findOneAndUpdate(
                         {
@@ -7169,7 +7856,9 @@ const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile) => {
                         rule.configId,
                         rule.profileId,
                         rule.userId,
-                        "SD"
+                        "SD",
+                        "RULE",
+                        rule._id,
                     );
                     await sdAdGroupsSchema.findOneAndUpdate(
                         {
@@ -7189,7 +7878,9 @@ const revertedSDRuleEffect = async (SDList, rule, checkConfigAds, profile) => {
                         rule.profileId,
                         "Revert: Targeting state adjusted",
                         rule.userId,
-                        "SD"
+                        "SD",
+                        "RULE",
+                        rule._id,
                     );
                     await sdTargetingSchema.findOneAndUpdate(
                         {
@@ -7301,10 +7992,10 @@ exports.getFilteredTargetingIds = async function (req, targetingPipeline) {
             }
         }
 
-        let pipeline = targetingPipeline(query, lastDate, adType);
+        const matchStages = [];
 
         if (Query && Query !== "{}") {
-            pipeline.push({ $match: sanitizeQueryObject(safeJsonParse(Query)) });
+            matchStages.push({ $match: sanitizeQueryObject(safeJsonParse(Query)) });
         }
 
         // Add field filtering
@@ -7316,12 +8007,20 @@ exports.getFilteredTargetingIds = async function (req, targetingPipeline) {
                 const logicalOperator = {
                     [`$${conditions.toLowerCase()}`]: [fieldFilter, extraFieldFilter]
                 };
-                pipeline.push({ $match: logicalOperator });
+                matchStages.push({ $match: logicalOperator });
             } else {
-                pipeline.push({ $match: fieldFilter });
+                matchStages.push({ $match: fieldFilter });
             }
         }
 
+        const legacyPipeline = targetingPipeline(query, lastDate, adType);
+        let archivedCampaignIds;
+        if (canFilterWithoutCampaignJoin(matchStages) && query.profileId === numericProfileId && String(query.configId) === String(resolvedConfigId)) {
+            const campaignModel = req.models.adTypeCampaignSchema || (adType === "SB" ? sbCampaignSchema : adType === "SD" ? sdCampaignSchema : campaignSchema);
+            const archivedCampaigns = await campaignModel.aggregate(buildArchivedCampaignPipeline(numericProfileId, lastDate, legacyPipeline)).allowDiskUse(true);
+            archivedCampaignIds = archivedCampaigns.map(row => row.campaignId);
+        }
+        const pipeline = buildFilteredTargetingPipeline(query, legacyPipeline, matchStages, { archivedCampaignIds });
         // Final projection - ONLY return targetId
         pipeline.push({ $project: { targetId: 1, _id: 0 } });
 
@@ -7336,6 +8035,7 @@ exports.getFilteredTargetingIds = async function (req, targetingPipeline) {
 }
 
 exports.getTargetingChartData = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getTargetingChartData(req, res);
     const configId = req?.config?.configId;
     const { adTypeTargetingSchema } = req.models;
     const adType = req.adType;
@@ -7345,34 +8045,29 @@ exports.getTargetingChartData = async (req, res) => {
             fromDate,
             toDate,
             profileId,
+            campaignId,
+            adGroupId,
+            gridFilter,
+            searchName,
+            fieldName,
+            fieldOperator,
+            fieldValue,
+            conditions,
+            extraFieldOperator,
+            extraFieldValue,
+            filteredTargetingIds,
+            query: Query,
+            isExactSearchMatch = false,
+            targetingType,
+            targetingStatus,
+            status,
+            includeTargetingIds = false,
         } = req.body;
 
         if (!profileId) {
             return res.status(203).send({ isSuccess: false, message: "Profile id required." });
         }
 
-        // STEP 1: Get filtered targeting IDs
-        const filterResult = await this.getFilteredTargetingIds(req, this.targetingPipeline);
-
-        if (!filterResult.success) {
-            return res.status(203).send({
-                isSuccess: false,
-                message: filterResult.message || "Failed to filter targetings",
-                error: filterResult.error
-            });
-        }
-
-        const targetingIds = filterResult.targetingIds;
-
-        if (targetingIds.length === 0) {
-            return res.status(200).send({
-                isSuccess: true,
-                data: [],
-                message: "No targetings found matching the filters"
-            });
-        }
-
-        // STEP 2: Get chart data using targeting IDs
         const profile = await getProfile(configId, profileId);
         const resolvedConfigId = profile?.configId ? new ObjectId(profile.configId) : (configId && ObjectId.isValid(configId) ? new ObjectId(configId) : configId);
         const numericProfileId = Number(profileId) || profileId;
@@ -7380,14 +8075,125 @@ exports.getTargetingChartData = async (req, res) => {
         const fromDateValue = fromDate || moment().tz(timezone).format("YYYY-MM-DD");
         const toDateValue = toDate || moment().tz(timezone).format("YYYY-MM-DD");
 
-        // Simple pipeline - just match targeting IDs and group by date
+        // Detect if any complex/aggregated metric or join filters are needed
+        const complexFields = ["impressions", "clicks", "orders", "spend", "sales", "acos", "roas", "cpc", "ctr", "cvr", "conversionRate", "campaignName", "campaignStatus", "adGroupName", "adGroupStatus", "budget", "daysSinceCreation", "bidThreshold"];
+        const queryStr = Query ? (typeof Query === "string" ? Query : JSON.stringify(Query)) : "";
+        const parsedQuery = Query ? (typeof Query === "string" ? sanitizeQueryObject(safeJsonParse(Query)) : Query) : null;
+        const isComplexFieldFilter = (fieldName && complexFields.includes(fieldName)) || (queryStr && complexFields.some(f => queryStr.includes(f)));
+
+        let isComplexGridFilter = false;
+        let parsedGridFilter = null;
+        if (gridFilter) {
+            const filterDoc = await filterSchema.findOne({ _id: new ObjectId(gridFilter) }).lean();
+            if (filterDoc?.filter) {
+                parsedGridFilter = sanitizeQueryObject(safeJsonParse(filterDoc.filter));
+                const gridStr = JSON.stringify(parsedGridFilter);
+                if (complexFields.some(f => gridStr.includes(f))) {
+                    isComplexGridFilter = true;
+                }
+            }
+        }
+
+        const needsFullTargetingFilter = Boolean(isComplexFieldFilter || isComplexGridFilter);
+
+        let targetingIds = null;
+        if (needsFullTargetingFilter) {
+            // Complex path: Use getFilteredTargetingIds to resolve target IDs matching metrics/joins
+            const filterResult = await this.getFilteredTargetingIds(req, this.targetingPipeline);
+            if (!filterResult.success) {
+                return res.status(203).send({
+                    isSuccess: false,
+                    message: filterResult.message || "Failed to filter targetings",
+                    error: filterResult.error
+                });
+            }
+            targetingIds = filterResult.targetingIds;
+            if (!targetingIds || targetingIds.length === 0) {
+                return res.status(200).send({
+                    isSuccess: true,
+                    data: [],
+                    totalFilteredTargetings: 0,
+                    message: "No targetings found matching the filters"
+                });
+            }
+        }
+
+        // Build chart match query
+        let matchQuery = {
+            configId: resolvedConfigId,
+            profileId: numericProfileId,
+            reportDate: { $gte: fromDateValue, $lte: toDateValue }
+        };
+
+        if (targetingIds) {
+            matchQuery.targetId = { $in: targetingIds };
+        } else {
+            // Direct collection-level match query (no complex grouping needed)
+            let campaignIdFilter = null;
+            if (campaignId) {
+                if (Array.isArray(campaignId) && campaignId.length > 0) {
+                    campaignIdFilter = campaignId.length === 1 ? (Number(campaignId[0]) || campaignId[0]) : { $in: campaignId.map(id => Number(id) || id) };
+                } else if (!Array.isArray(campaignId) && campaignId !== "" && campaignId !== null && campaignId !== undefined) {
+                    campaignIdFilter = Number(campaignId) || campaignId;
+                }
+            }
+            if (campaignIdFilter) matchQuery.campaignId = campaignIdFilter;
+
+            let adGroupIdFilter = null;
+            if (adGroupId) {
+                if (Array.isArray(adGroupId) && adGroupId.length > 0) {
+                    adGroupIdFilter = adGroupId.length === 1 ? (Number(adGroupId[0]) || adGroupId[0]) : { $in: adGroupId.map(id => Number(id) || id) };
+                } else if (!Array.isArray(adGroupId) && adGroupId !== "" && adGroupId !== null && adGroupId !== undefined) {
+                    adGroupIdFilter = Number(adGroupId) || adGroupId;
+                }
+            }
+            if (adGroupIdFilter) matchQuery.adGroupId = adGroupIdFilter;
+
+            if (filteredTargetingIds?.length > 0) {
+                matchQuery.targetId = { $in: filteredTargetingIds };
+            }
+
+            if (searchName) {
+                matchQuery.targeting = isExactSearchMatch
+                    ? searchName
+                    : { $regex: new RegExp(RegExp.escape(`${searchName}`.trim()), "i") };
+            }
+
+            const effectiveStatus = targetingStatus || status || parsedQuery?.status;
+            if (effectiveStatus) {
+                if (typeof effectiveStatus === "object") {
+                    matchQuery.status = effectiveStatus;
+                } else if (effectiveStatus === "NOT_ARCHIVED") {
+                    matchQuery.status = { $ne: "ARCHIVED" };
+                } else {
+                    matchQuery.status = effectiveStatus;
+                }
+            }
+
+            const targetTypes = targetingType || parsedQuery?.keywordType;
+            if (targetTypes) {
+                if (Array.isArray(targetTypes) && targetTypes.length > 0) {
+                    matchQuery.keywordType = { $in: targetTypes };
+                } else if (typeof targetTypes === "string" || typeof targetTypes === "object") {
+                    matchQuery.keywordType = targetTypes;
+                }
+            }
+
+            if (parsedGridFilter) {
+                Object.assign(matchQuery, parsedGridFilter);
+            }
+        }
+
         const chartPipeline = [
+            { $match: matchQuery },
             {
-                $match: {
-                    configId: resolvedConfigId,
-                    profileId: numericProfileId,
-                    targetId: { $in: targetingIds },
-                    reportDate: { $gte: fromDateValue, $lte: toDateValue }
+                $project: {
+                    reportDate: 1,
+                    impressions: 1,
+                    clicks: 1,
+                    orders: 1,
+                    spend: 1,
+                    sales: 1
                 }
             },
             {
@@ -7421,12 +8227,18 @@ exports.getTargetingChartData = async (req, res) => {
 
         const result = await adTypeTargetingSchema.aggregate(chartPipeline).allowDiskUse(true);
 
-        return res.status(200).send({
+        const totalFiltered = targetingIds ? targetingIds.length : result.length;
+        const responseData = {
             isSuccess: true,
             data: result,
-            filteredTargetingIds: targetingIds,
-            totalFilteredTargetings: targetingIds.length
-        });
+            totalFilteredTargetings: totalFiltered,
+        };
+
+        if (includeTargetingIds && targetingIds) {
+            responseData.filteredTargetingIds = targetingIds;
+        }
+
+        return res.status(200).send(responseData);
 
     } catch (error) {
         write_logs({ message: `[getTargetingChartData Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
@@ -7724,7 +8536,7 @@ exports.importTargetingRule = async (req, res) => {
 
         if (bulkOps.length) {
             await prepareSnapshotBulkUpdates(targetingRuleSchema, bulkOps);
-      await targetingRuleSchema.bulkWrite(bulkOps);
+            await targetingRuleSchema.bulkWrite(bulkOps);
         }
 
         return res.status(200).send({
@@ -7747,6 +8559,7 @@ exports.importTargetingRule = async (req, res) => {
 };
 
 exports.addTarget = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").addMockTargets(req, res);
     try {
         const configId = req?.config?.configId;
         const {
@@ -7800,6 +8613,7 @@ exports.addTarget = async (req, res) => {
 }
 
 exports.getLifeTimeTargetingMatrix = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getLifeTimeTargetingMatrix(req, res);
     const configId = req?.config?.configId;
     const { adTypeCampaignSchema, adTypeTargetingSchema, adTypeProductAdsSchema } = req.models;
 
@@ -8038,6 +8852,7 @@ exports.getLifeTimeTargetingMatrix = async (req, res) => {
 }
 
 exports.getTargetingKeywordDetails = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getTargetingKeywordDetails(req, res);
     const configId = req?.config?.configId;
     const { adTypeCampaignSchema, adTypeProductAdsSchema, adTypeProductSchema } = req.models;
 
@@ -8184,6 +8999,7 @@ exports.getTargetingKeywordDetails = async (req, res) => {
 };
 
 exports.getTargetingByCampaigns = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").getTargetingByCampaigns(req, res);
     try {
         const configId = req.body.configId || req.query.configId || req?.config?.configId || req?.headers?.["x-config-id"];
         const { profileId, campaigns } = req.body;
@@ -8242,6 +9058,7 @@ exports.getTargetingByCampaigns = async (req, res) => {
 };
 
 exports.createKeywords = async (req, res) => {
+    if (req.user?.isMockUser) return require("../services/mockTestingData.service").addMockTargets(req, res);
     try {
         let configId = req?.config?.configId || req.body?.configId;
         const { profileId, campaignId, adGroupId, keywords } = req.body;
@@ -8398,7 +9215,22 @@ exports.createKeywords = async (req, res) => {
 
 exports.getTargetingHistory = async (req, res) => {
     try {
-        const { profileId, campaignId, targetId, adType = "SP", fromDate, toDate } = req.body;
+        const {
+            profileId,
+            campaignId,
+            targetId,
+            targetText: reqTargetText,
+            matchType: reqMatchType,
+            adType = "SP",
+            fromDate,
+            toDate,
+            acosLookbackMode = "7",
+            acosLookbackDays = 7,
+            oldAcosMode,
+            customAcosFromDate,
+            customAcosToDate,
+        } = req.body;
+        const compareBids = oldAcosMode === "bid-to-bid";
 
         if (!targetId && !campaignId) {
             return res.status(400).send({
@@ -8407,39 +9239,145 @@ exports.getTargetingHistory = async (req, res) => {
             });
         }
 
+        const normalizeMatchType = (mt) => {
+            if (!mt) return "";
+            let s = String(mt).trim().toUpperCase();
+            s = s.replace(/^(KEYWORD|AUTOMATIC|TARGETING|PRODUCT TARGET)\s*[-_:]\s*/i, "");
+            if (
+                s === "TARGETING_EXPRESSION_PREDEFINED" ||
+                s === "PREDEFINED" ||
+                s === "KEYWORDS_CLOSE_MATCH" ||
+                s === "KEYWORDS_LOOSE_MATCH" ||
+                s === "PRODUCT_SUBSTITUTES" ||
+                s === "PRODUCT_COMPLEMENTS" ||
+                s === "PRODUCTS_SIMILAR_TO_ADVERTISED_PRODUCTS" ||
+                s === "CLOSE-MATCH" ||
+                s === "LOOSE-MATCH" ||
+                s === "SUBSTITUTES" ||
+                s === "COMPLEMENTS" ||
+                s === "SIMILAR-PRODUCT"
+            ) {
+                return "PREDEFINED";
+            }
+            if (
+                s === "TARGETING_EXPRESSION" ||
+                s === "EXPRESSION" ||
+                s === "GROUP" ||
+                s === "KEYWORDS_RELATED_TO_YOUR_BRAND" ||
+                s === "KEYWORDS_RELATED_TO_YOUR_PRODUCT_CATEGORY" ||
+                s === "KEYWORDS_RELATED_TO_YOUR_LANDING_PAGES"
+            ) {
+                return "GROUP";
+            }
+            return s;
+        };
+
+        const getMatchTypeVariants = (mt) => {
+            if (!mt) return [];
+            const norm = normalizeMatchType(mt);
+            const variants = new Set([String(mt).trim(), norm, norm.toLowerCase()]);
+            if (norm === "EXACT") {
+                ["EXACT", "exact", "Exact", "Keyword - exact", "KEYWORD - EXACT", "keyword - exact", "KEYWORD_EXACT", "keyword_exact", "Product target - Exact"].forEach((v) => variants.add(v));
+            } else if (norm === "PHRASE") {
+                ["PHRASE", "phrase", "Phrase", "Keyword - phrase", "KEYWORD - PHRASE", "keyword - phrase", "KEYWORD_PHRASE", "keyword_phrase"].forEach((v) => variants.add(v));
+            } else if (norm === "BROAD") {
+                ["BROAD", "broad", "Broad", "Keyword - broad", "KEYWORD - BROAD", "keyword - broad", "KEYWORD_BROAD", "keyword_broad"].forEach((v) => variants.add(v));
+            } else if (norm === "PREDEFINED") {
+                [
+                    "PREDEFINED",
+                    "predefined",
+                    "TARGETING_EXPRESSION_PREDEFINED",
+                    "targeting_expression_predefined",
+                    "Targeting Expression - predefined",
+                    "close-match",
+                    "loose-match",
+                    "substitutes",
+                    "complements",
+                    "similar-product",
+                    "Automatic - close-match",
+                    "Automatic - loose-match",
+                    "Automatic - substitutes",
+                    "Automatic - complements",
+                    "Automatic - similar-product",
+                    "KEYWORDS_CLOSE_MATCH",
+                    "KEYWORDS_LOOSE_MATCH",
+                    "PRODUCT_SUBSTITUTES",
+                    "PRODUCT_COMPLEMENTS",
+                    "PRODUCTS_SIMILAR_TO_ADVERTISED_PRODUCTS",
+                ].forEach((v) => variants.add(v));
+            } else if (norm === "GROUP" || norm === "EXPRESSION") {
+                [
+                    "GROUP",
+                    "group",
+                    "Group",
+                    "Keyword - group",
+                    "KEYWORD - GROUP",
+                    "keyword - group",
+                    "EXPRESSION",
+                    "expression",
+                    "TARGETING_EXPRESSION",
+                    "targeting_expression",
+                    "Targeting Expression",
+                    "KEYWORDS_RELATED_TO_YOUR_BRAND",
+                    "KEYWORDS_RELATED_TO_YOUR_PRODUCT_CATEGORY",
+                    "KEYWORDS_RELATED_TO_YOUR_LANDING_PAGES",
+                ].forEach((v) => variants.add(v));
+            }
+            return Array.from(variants);
+        };
+
+        const configId = req.body.configId || req.query?.configId || req?.config?.configId || req?.headers?.["x-config-id"] || req?.headers?.["configid"];
+        const resolvedConfigId = configId && mongoose.Types.ObjectId.isValid(configId) ? new mongoose.Types.ObjectId(String(configId)) : null;
+
+        const numProfileId = profileId ? Number(profileId) : null;
+        const numCampaignId = campaignId ? Number(campaignId) : null;
+        const strCampaignId = campaignId ? String(campaignId) : null;
+
         const cleanTargetId = targetId ? String(targetId).replace(/^[TK]-/, "").trim() : "";
         const possibleTargetIds = targetId
-            ? [
+            ? Array.from(new Set([
                 String(targetId),
                 cleanTargetId,
                 `T-${cleanTargetId}`,
                 `K-${cleanTargetId}`,
-                ...(isNaN(Number(cleanTargetId)) ? [] : [Number(cleanTargetId)]),
-            ].filter(Boolean)
+            ].filter(Boolean)))
             : [];
+        const numTargetId = !isNaN(Number(cleanTargetId)) && cleanTargetId !== "" ? Number(cleanTargetId) : null;
 
         // Determine targeting model based on adType
         let targetModel = targetingSchema;
         if (adType === "SB") targetModel = sbTargetingSchema;
         if (adType === "SD") targetModel = sdTargetingSchema;
 
-        // Get current/latest targeting record
+        // 1. Get current/latest targeting record
         let currentAcos = 0;
-        let targetName = "";
-        let targetMatchType = "";
+        let targetName = reqTargetText ? String(reqTargetText).trim() : "";
+        let targetMatchType = reqMatchType ? String(reqMatchType).trim() : "";
         let targetCampaignName = "";
+        let tRecord = null;
         try {
-            const tRecord = await targetModel
-                .findOne({
-                    ...(possibleTargetIds.length > 0 ? { targetId: { $in: possibleTargetIds } } : {}),
-                    ...(campaignId ? { campaignId: { $in: [Number(campaignId), String(campaignId)].filter(Boolean) } } : {}),
-                })
-                .sort({ reportDate: -1, createdAt: -1 })
-                .lean();
+            const reqMatchVariants = getMatchTypeVariants(reqMatchType);
+            const targetQuery = {
+                ...(possibleTargetIds.length > 0
+                    ? { targetId: { $in: possibleTargetIds } }
+                    : targetName
+                        ? { targeting: targetName }
+                        : {}),
+                ...(reqMatchVariants.length > 0 ? { matchType: { $in: reqMatchVariants } } : {}),
+                ...(campaignId ? { campaignId: { $in: [numCampaignId, strCampaignId].filter(Boolean) } } : {}),
+                ...(numProfileId ? { profileId: numProfileId } : {}),
+                ...(resolvedConfigId ? { configId: resolvedConfigId } : {}),
+            };
+            if (!compareBids || targetId || targetName) {
+                tRecord = await targetModel
+                    .findOne(targetQuery)
+                    .sort({ reportDate: -1 })
+                    .lean();
+            }
 
             if (tRecord) {
-                targetName = tRecord.targeting || tRecord.keywordText || "";
-                targetMatchType = tRecord.matchType || "";
+                targetName = tRecord.targeting || tRecord.keywordText || targetName;
+                targetMatchType = tRecord.matchType || targetMatchType;
                 targetCampaignName = tRecord.campaignName || "";
                 if (tRecord.acos !== undefined && tRecord.acos !== null && !isNaN(Number(tRecord.acos))) {
                     currentAcos = Number(tRecord.acos) || 0;
@@ -8451,52 +9389,212 @@ exports.getTargetingHistory = async (req, res) => {
             // ignore
         }
 
-        // 1. Build filter for targetingHistory (AMS / stream / direct)
-        const historyFilter = {};
-        if (possibleTargetIds.length > 0) {
-            historyFilter.$or = [
-                { targetId: { $in: possibleTargetIds } },
-                { target_id: { $in: possibleTargetIds } },
-            ];
-        }
-        if (campaignId) {
-            const cFilter = [
-                { campaignId: String(campaignId) },
-                { campaignId: Number(campaignId) },
-                { campaign_id: String(campaignId) },
-                { campaign_id: Number(campaignId) },
-            ];
-            if (historyFilter.$or) {
-                historyFilter.$and = [{ $or: historyFilter.$or }, { $or: cFilter }];
-                delete historyFilter.$or;
-            } else {
-                historyFilter.$or = cFilter;
-            }
-        }
-        if (profileId) {
-            const pFilter = [
-                { profileId: Number(profileId) || profileId },
-                { profileId: String(profileId) },
-            ];
-            if (historyFilter.$and) {
-                historyFilter.$and.push({ $or: pFilter });
-            } else if (historyFilter.$or) {
-                historyFilter.$and = [{ $or: historyFilter.$or }, { $or: pFilter }];
-                delete historyFilter.$or;
-            } else {
-                historyFilter.$or = pFilter;
+        const normTargetMatchType = normalizeMatchType(targetMatchType);
+        const normReqMatchType = normalizeMatchType(reqMatchType);
+        const isAutoTargeting =
+            normTargetMatchType === "PREDEFINED" ||
+            normReqMatchType === "PREDEFINED" ||
+            ["close-match", "loose-match", "substitutes", "complements", "similar-product", "(_targeting_auto_)"].includes(String(targetName || reqTargetText || "").toLowerCase()) ||
+            String(tRecord?.targetingType || tRecord?.targeting_type || "").toUpperCase() === "AUTO";
+
+        // For auto campaigns / auto targeting, do NOT filter by match type (only manual campaigns filter by match type)
+        const matchTypeVariants = isAutoTargeting ? [] : getMatchTypeVariants(reqMatchType || targetMatchType);
+        const effectiveNormMatchType = isAutoTargeting ? "" : (normReqMatchType || normTargetMatchType);
+
+        // Find all targetIds in targetModel that belong to targetName with this exact matchType (manual only)
+        if (targetName && matchTypeVariants.length > 0) {
+            try {
+                const siblingDocs = await targetModel.distinct("targetId", {
+                    targeting: targetName,
+                    matchType: { $in: matchTypeVariants },
+                    ...(campaignId ? { campaignId: { $in: [numCampaignId, strCampaignId].filter(Boolean) } } : {}),
+                    ...(numProfileId ? { profileId: numProfileId } : {}),
+                    ...(resolvedConfigId ? { configId: resolvedConfigId } : {}),
+                    ...(compareBids && tRecord?.adGroupId ? { adGroupId: tRecord.adGroupId } : {}),
+                });
+                for (const s of (siblingDocs || [])) {
+                    if (s) {
+                        const cId = String(s).replace(/^[TK]-/, "").trim();
+                        possibleTargetIds.push(String(s), cId, "T-" + cId, "K-" + cId);
+                    }
+                }
+            } catch (err) {
+                // ignore
             }
         }
 
-        const historyDocs = await targetingHistorySchema
-            .find(historyFilter)
-            .sort({ last_updated_date_time: -1, createdAt: -1 })
-            .lean();
+        const possibleTargetIdValues = numTargetId ? [...possibleTargetIds, numTargetId] : possibleTargetIds;
+
+        // 2. Build indexed filters for parallel queries (scoped by targetId AND matchType / targeting type)
+        const historyFilter = {
+            ...(possibleTargetIdValues.length > 0 ? {
+                $or: [
+                    { targetId: { $in: possibleTargetIdValues } },
+                    { target_id: { $in: possibleTargetIdValues } },
+                ]
+            } : {}),
+            ...(campaignId ? { campaignId: { $in: [strCampaignId, numCampaignId].filter(Boolean) } } : {}),
+            ...(numProfileId ? { profileId: { $in: [numProfileId, String(numProfileId)].filter(Boolean) } } : {}),
+            ...(resolvedConfigId ? { configId: resolvedConfigId } : {}),
+        };
+        if (matchTypeVariants.length > 0) {
+            historyFilter.$and = [
+                {
+                    $or: [
+                        { match_type: { $in: matchTypeVariants } },
+                        { matchType: { $in: matchTypeVariants } },
+                        { match_type: { $exists: false } },
+                        { matchType: { $exists: false } },
+                        { match_type: null },
+                        { matchType: null },
+                        { match_type: "" },
+                        { matchType: "" },
+                    ],
+                },
+            ];
+        }
+
+        const changeHistoryFilter = {
+            ...(resolvedConfigId ? { configId: resolvedConfigId } : {}),
+            ...(numProfileId ? { profileId: numProfileId } : {}),
+            ...(numCampaignId ? { changeLevel: numCampaignId } : {}),
+            source: { $ne: "AMAZON_SQS" },
+            updatedFrom: { $ne: "Amazon Stream" },
+        };
+        const orConditions = [];
+        if (possibleTargetIdValues.length > 0) {
+            const matchTypeGuard =
+                matchTypeVariants.length > 0
+                    ? {
+                        $or: [
+                            { matchType: { $in: matchTypeVariants } },
+                            { matchType: { $exists: false } },
+                            { matchType: null },
+                            { matchType: "" },
+                        ],
+                    }
+                    : {};
+            orConditions.push({ targetId: { $in: possibleTargetIdValues }, ...matchTypeGuard });
+            if (numTargetId) {
+                orConditions.push({ changeLevel: numTargetId, ...matchTypeGuard });
+            }
+        }
+        if (targetName) {
+            // Only match by targeting name if targetId matches or is absent AND matchType matches
+            if (matchTypeVariants.length > 0) {
+                orConditions.push({
+                    targeting: targetName,
+                    matchType: { $in: matchTypeVariants },
+                    $or: [
+                        ...(possibleTargetIdValues.length > 0 ? [{ targetId: { $in: possibleTargetIdValues } }] : []),
+                        { targetId: { $exists: false } },
+                        { targetId: null },
+                        { targetId: "" },
+                    ],
+                });
+            } else if (possibleTargetIdValues.length === 0) {
+                orConditions.push({ targeting: targetName });
+            } else {
+                orConditions.push({
+                    targeting: targetName,
+                    $or: [
+                        { targetId: { $in: possibleTargetIdValues } },
+                        { targetId: { $exists: false } },
+                        { targetId: null },
+                        { targetId: "" },
+                    ],
+                });
+            }
+        }
+        if (orConditions.length > 0) {
+            changeHistoryFilter.$or = orConditions;
+        }
+
+        const ruleActionFilter = {
+            amazonEntityId: { $in: possibleTargetIds.map(String) },
+            ...(numProfileId ? { profileId: numProfileId } : {}),
+            ...(resolvedConfigId ? { configId: resolvedConfigId } : {}),
+        };
+
+        const targetDailyFilter = {
+            ...(resolvedConfigId ? { configId: resolvedConfigId } : {}),
+            ...(numProfileId ? { profileId: { $in: [numProfileId, String(numProfileId)].filter(Boolean) } } : {}),
+            ...(campaignId ? { campaignId: { $in: [numCampaignId, strCampaignId].filter(Boolean) } } : {}),
+            ...(possibleTargetIdValues.length > 0
+                ? {
+                    targetId: { $in: possibleTargetIdValues },
+                    ...(matchTypeVariants.length > 0 ? { matchType: { $in: matchTypeVariants } } : {}),
+                }
+                : targetName
+                    ? {
+                        targeting: targetName,
+                        ...(matchTypeVariants.length > 0 ? { matchType: { $in: matchTypeVariants } } : {}),
+                    }
+                    : {}),
+        };
+        // 3. Execute all independent database queries concurrently via Promise.all
+        const [profile, historyDocs, manualChanges, ruleActions, dailyStats] = await Promise.all([
+            getProfile(configId, profileId).catch(() => null),
+            targetingHistorySchema.find(historyFilter).sort({ last_updated_date_time: -1 }).lean().catch(() => []),
+            campaignChangeHistorySchema.find(changeHistoryFilter).sort({ createdAt: -1 }).lean().catch(() => []),
+            ruleActionExecutionSchema.find(ruleActionFilter).sort({ appliedAt: -1, createdAt: -1 }).lean().catch(() => []),
+            targetModel.find(targetDailyFilter, {
+                reportDate: 1, spend: 1, sales: 1,
+                ...(compareBids ? { campaignId: 1, adGroupId: 1, targetId: 1, targeting: 1, matchType: 1 } : {}),
+            }).lean().catch(() => []),
+        ]);
+
+        const userIds = [...new Set((manualChanges || []).map(m => m.userId).filter(Boolean))];
+        const adGroupCollection = AD_TYPE_COLLECTIONS?.[adType]?.["adGroup"] || "ad_groups";
+        const allAdGroupIds = [...new Set([
+            tRecord?.adGroupId,
+            ...(historyDocs || []).map(d => d.adGroupId),
+            ...(manualChanges || []).map(m => m.adGroupId),
+            ...(ruleActions || []).map(r => r.adGroupId),
+        ].filter(Boolean))];
+
+        const [userDocs, adGroupDocs] = await Promise.all([
+            userIds.length
+                ? mongoose.connection.collection("users").find(
+                    { _id: { $in: userIds.map(id => { try { return new mongoose.Types.ObjectId(id); } catch(e) { return id; } }) } },
+                    { projection: { email: 1, name: 1 } }
+                  ).toArray().catch(() => [])
+                : Promise.resolve([]),
+            allAdGroupIds.length
+                ? mongoose.connection.collection(adGroupCollection).find(
+                    {
+                        configId: resolvedConfigId,
+                        adGroupId: { $in: allAdGroupIds.flatMap(id => [id, Number(id), String(id)].filter(x => (x !== undefined && x !== null && !isNaN(x)) || x)) }
+                    },
+                    { projection: { adGroupId: 1, name: 1 } }
+                  ).toArray().catch(() => [])
+                : Promise.resolve([]),
+        ]);
+
+        const userMap = new Map();
+        for (const u of userDocs) {
+            userMap.set(String(u._id), u.email || u.name);
+        }
+
+        const adGroupMap = new Map();
+        for (const ag of adGroupDocs) {
+            adGroupMap.set(String(ag.adGroupId), ag.name);
+        }
 
         const historyList = [];
 
         // Add entries from targetingHistory
-        for (const doc of historyDocs) {
+        for (const doc of (historyDocs || [])) {
+            const docCleanTargetId = (doc.targetId || doc.target_id) ? String(doc.targetId || doc.target_id).replace(/^[TK]-/, "").trim() : "";
+            if (!isAutoTargeting && effectiveNormMatchType) {
+                const docNormMatch = normalizeMatchType(doc.match_type || doc.matchType);
+                if (docNormMatch && docNormMatch !== effectiveNormMatchType) {
+                    continue;
+                }
+            }
+            if (cleanTargetId && docCleanTargetId && !possibleTargetIds.includes(docCleanTargetId) && !possibleTargetIds.includes("K-" + docCleanTargetId) && !possibleTargetIds.includes("T-" + docCleanTargetId)) {
+                continue;
+            }
             const date = doc.last_updated_date_time || doc.creation_date_time || doc.createdAt;
             const itemAcos = doc.acos !== undefined && doc.acos !== null && !isNaN(Number(doc.acos)) && Number(doc.acos) > 0 ? Number(doc.acos) : currentAcos;
             const itemOldAcos = doc.oldAcos !== undefined && doc.oldAcos !== null && !isNaN(Number(doc.oldAcos)) ? Number(doc.oldAcos) : itemAcos;
@@ -8504,32 +9602,49 @@ exports.getTargetingHistory = async (req, res) => {
             const bidVal = doc.bid !== undefined && doc.bid !== null ? Number(doc.bid) : 0;
             const oldBidVal = doc.oldBid !== undefined && doc.oldBid !== null && Number(doc.oldBid) !== bidVal ? Number(doc.oldBid) : null;
 
-            let cSource = "Amazon";
+            let cSource = "Amazon API";
             const srcLower = String(doc.source || "").toLowerCase();
             if (srcLower.includes("dayparting")) cSource = "Dayparting";
             else if (srcLower.includes("rule")) cSource = "Rule";
+            else if (srcLower.includes("recommendation")) cSource = "Recommendation";
             else if (srcLower.includes("manual") || srcLower.includes("portal")) cSource = "Manual";
+            else if (srcLower.includes("amazon") || srcLower.includes("sqs") || srcLower.includes("stream")) cSource = "Amazon API";
 
+            const isPausedOrArchived = doc.state === "PAUSED" || doc.state === "ARCHIVED";
             let act = "Bid Updated";
-            if (doc.state && (doc.state === "PAUSED" || doc.state === "ARCHIVED")) {
+            if (isPausedOrArchived) {
                 act = `Status: ${doc.state.charAt(0) + doc.state.slice(1).toLowerCase()}`;
             } else if (oldBidVal !== null && oldBidVal !== undefined) {
                 act = bidVal > oldBidVal ? "Bid Increased" : bidVal < oldBidVal ? "Bid Decreased" : "Bid Updated";
             }
+            const cType = isPausedOrArchived ? "Update Targeting Status" : (doc.changeType || "Update Targeting Bid");
+            const resolvedAdGroupId = doc.adGroupId || tRecord?.adGroupId;
+            const resolvedAdGroupName = (resolvedAdGroupId && adGroupMap.get(String(resolvedAdGroupId))) || doc.adGroupName || tRecord?.adGroupName || "";
 
             historyList.push({
                 _id: doc._id,
                 lastChangeDate: date,
+                createdAt: date,
                 targeting: doc.targeting || targetName,
                 matchType: doc.match_type || doc.matchType || targetMatchType,
                 targetId: doc.targetId || doc.target_id || cleanTargetId,
+                campaignId: doc.campaignId || campaignId || tRecord?.campaignId,
+                campaignName: targetCampaignName || doc.campaignName || "",
+                changeLevel: doc.campaignId || campaignId || tRecord?.campaignId,
+                adGroupId: resolvedAdGroupId,
+                adGroupName: resolvedAdGroupName || (resolvedAdGroupId ? `Ad Group #${resolvedAdGroupId}` : ""),
                 action: act,
+                changeType: cType,
                 previousValue: oldBidVal !== null && oldBidVal !== undefined ? oldBidVal : "—",
+                oldValue: oldBidVal !== null && oldBidVal !== undefined ? oldBidVal : "—",
                 updatedValue: bidVal !== null && bidVal !== undefined ? bidVal : doc.state || "—",
+                newValue: bidVal !== null && bidVal !== undefined ? bidVal : doc.state || "—",
                 bidAmount: bidVal,
                 oldBid: oldBidVal,
                 changeSource: cSource,
+                triggerSource: cSource,
                 source: doc.source || "Amazon Marketing Stream",
+                updatedBy: doc.updatedBy || "System",
                 acos: itemAcos,
                 oldAcos: itemOldAcos,
                 state: doc.state,
@@ -8537,109 +9652,123 @@ exports.getTargetingHistory = async (req, res) => {
             });
         }
 
-        // 2. Query campaignChangeHistorySchema (Manual Portal edits, Rules, Dayparting)
-        try {
-            const manualChanges = await campaignChangeHistorySchema
-                .find({
-                    $or: [
-                        ...(possibleTargetIds.length > 0
-                            ? [
-                                { changeLevel: { $in: possibleTargetIds } },
-                                { targetId: { $in: possibleTargetIds } },
-                                { targeting: { $in: possibleTargetIds } },
-                            ]
-                            : []),
-                        ...(targetName ? [{ targeting: targetName }] : []),
-                    ],
-                })
-                .sort({ createdAt: -1 })
-                .lean();
-
-            for (const mc of manualChanges) {
-                const oldValNum = Number(String(mc.oldValue).replace(/[^0-9.-]/g, ""));
-                const newValNum = Number(String(mc.newValue).replace(/[^0-9.-]/g, ""));
-                const isOldNum = !isNaN(oldValNum) && mc.oldValue !== "" && mc.oldValue !== null;
-                const isNewNum = !isNaN(newValNum) && mc.newValue !== "" && mc.newValue !== null;
-
-                let cSource = "Manual";
-                const rawSource = String(mc.source || mc.updatedFrom || mc.changeType || "").toLowerCase();
-                if (rawSource.includes("dayparting")) cSource = "Dayparting";
-                else if (rawSource.includes("rule")) cSource = "Rule";
-
-                let act = mc.changeType || "Bid Updated";
-                if (/pause/i.test(String(mc.newValue)) || /status.*pause/i.test(String(mc.changeType))) {
-                    act = "Status: Paused";
-                } else if (/enable/i.test(String(mc.newValue)) || /status.*enable/i.test(String(mc.changeType))) {
-                    act = "Status: Enabled";
-                } else if (isOldNum && isNewNum) {
-                    act = newValNum > oldValNum ? "Bid Increased" : newValNum < oldValNum ? "Bid Decreased" : "Bid Updated";
+        // Add entries from campaignChangeHistory
+        for (const mc of (manualChanges || [])) {
+            const mcCleanTargetId = mc.targetId ? String(mc.targetId).replace(/^[TK]-/, "").trim() : "";
+            if (!isAutoTargeting && effectiveNormMatchType) {
+                const mcNormMatch = normalizeMatchType(mc.matchType);
+                if (mcNormMatch && mcNormMatch !== effectiveNormMatchType) {
+                    continue;
                 }
-
-                historyList.push({
-                    _id: mc._id,
-                    lastChangeDate: mc.createdAt,
-                    targeting: mc.targeting || targetName,
-                    matchType: mc.matchType || targetMatchType,
-                    targetId: mc.targetId || mc.changeLevel || cleanTargetId,
-                    action: act,
-                    previousValue: isOldNum ? oldValNum : (mc.oldValue || "—"),
-                    updatedValue: isNewNum ? newValNum : (mc.newValue || "—"),
-                    oldBid: isOldNum ? oldValNum : null,
-                    bidAmount: isNewNum ? newValNum : 0,
-                    changeSource: cSource,
-                    source: mc.changeType || mc.updatedFrom || mc.source || "Manual (Platform)",
-                    acos: currentAcos,
-                    oldAcos: currentAcos,
-                });
+                if (!mcNormMatch && !mcCleanTargetId) {
+                    continue;
+                }
             }
-        } catch (e) {
-            // ignore
+            if (cleanTargetId && mcCleanTargetId && !possibleTargetIds.includes(mcCleanTargetId) && !possibleTargetIds.includes("K-" + mcCleanTargetId) && !possibleTargetIds.includes("T-" + mcCleanTargetId)) {
+                continue;
+            }
+            const oldValNum = Number(String(mc.oldValue).replace(/[^0-9.-]/g, ""));
+            const newValNum = Number(String(mc.newValue).replace(/[^0-9.-]/g, ""));
+            const isOldNum = !isNaN(oldValNum) && mc.oldValue !== "" && mc.oldValue !== null;
+            const isNewNum = !isNaN(newValNum) && mc.newValue !== "" && mc.newValue !== null;
+
+            let cSource = "Manual";
+            const rawSource = String(mc.source || mc.updatedFrom || mc.changeType || "").toLowerCase();
+            if (rawSource.includes("dayparting")) cSource = "Dayparting";
+            else if (rawSource.includes("recommendation")) cSource = "Recommendation";
+            else if (rawSource.includes("rule") || /cron/i.test(rawSource)) cSource = "Rule";
+            else if (rawSource.includes("amazon") || rawSource.includes("sqs") || rawSource.includes("stream")) cSource = "Amazon API";
+            else if (rawSource.includes("manual")) cSource = "Manual";
+            else if (/^update (targeting bid|target bid|camapign budget|campaign budget|placement bid|targeting status|target status)/i.test(String(mc.changeType || ""))) cSource = "Recommendation";
+
+            let act = mc.changeType || "Bid Updated";
+            if (/pause/i.test(String(mc.newValue)) || /status.*pause/i.test(String(mc.changeType))) {
+                act = "Status: Paused";
+            } else if (/enable/i.test(String(mc.newValue)) || /status.*enable/i.test(String(mc.changeType))) {
+                act = "Status: Enabled";
+            } else if (isOldNum && isNewNum) {
+                act = newValNum > oldValNum ? "Bid Increased" : newValNum < oldValNum ? "Bid Decreased" : "Bid Updated";
+            }
+
+            const userEmail = mc.userId && userMap.get(String(mc.userId)) ? userMap.get(String(mc.userId)) : mc.updatedBy || (cSource === "Amazon API" ? "System" : cSource === "Rule" || cSource === "Dayparting" ? cSource : "System");
+            const resolvedMcAdGroupId = mc.adGroupId || tRecord?.adGroupId;
+            const resolvedMcAdGroupName = (resolvedMcAdGroupId && adGroupMap.get(String(resolvedMcAdGroupId))) || mc.adGroupDetails?.name || mc.adGroupName || tRecord?.adGroupName || "";
+
+            historyList.push({
+                _id: mc._id,
+                lastChangeDate: mc.createdAt,
+                createdAt: mc.createdAt,
+                targeting: mc.targeting || targetName,
+                matchType: mc.matchType || targetMatchType,
+                targetId: mc.targetId || mc.changeLevel || cleanTargetId,
+                campaignId: campaignId || tRecord?.campaignId || mc.changeLevel,
+                campaignName: targetCampaignName || mc.campaignDetails?.name || "",
+                changeLevel: campaignId || tRecord?.campaignId || mc.changeLevel,
+                adGroupId: resolvedMcAdGroupId,
+                adGroupName: resolvedMcAdGroupName || (resolvedMcAdGroupId ? `Ad Group #${resolvedMcAdGroupId}` : ""),
+                action: act,
+                changeType: mc.changeType || "Update Targeting Bid",
+                previousValue: isOldNum ? oldValNum : (mc.oldValue || "—"),
+                oldValue: isOldNum ? oldValNum : (mc.oldValue || "—"),
+                updatedValue: isNewNum ? newValNum : (mc.newValue || "—"),
+                newValue: isNewNum ? newValNum : (mc.newValue || "—"),
+                oldBid: isOldNum ? oldValNum : null,
+                bidAmount: isNewNum ? newValNum : 0,
+                changeSource: cSource,
+                triggerSource: cSource,
+                source: mc.changeType || mc.updatedFrom || mc.source || "Manual (Platform)",
+                updatedBy: userEmail,
+                acos: currentAcos,
+                oldAcos: currentAcos,
+            });
         }
 
-        // 3. Query ruleActionExecutionSchema (Automated Rule and Dayparting Actions)
-        try {
-            const ruleActions = await ruleActionExecutionSchema
-                .find({
-                    amazonEntityId: { $in: possibleTargetIds.map(String) },
-                    ...(profileId ? { profileId: Number(profileId) || profileId } : {}),
-                })
-                .sort({ appliedAt: -1, createdAt: -1 })
-                .lean();
+        // Add entries from ruleActions
+        for (const ra of (ruleActions || [])) {
+            const cSource = ra.ruleFamily === "dayparting-rules" ? "Dayparting" : "Rule";
+            const oldNum = Number(ra.previousValue);
+            const newNum = Number(ra.desiredValue);
+            const isOldNum = !isNaN(oldNum) && ra.previousValue !== null;
+            const isNewNum = !isNaN(newNum) && ra.desiredValue !== null;
 
-            for (const ra of ruleActions) {
-                const cSource = ra.ruleFamily === "dayparting-rules" ? "Dayparting" : "Rule";
-                const oldNum = Number(ra.previousValue);
-                const newNum = Number(ra.desiredValue);
-                const isOldNum = !isNaN(oldNum) && ra.previousValue !== null;
-                const isNewNum = !isNaN(newNum) && ra.desiredValue !== null;
-
-                let act = "Bid Updated";
-                if (ra.actionType === "STATUS_PAUSE") act = "Status: Paused";
-                else if (ra.actionType === "STATUS_ENABLE") act = "Status: Enabled";
-                else if (isOldNum && isNewNum) {
-                    act = newNum > oldNum ? "Bid Increased" : newNum < oldNum ? "Bid Decreased" : "Bid Updated";
-                }
-
-                historyList.push({
-                    _id: ra._id,
-                    lastChangeDate: ra.appliedAt || ra.startedAt || ra.createdAt,
-                    targeting: targetName,
-                    matchType: targetMatchType,
-                    targetId: ra.amazonEntityId || cleanTargetId,
-                    action: act,
-                    previousValue: isOldNum ? oldNum : (ra.previousValue || "—"),
-                    updatedValue: isNewNum ? newNum : (ra.desiredValue || "—"),
-                    oldBid: isOldNum ? oldNum : null,
-                    bidAmount: isNewNum ? newNum : 0,
-                    changeSource: cSource,
-                    source: ra.ruleFamily === "dayparting-rules" ? "Dayparting Strategy" : "Targeting Rule Execution",
-                    acos: currentAcos,
-                    oldAcos: currentAcos,
-                    state: ra.state,
-                });
+            let act = "Bid Updated";
+            if (ra.actionType === "STATUS_PAUSE") act = "Status: Paused";
+            else if (ra.actionType === "STATUS_ENABLE") act = "Status: Enabled";
+            else if (isOldNum && isNewNum) {
+                act = newNum > oldNum ? "Bid Increased" : newNum < oldNum ? "Bid Decreased" : "Bid Updated";
             }
-        } catch (e) {
-            // ignore
+
+            const resolvedRaAdGroupId = ra.adGroupId || (String(ra.amazonEntityId) === String(tRecord?.targetId) ? tRecord?.adGroupId : null);
+            const resolvedRaAdGroupName = (resolvedRaAdGroupId && adGroupMap.get(String(resolvedRaAdGroupId))) || tRecord?.adGroupName || "";
+
+            historyList.push({
+                _id: ra._id,
+                lastChangeDate: ra.appliedAt || ra.startedAt || ra.createdAt,
+                createdAt: ra.appliedAt || ra.startedAt || ra.createdAt,
+                targeting: targetName,
+                matchType: targetMatchType,
+                targetId: ra.amazonEntityId || cleanTargetId,
+                campaignId: ra.campaignId || campaignId || tRecord?.campaignId,
+                campaignName: targetCampaignName || "",
+                changeLevel: ra.campaignId || campaignId || tRecord?.campaignId,
+                adGroupId: resolvedRaAdGroupId,
+                adGroupName: resolvedRaAdGroupName || (resolvedRaAdGroupId ? `Ad Group #${resolvedRaAdGroupId}` : ""),
+                action: act,
+                changeType: ra.ruleFamily === "dayparting-rules" ? "Dayparting Bid Adjustment" : "Targeting Rule Execution",
+                previousValue: isOldNum ? oldNum : (ra.previousValue || "—"),
+                oldValue: isOldNum ? oldNum : (ra.previousValue || "—"),
+                updatedValue: isNewNum ? newNum : (ra.desiredValue || "—"),
+                newValue: isNewNum ? newNum : (ra.desiredValue || "—"),
+                oldBid: isOldNum ? oldNum : null,
+                bidAmount: isNewNum ? newNum : 0,
+                changeSource: cSource,
+                triggerSource: cSource,
+                source: ra.ruleFamily === "dayparting-rules" ? "Dayparting Strategy" : "Targeting Rule Execution",
+                updatedBy: ra.ruleFamily === "dayparting-rules" ? "Dayparting" : "Rule Engine",
+                acos: currentAcos,
+                oldAcos: currentAcos,
+                state: ra.state,
+            });
         }
 
         // Sort chronologically ascending to compute transitions and calculate metrics
@@ -8647,8 +9776,6 @@ exports.getTargetingHistory = async (req, res) => {
             (a, b) => new Date(a.lastChangeDate).getTime() - new Date(b.lastChangeDate).getTime()
         );
 
-        const configId = req?.config?.configId;
-        const profile = await getProfile(configId, profileId);
         const timezone = profile?.timezone || "UTC";
         const todayStr = moment().tz(timezone).format("YYYY-MM-DD");
         const globalFromDate = fromDate ? moment(fromDate).format("YYYY-MM-DD") : todayStr;
@@ -8657,14 +9784,27 @@ exports.getTargetingHistory = async (req, res) => {
         // Filter consecutive redundant identical bids and reconcile transitions
         const filteredTransitions = [];
         let lastBid = null;
+        const lastBidByTarget = new Map();
 
         for (let i = 0; i < historyList.length; i++) {
             const item = historyList[i];
+            const identity = compareBids ? JSON.stringify([
+                String(item.campaignId || ""),
+                String(item.targetId || "").replace(/^[TK]-/i, "") ||
+                [String(item.adGroupId || ""), item.targeting, normalizeMatchType(item.matchType)],
+            ]) : null;
+            if (compareBids) lastBid = lastBidByTarget.get(identity) ?? null;
             const currentBid = typeof item.bidAmount === "number" ? item.bidAmount : null;
 
-            if (currentBid !== null && currentBid > 0) {
+            if (currentBid !== null && currentBid > 0 && (!compareBids || (item.isRecordedBid !== false && !/^Status:/i.test(item.action)))) {
                 if (lastBid !== null && currentBid === lastBid && item.changeSource === "Amazon") {
                     // Skip redundant Amazon Stream heartbeat snapshots with exact same bid
+                    continue;
+                }
+                if ((item.oldBid === null || item.previousValue === "—") && lastBid === null && item.changeSource === "Amazon" && !/^Status:/i.test(item.action)) {
+                    // Initial baseline snapshot from Amazon Stream (not an actual bid change)
+                    lastBid = currentBid;
+                    if (compareBids) lastBidByTarget.set(identity, lastBid);
                     continue;
                 }
                 if (item.oldBid === null || item.previousValue === "—") {
@@ -8675,6 +9815,7 @@ exports.getTargetingHistory = async (req, res) => {
                     item.action = currentBid > item.oldBid ? "Bid Increased" : currentBid < item.oldBid ? "Bid Decreased" : "Bid Updated";
                 }
                 lastBid = currentBid;
+                if (compareBids) lastBidByTarget.set(identity, lastBid);
             }
 
             filteredTransitions.push(item);
@@ -8682,18 +9823,40 @@ exports.getTargetingHistory = async (req, res) => {
 
         const finalItems = filteredTransitions.length > 0 ? filteredTransitions : historyList;
 
+        const lookbackNum = Number(acosLookbackDays) > 0 ? Number(acosLookbackDays) : 7;
+        const isCustomRange = acosLookbackMode === "custom_range" && customAcosFromDate && customAcosToDate;
+
+        // Deduplicate dailyStats by reportDate so synthetic R- and T- rows on the same day are not double-counted
+        const dailyStatsMap = new Map();
+        for (const stat of (dailyStats || [])) {
+            if (!stat?.reportDate) continue;
+            const prev = dailyStatsMap.get(stat.reportDate);
+            const spendVal = Number(stat.spend) || 0;
+            const salesVal = Number(stat.sales) || 0;
+            if (!prev) {
+                dailyStatsMap.set(stat.reportDate, { reportDate: stat.reportDate, spend: spendVal, sales: salesVal });
+            } else {
+                prev.spend = Math.max(prev.spend, spendVal);
+                prev.sales = Math.max(prev.sales, salesVal);
+            }
+        }
+        const normalizedDailyStats = Array.from(dailyStatsMap.values());
+
         // Calculate date-wise ACOS: spend / sales * 100 for each interval
         for (let i = 0; i < finalItems.length; i++) {
             const item = finalItems[i];
             let startDate = null;
             let endDate = null;
 
-            if (i > 0 && finalItems[i - 1]?.lastChangeDate) {
-                startDate = moment(finalItems[i - 1].lastChangeDate).format("YYYY-MM-DD");
-                endDate = moment(item.lastChangeDate).format("YYYY-MM-DD");
+            if (isCustomRange) {
+                startDate = moment(customAcosFromDate).format("YYYY-MM-DD");
+                endDate = moment(customAcosToDate).format("YYYY-MM-DD");
             } else {
-                startDate = globalFromDate;
-                endDate = globalToDate;
+                const changeDateStr = item.lastChangeDate
+                    ? moment(item.lastChangeDate).tz(timezone).format("YYYY-MM-DD")
+                    : todayStr;
+                endDate = changeDateStr;
+                startDate = moment(changeDateStr).subtract(lookbackNum, "days").format("YYYY-MM-DD");
             }
 
             if (moment(startDate).isAfter(moment(endDate))) {
@@ -8702,38 +9865,25 @@ exports.getTargetingHistory = async (req, res) => {
                 endDate = temp;
             }
 
-            try {
-                const stats = await targetModel.aggregate([
-                    {
-                        $match: {
-                            targetId: { $in: possibleTargetIds },
-                            ...(campaignId ? { campaignId: { $in: [Number(campaignId), String(campaignId)].filter(Boolean) } } : {}),
-                            reportDate: { $gte: startDate, $lte: endDate },
-                        },
-                    },
-                    {
-                        $group: {
-                            _id: null,
-                            totalSpend: { $sum: "$spend" },
-                            totalSales: { $sum: "$sales" },
-                        },
-                    },
-                ]);
+            let totalSpend = 0;
+            let totalSales = 0;
 
-                const totalSpend = Number(stats[0]?.totalSpend) || 0;
-                const totalSales = Number(stats[0]?.totalSales) || 0;
-                const calculatedAcos = totalSales > 0 ? Number(((totalSpend / totalSales) * 100).toFixed(2)) : 0;
-
-                item.oldAcos = calculatedAcos;
-                item.acos = calculatedAcos;
-                item.spend = Number(totalSpend.toFixed(2));
-                item.sales = Number(totalSales.toFixed(2));
-                item.dateRange = { startDate, endDate };
-            } catch (calcErr) {
-                item.oldAcos = item.oldAcos || 0;
-                item.acos = item.acos || 0;
-                item.dateRange = { startDate, endDate };
+            if (dailyStats && dailyStats.length > 0) {
+                for (const stat of normalizedDailyStats) {
+                    if (stat.reportDate && stat.reportDate >= startDate && stat.reportDate <= endDate) {
+                        totalSpend += Number(stat.spend) || 0;
+                        totalSales += Number(stat.sales) || 0;
+                    }
+                }
             }
+
+            const calculatedAcos = totalSales > 0 ? Number(((totalSpend / totalSales) * 100).toFixed(2)) : 0;
+            item.oldAcos = calculatedAcos;
+            item.acos = calculatedAcos;
+            item.spend = Number(totalSpend.toFixed(2));
+            item.sales = Number(totalSales.toFixed(2));
+            item.acosDateRange = { startDate, endDate };
+            item.dateRange = { startDate, endDate };
         }
 
         // Sort newest to oldest for presentation
@@ -8748,7 +9898,17 @@ exports.getTargetingHistory = async (req, res) => {
             const dateKey = moment(item.lastChangeDate).isValid()
                 ? moment(item.lastChangeDate).format("YYYY-MM-DD HH:mm")
                 : String(item.lastChangeDate);
-            const key = `${dateKey}_${item.updatedValue}_${item.action}`;
+            const normalizedId = compareBids ? String(item.targetId || "").replace(/^[TK]-/i, "") : "";
+            const resolvedId = String(tRecord?.targetId || "").replace(/^[TK]-/i, "");
+            const adGroupId = item.adGroupId || (normalizedId && normalizedId === resolvedId ? tRecord?.adGroupId : "");
+            if (compareBids && adGroupId) item.adGroupId = adGroupId;
+            const key = compareBids
+                ? JSON.stringify([
+                    dateKey, String(item.campaignId || ""), String(adGroupId || ""),
+                    normalizedId || [item.targeting, normalizeMatchType(item.matchType)],
+                    item.previousValue, item.updatedValue, item.action,
+                ])
+                : `${dateKey}_${item.updatedValue}_${item.action}`;
             if (!seen.has(key)) {
                 seen.add(key);
                 if (item.oldBid !== null && item.oldBid !== undefined && Number(item.oldBid) === Number(item.bidAmount)) {
@@ -8758,10 +9918,14 @@ exports.getTargetingHistory = async (req, res) => {
             }
         }
 
+        if (compareBids) applyBidHistoryAcos(uniqueHistory, uniqueHistory, { target: dailyStats }, timezone);
+
         return res.status(200).send({
             isSuccess: true,
             message: "Targeting history fetched successfully",
             data: uniqueHistory,
+            dailyStats: normalizedDailyStats,
+            timezone,
             targetInfo: {
                 targeting: targetName,
                 matchType: targetMatchType,
@@ -8782,3 +9946,226 @@ exports.getTargetingHistory = async (req, res) => {
     }
 };
 
+/**
+ * Reconciles and heals synthetic R- targeting records with their genuine Amazon T- IDs.
+ * Uses batch index queries and MongoDB bulkWrite to handle large datasets efficiently.
+ */
+async function reconcileTargetingRRecordsForClauses({ configId, profileId, targetingClauses }) {
+    if (!targetingClauses || !targetingClauses.length) return;
+
+    try {
+        const campaignIds = [...new Set(targetingClauses.map(c => c.campaignId))];
+        const adGroupIds = [...new Set(targetingClauses.map(c => c.adGroupId))];
+        const expressions = [...new Set(targetingClauses.map(c => c.targeting))];
+        const rDocs = await targetingSchema.find({
+            configId,
+            profileId,
+            campaignId: { $in: campaignIds },
+            adGroupId: { $in: adGroupIds },
+            targeting: { $in: expressions },
+            targetId: { $regex: /^R-/ },
+        }).lean();
+
+        if (!rDocs.length) return;
+
+        const clauseMap = new Map();
+        for (const c of targetingClauses) {
+            clauseMap.set(`${c.campaignId}:${c.adGroupId}:${c.targeting}`, c);
+        }
+
+        const matches = [];
+        for (const rDoc of rDocs) {
+            const clause = clauseMap.get(`${rDoc.campaignId}:${rDoc.adGroupId}:${rDoc.targeting}`);
+            if (clause?.targetId) matches.push({ rDoc, clause });
+        }
+        if (!matches.length) return;
+
+        const candidateTargetIds = [...new Set(matches.map(({ clause }) => clause.targetId))];
+        const candidateCampaignIds = [...new Set(matches.map(({ rDoc }) => rDoc.campaignId))];
+        const candidateAdGroupIds = [...new Set(matches.map(({ rDoc }) => rDoc.adGroupId))];
+        const rDates = [...new Set(matches.map(({ rDoc }) => rDoc.reportDate))];
+
+        // Batch fetch all candidate T- documents in a single indexed query
+        const existingTDocs = await targetingSchema.find({
+            configId,
+            profileId,
+            campaignId: { $in: candidateCampaignIds },
+            adGroupId: { $in: candidateAdGroupIds },
+            targetId: { $in: candidateTargetIds },
+            reportDate: { $in: rDates },
+        }).lean();
+
+        const tDocMap = new Map();
+        for (const t of existingTDocs) {
+            tDocMap.set(`${t.campaignId}:${t.adGroupId}:${t.targetId}:${t.reportDate}`, t);
+        }
+
+        const bulkOps = [];
+        let healedCount = 0;
+        let mergedCount = 0;
+
+        for (const { rDoc, clause } of matches) {
+            const realTargetId = clause.targetId;
+            const tKey = `${rDoc.campaignId}:${rDoc.adGroupId}:${realTargetId}:${rDoc.reportDate}`;
+            const existingTDoc = tDocMap.get(tKey);
+
+            if (existingTDoc) {
+                const merged = await mergeTargetingRecords({
+                    model: targetingSchema,
+                    existing: existingTDoc,
+                    temporary: rDoc,
+                    metadata: clause,
+                });
+                if (merged) mergedCount++;
+            } else {
+                bulkOps.push({
+                    updateOne: {
+                        filter: { _id: rDoc._id },
+                        update: {
+                            $set: {
+                                targetId: realTargetId,
+                                status: clause.status || rDoc.status,
+                                keywordBid: clause.keywordBid ?? rDoc.keywordBid,
+                                matchType: clause.matchType || rDoc.matchType,
+                                keywordType: clause.keywordType || rDoc.keywordType,
+                            }
+                        }
+                    }
+                });
+                healedCount++;
+            }
+        }
+
+        if (bulkOps.length) {
+            await targetingSchema.bulkWrite(bulkOps, { ordered: false });
+        }
+
+        if (healedCount > 0 || mergedCount > 0) {
+            cron_logs({
+                message: `[reconcileTargetingRRecords] Reconciled ${healedCount} R- docs to real T- IDs, merged and removed ${mergedCount} duplicate R- docs via bulk operations.`,
+                log_type: "info"
+            });
+        }
+    } catch (err) {
+        cron_logs({
+            message: `[reconcileTargetingRRecords] Profile ${profileId}: ${err.message}`,
+            log_type: "warn"
+        });
+    }
+}
+
+/**
+ * Reconciles all synthetic R- records for a given profile against known T- targets in MongoDB.
+ * Optimized with campaign/adGroup batching and bulkWrite.
+ */
+exports.reconcileAllProfileTargetingRRecords = async ({ configId, profileId }) => {
+    try {
+        const resolvedConfig = configId && mongoose.Types.ObjectId.isValid(configId)
+            ? new mongoose.Types.ObjectId(String(configId))
+            : configId;
+        const numProfileId = Number(profileId) || profileId;
+
+        const rDocs = await targetingSchema.find({
+            ...(resolvedConfig && { configId: resolvedConfig }),
+            profileId: numProfileId,
+            targetId: { $regex: /^R-/ },
+        }).lean();
+
+        if (!rDocs.length) return { success: true, healedCount: 0, mergedCount: 0 };
+
+        const campaignIds = [...new Set(rDocs.map(r => r.campaignId))];
+        const adGroupIds = [...new Set(rDocs.map(r => r.adGroupId))];
+        const rDates = [...new Set(rDocs.map(r => r.reportDate))];
+
+        // Preload genuine T- targets specifically for the affected campaigns and ad groups
+        const tDocs = await targetingSchema.find({
+            ...(resolvedConfig && { configId: resolvedConfig }),
+            profileId: numProfileId,
+            campaignId: { $in: campaignIds },
+            adGroupId: { $in: adGroupIds },
+            targetId: { $regex: /^T-/ },
+        }).select("campaignId adGroupId targeting targetId status keywordBid matchType keywordType").lean();
+
+        const targetMap = new Map();
+        for (const t of tDocs) {
+            if (t.campaignId && t.adGroupId && t.targeting && t.targetId) {
+                const key = `${t.campaignId}:${t.adGroupId}:${t.targeting}`;
+                if (!targetMap.has(key)) {
+                    targetMap.set(key, t);
+                }
+            }
+        }
+
+        const candidateTargetIds = [...new Set([...targetMap.values()].map(t => t.targetId))];
+
+        const existingTDocs = await targetingSchema.find({
+            ...(resolvedConfig && { configId: resolvedConfig }),
+            profileId: numProfileId,
+            campaignId: { $in: campaignIds },
+            targetId: { $in: candidateTargetIds },
+            reportDate: { $in: rDates },
+        }).lean();
+
+        const tDocMap = new Map();
+        for (const t of existingTDocs) {
+            tDocMap.set(`${t.campaignId}:${t.adGroupId}:${t.targetId}:${t.reportDate}`, t);
+        }
+
+        const bulkOps = [];
+        let healedCount = 0;
+        let mergedCount = 0;
+
+        for (const rDoc of rDocs) {
+            const key = `${rDoc.campaignId}:${rDoc.adGroupId}:${rDoc.targeting}`;
+            const genuineTarget = targetMap.get(key);
+            if (!genuineTarget || !genuineTarget.targetId) continue;
+
+            const realTargetId = genuineTarget.targetId;
+            const tKey = `${rDoc.campaignId}:${rDoc.adGroupId}:${realTargetId}:${rDoc.reportDate}`;
+            const existingTDoc = tDocMap.get(tKey);
+
+            if (existingTDoc) {
+                const merged = await mergeTargetingRecords({
+                    model: targetingSchema,
+                    existing: existingTDoc,
+                    temporary: rDoc,
+                    metadata: genuineTarget,
+                });
+                if (merged) mergedCount++;
+            } else {
+                bulkOps.push({
+                    updateOne: {
+                        filter: { _id: rDoc._id },
+                        update: {
+                            $set: {
+                                targetId: realTargetId,
+                                status: genuineTarget.status || rDoc.status,
+                                keywordBid: genuineTarget.keywordBid ?? rDoc.keywordBid,
+                                matchType: genuineTarget.matchType || rDoc.matchType,
+                                keywordType: genuineTarget.keywordType || rDoc.keywordType,
+                            }
+                        }
+                    }
+                });
+                healedCount++;
+            }
+        }
+
+        if (bulkOps.length) {
+            await targetingSchema.bulkWrite(bulkOps, { ordered: false });
+        }
+
+        cron_logs({
+            message: `[reconcileAllProfileTargetingRRecords] Profile ${numProfileId}: Reconciled ${healedCount} R- docs, merged ${mergedCount} duplicate R- docs via bulk operations.`,
+            log_type: "info"
+        });
+
+        return { success: true, healedCount, mergedCount };
+    } catch (err) {
+        cron_logs({
+            message: `[reconcileAllProfileTargetingRRecords] Error: ${err.message}`,
+            log_type: "error"
+        });
+        return { success: false, error: err.message };
+    }
+};

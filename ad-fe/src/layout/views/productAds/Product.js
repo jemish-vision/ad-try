@@ -6,6 +6,8 @@ import AgTable from "../../../common/grid/AgTable";
 import { ShadcnDateRangePicker as DateRangePicker } from "../../../components/ui/date-range-picker";
 import { predefinedRanges } from "../../../common/helper/calendarValues/calendarValues";
 import { ProfileContext } from "../../../helper/usecontext/useContext";
+import { AdTypeScopeNote, AdTypeBadge } from "../../../helper/filter/AdTypeScopeNote";
+import { isShowingAllAdTypes } from "../../../helper/filter/adTypeAll";
 import { ApiProductListing } from "../../../api-wrapper/product/ApiProduct";
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "../../../components/ui/select";
 
@@ -62,6 +64,11 @@ function Product() {
   const [date, setDate] = useState([]);
   const [editData, setEditData] = useState();
   let { profileId, selectedAdType, selectedDate, setSelectedDate } = useContext(ProfileContext);
+  // Combined view active? Product ads span all three ad types (SP+SB+SD).
+  const showAllTypes = isShowingAllAdTypes(
+    typeof window !== "undefined" ? window.location.pathname : "",
+    selectedAdType
+  );
   const dispatch = useDispatch();
   const location = useLocation();
   const [status, setStatus] = useState("ENABLED");
@@ -104,7 +111,7 @@ function Product() {
 
   // ── Column visibility / ordering helper ──────────────────────────────────
   const checkOrderColumns = (title) => {
-    const matched = visibleColumns?.find((col) => col?.title === title);
+    const matched = visibleColumns?.find((col) => col?.title === title || (title === "Purchases" && col?.title === "Orders"));
     return {
       width: matched?.width ?? 200,
       hide: Boolean(visibleColumns?.length && !matched),
@@ -188,6 +195,108 @@ function Product() {
           </div>
         );
       },
+    },
+
+    // ── Ad Type (only under the combined "All" view) ─────────────────────
+    ...(showAllTypes ? [{
+      headerName: t("Type"),
+      field: "adType",
+      title: "Type",
+      maxWidth: 90,
+      sortable: true,
+      resizable: true,
+      suppressMovable: true,
+      exportFormatter: (val) => String(val || "").toUpperCase(),
+      cellStyle: { display: "flex", alignItems: "center", justifyContent: "center" },
+      cellRenderer: (params) => {
+        const row = params.data;
+        if (!row || row?.isTotalRow) return null;
+        return <AdTypeBadge type={params.value} />;
+      },
+    }] : []),
+
+    // ── Best Seller Rank ─────────────────────────────────────────────────
+    {
+      headerName: t("Best Seller Rank"),
+      field: "classificationRank",
+      title: "Best Seller Rank",
+      exportFormatter: (val, row) => {
+        const classList =
+          Array.isArray(row?.classificationRanks) && row.classificationRanks.length
+            ? row.classificationRanks
+            : row?.classificationRank
+              ? [{ rank: row.classificationRank, title: row.classificationTitle, link: row.classificationLink }]
+              : [];
+        const groupList =
+          Array.isArray(row?.displayGroupRanksList) && row.displayGroupRanksList.length
+            ? row.displayGroupRanksList
+            : row?.displayGroupRank
+              ? [{ rank: row.displayGroupRank, title: row.displayGroupTitle, link: row.displayGroupLink }]
+              : [];
+        const parts = [...classList, ...groupList]
+          .filter((item) => item?.rank)
+          .map(
+            (item) =>
+              `#${item.rank}${item.title ? ` in ${item.title}` : ""}${item.link ? ` (${item.link})` : ""}`
+          );
+        return parts.length ? parts.join(" | ") : "—";
+      },
+      ...(checkOrderColumns("Best Seller Rank")),
+      minWidth: 260,
+      sortable: true,
+      resizable: true,
+      wrapText: true,
+      autoHeight: true,
+      cellRenderer: (params) => {
+        const row = params.data;
+        if (!row || row?.isTotalRow) return null;
+
+        const classList =
+          Array.isArray(row.classificationRanks) && row.classificationRanks.length
+            ? row.classificationRanks.filter((item) => item?.rank)
+            : row.classificationRank
+              ? [{ rank: row.classificationRank, title: row.classificationTitle, link: row.classificationLink }]
+              : [];
+
+        const groupList =
+          Array.isArray(row.displayGroupRanksList) && row.displayGroupRanksList.length
+            ? row.displayGroupRanksList.filter((item) => item?.rank)
+            : row.displayGroupRank
+              ? [{ rank: row.displayGroupRank, title: row.displayGroupTitle, link: row.displayGroupLink }]
+              : [];
+
+        const allRanks = [...classList, ...groupList];
+        if (!allRanks.length) return <span>—</span>;
+
+        return (
+          <div className="flex flex-col gap-1 my-1.5" style={{ lineHeight: "1.35" }}>
+            {allRanks.map((item, idx) => (
+              <div key={`${item.rank}-${item.title || idx}`} className="flex flex-wrap items-center gap-1 text-xs">
+                <span className="font-semibold">
+                  #{CurrencyFormat(item.rank)}
+                </span>
+                {item.title && (
+                  <span className="text-gray-500">in {item.title}</span>
+                )}
+                {item.link && (
+                  <a
+                    href={item.link}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    className="text-blue-600 dark:text-blue-400 underline font-medium ml-1"
+                    title={`View Best Sellers in ${item.title || "this category"} on Amazon`}
+                  >
+                    View Rank ↗
+                  </a>
+                )}
+              </div>
+            ))}
+          </div>
+        );
+      },
+      headerComponent: AgCustomHeader,
+      headerComponentParams: { ...sharedFilterParams, field: "classificationRank", hasFilter: true },
     },
 
     // ── Sales ────────────────────────────────────────────────────────────
@@ -313,10 +422,10 @@ function Product() {
 
     // ── Orders ────────────────────────────────────────────────────────────
     {
-      headerName: t("Orders"),
+      headerName: t("Purchases"),
       field: "orders",
-      title: "Orders",
-      ...(checkOrderColumns("Orders")),
+      title: "Purchases",
+      ...(checkOrderColumns("Purchases")),
       sortable: true,
       resizable: true,
       cellRenderer: (params) => <>{CurrencyFormat(params.value ?? 0)}</>,
@@ -360,8 +469,15 @@ function Product() {
       const response = await ApiListGetColumns(body);
 
       if (response?.isSuccess && response?.data && response?.data?.columns?.length) {
+        const savedCols = response.data.columns;
         const visible = (columns ?? [])
-          .map(c => ({ ...c, ...response?.data?.columns.find(col => col.title === c.title) }))
+          .map(c => {
+            const matched = savedCols.find(col => col.title === c.title);
+            if (!matched && c.title === "Best Seller Rank") {
+              return { ...c, isDisplay: true };
+            }
+            return { ...c, ...matched };
+          })
           .filter(c => c?.isDisplay || !c?.title)
           .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
           .filter(Boolean);
@@ -446,6 +562,7 @@ function Product() {
 
   const [loading, setLoading] = useState(true);
   const lastFetchParamsRef = useRef("");
+  const fetchIdRef = useRef(0);
 
   const ApiListing = (argOverride = {}) => {
     if (profileId?.value && selectedAdType && date.length !== 0) {
@@ -468,16 +585,21 @@ function Product() {
         ...argOverride,
       };
 
-      const requestSignature = JSON.stringify(data);
+      // adType travels as a header, not in the body — include it in the dedup
+      // signature so switching SP/SB/SD/All isn't mistaken for a duplicate.
+      const requestSignature = JSON.stringify({ ...data, adType: selectedAdType });
       if (!isReload && lastFetchParamsRef.current === requestSignature) {
         return;
       }
 
       lastFetchParamsRef.current = requestSignature;
+      const currentFetchId = ++fetchIdRef.current;
       setLoading(true);
 
       ApiProductListing(data)
         .then((e) => {
+          // Discard a stale response if a newer request (ad-type / filter change) started.
+          if (currentFetchId !== fetchIdRef.current) return;
           if (e?.isSuccess) {
             setTableData(e?.getProductAds);
             setGroupsData(e);
@@ -487,10 +609,11 @@ function Product() {
           setCustomFilterFlag(false);
         })
         .catch((e) => {
+          if (currentFetchId !== fetchIdRef.current) return;
           Toast.error(t("Something went wrong"));
         })
         .finally(() => {
-          setLoading(false);
+          if (currentFetchId === fetchIdRef.current) setLoading(false);
         });
     }
   };
@@ -676,6 +799,12 @@ function Product() {
               </div>
             </div>
           </div>
+
+          {showAllTypes && (
+            <div style={{ padding: "0 0 10px 0" }}>
+              <AdTypeScopeNote selectedAdType={selectedAdType} excludedAdTypes={groupsData?.excludedAdTypes} />
+            </div>
+          )}
 
           <div className="glass-grid-container overflow-hidden">
             <div

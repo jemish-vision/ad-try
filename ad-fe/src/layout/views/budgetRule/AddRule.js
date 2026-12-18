@@ -1,4 +1,5 @@
 import RuleCreationCampaignModal from '../../../components/rule-wizard/RuleCreationCampaignModal';
+import { AutoRevertOnEndField } from "../../../components/rule-wizard/AutoRevertOnEndField";
 import React, { useState, useContext, useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next';
 import { ApicreateRule, ApiupdateRule, ApiRuleConditions } from '../../../api-wrapper/budgetRule/ApiBudgetRule';
@@ -18,15 +19,28 @@ import { AppTooltip } from '../../../components/ui/AppTooltip';
 import { getCurrencySymbol } from '../../../helper/currencyCode/CurrencyCode';
 
 import { addBudgetRuleQuery, UpdateBudgetQuery } from '../../../utility/createQuery';
+import {
+  NO_CONDITION_VALUE,
+  isNoConditionSelected,
+  withNoConditionOption,
+  collapseToNoCondition,
+  normalizeSubmittedConditions,
+  hydrateConditionsForEdit,
+} from '../../../utility/ruleNoCondition';
 import { ApiFilterListing } from '../../../api-wrapper/customer/ApiCustomer';
 import { getBlockedSlotsForDays, isTimeConflicting, validateTimeConflict, resolveTemplateTimes } from '../../../utility/ruleTimeConflict';
 import { getBudgetRuleTemplates } from './budgetRuleTemplate';
 import { RuleWizardChoosePath, RuleWizardTemplates } from '../../../components/rule-wizard/RuleWizardSteps';
+import RuleDaysPicker from "../../../components/rule-wizard/RuleDaysPicker";
+import { AddHourlyTimeWindow, createHourlyTimeWindow, HourlyTimeWindowFields, HourlyTimeWindowNotice, loadHourlyTimeWindows, validateHourlyTimeWindows } from "../../../components/rule-wizard/HourlyTimeWindows";
+import { cloneRuleConditions, createBuiltInRuleFilters, mergeRuleConditionFilters } from "../../../utility/ruleConditionFilters";
+
+const BUILT_IN_CONDITION_FILTERS = createBuiltInRuleFilters(["Orders", "Sales", "ROAS", "ACOS", "Spend", "Status"]);
 
 function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEditData, adminRulesSchedule = [], allRulesSchedule = [] }) {
   const { t } = useTranslation();
   const dispatch = useDispatch();
-  let { profileId, today, selectedAdType, currencyCode } = useContext(ProfileContext);
+  let { profileId, today, selectedAdType, currencyCode, timezone } = useContext(ProfileContext);
 
   const [isDark, setIsDark] = useState(document.documentElement.getAttribute("data-theme") === "dark");
 
@@ -73,6 +87,8 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
     { value: "AUTO", label: "Automatic Targeting" },
   ];
 
+
+
   const selector = [
     { value: "Number", label: "Number" },
     { value: "Percentage", label: "Percentage" },
@@ -96,9 +112,6 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
     { value: "LIFETIME", label: "Lifetime" },
   ];
 
-  const allDays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Every 10 Days", "Every 15 Days", "Every 30 Days"];
-  const daysOfWeek = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-  const intervalDays = ["Every 10 Days", "Every 15 Days", "Every 30 Days"];
 
   const [loadingEditData, setLoadingEditData] = useState(Boolean(editId));
   const [submitting, setSubmitting] = useState(false);
@@ -111,6 +124,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
   const [ruleType, setRuleType] = useState("");
   const [startDate, setStartDate] = useState(null);
   const [endDate, setEndDate] = useState(null);
+  const [autoRevertOnEnd, setAutoRevertOnEnd] = useState(false);
   const [allowMultiTimeChanges, setAllowMultiTimeChanges] = useState(true);
   const [daysSinceCreation, setDaysSinceCreation] = useState(0);
   const [isDaysSinceCreation, setIsDaysSinceCreation] = useState(false);
@@ -118,35 +132,13 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
   // Hourly budget toggle states
   const [isHourlyBudgetEnabled, setIsHourlyBudgetEnabled] = useState(false);
   const [hourlyFrequency, setHourlyFrequency] = useState("DAILY");
-  const [hourlySlotType, setHourlySlotType] = useState("2_HOUR");
   const [hourlySlots, setHourlySlots] = useState([]);
 
-  const SLOT_STEP = {
-    "1_HOUR": 1,
-    "2_HOUR": 2,
-    "3_HOUR": 3,
-    "4_HOUR": 4,
-    "6_HOUR": 6,
-  };
+  const getNewHourlySlot = () => ({ bidPercentage: 0, value: 0, state: actionType.actionName === "Paused" ? "PAUSED" : "ENABLED" });
 
-  const generateSlots = (slotType, currentActionType = actionType) => {
-    const step = SLOT_STEP[slotType] || 2;
-    const slots = [];
-    const isState = ["Enabled", "Paused"].includes(currentActionType?.actionName);
-
-    for (let i = 0; i < 24; i += step) {
-      slots.push({
-        slotIndex: slots.length,
-        startTime: `${String(i).padStart(2, "0")}:00`,
-        endTime: `${String(i + step).padStart(2, "0")}:00`,
-        enabled: true,
-        budgetPercentage: 0,
-        bidPercentage: 0,
-        value: 0,
-        state: isState && currentActionType?.actionName === "Paused" ? "PAUSED" : "ENABLED",
-      });
-    }
-    return slots;
+  const updateHourlyWindows = (slots) => {
+    setHourlySlots(slots);
+    removeError("hourlySlots");
   };
 
   const [step, setStep] = useState(editId ? 'form' : 'choose-path');
@@ -154,6 +146,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
   const applyTemplate = (template) => {
     setRuleName(template.data.ruleName);
     setRuleType(template.data.ruleType);
+    setAutoRevertOnEnd(false);
     setReportDate(template.data.reportDate);
 
     const newDays = template.data.selectedDays || [];
@@ -164,7 +157,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
     setTimeData(resolvedTimes);
 
     if (template.data.conditionData && template.data.conditionData.length > 0) {
-      setMainRuleData(template.data.conditionData);
+      setMainRuleData(cloneRuleConditions(template.data.conditionData));
     } else {
       setMainRuleData([{ conditionType: "", conditionOperator: "", conditionValue: "", conditionStringValue: "", conditionValueType: "Number" }]);
     }
@@ -180,7 +173,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
     setStep('form');
   };
 
-  const [mainLabel, setMainLabel] = useState([]);
+  const [mainLabel, setMainLabel] = useState(() => withNoConditionOption(BUILT_IN_CONDITION_FILTERS));
 
   const [actionType, setActionType] = useState({
     actionName: '',
@@ -226,8 +219,19 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
           .then((e) => {
             if (e?.isSuccess) {
               const skipOption = ["CampaignsAndAdGroups"];
-              const filters = e?.filters?.map((el) => ({ ...el, label: el.name })).filter(e1 => !skipOption?.includes(e1?.value))
-              setMainLabel(filters);
+              let filters = e?.filters?.map((el) => ({ ...el, label: el.name })).filter(e1 => !skipOption?.includes(e1?.value)) || [];
+              if (!filters.some(el => el?.value === "OutOfBudget" || el?.value === "Out of Budget")) {
+                filters.push({
+                  name: "Out of Budget",
+                  value: "OutOfBudget",
+                  label: "Out of Budget",
+                  isDefault: true,
+                  isSPFilter: true,
+                  isSBFilter: true,
+                  isSDFilter: true,
+                });
+              }
+              setMainLabel(withNoConditionOption(mergeRuleConditionFilters(filters, BUILT_IN_CONDITION_FILTERS)));
             } else {
               Toast.error(e?.message);
             }
@@ -250,20 +254,20 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
             setReportDate(res?.data?.reportDate);
             setToDate(res?.data?.toDate);
             setActionType(res.data.actionType);
-            setMainRuleData(res.data.conditions);
+            setMainRuleData(hydrateConditionsForEdit(cloneRuleConditions(res.data.conditions || [])));
             setSelectedDays(res.data.days ?? []);
             setTimeData(res.data.times?.length ? res.data.times : [""]);
             setRuleType(res.data.ruleType);
             setStartDate(res.data.startDate);
             setEndDate(res.data.endDate);
+            setAutoRevertOnEnd(res.data.ruleType === "T" && res.data.autoRevertOnEnd === true);
             setAllowMultiTimeChanges(res.data.allowMultiTimeChanges);
             setDaysSinceCreation(res.data.daysSinceCreation || 0);
             setIsDaysSinceCreation(res.data.isDaysSinceCreation || false);
             setIsHourlyBudgetEnabled(res.data.isHourlyBudget || res.data.isHourlyBid || false);
             if (res.data.hourlyConfig) {
               setHourlyFrequency(res.data.hourlyConfig.frequency || "DAILY");
-              setHourlySlotType(res.data.hourlyConfig.slotType || "2_HOUR");
-              setHourlySlots(res.data.hourlyConfig.slots || []);
+              setHourlySlots(loadHourlyTimeWindows(res.data.hourlyConfig));
             }
           } else {
             Toast.error(res.message);
@@ -299,6 +303,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
       ruleType,
       startDate,
       endDate,
+      autoRevertOnEnd: ruleType === "T" && autoRevertOnEnd,
       allowMultiTimeChanges,
       daysSinceCreation,
       isDaysSinceCreation,
@@ -306,7 +311,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
       isHourlyBid: effectiveIsHourlyBudget,
       hourlyConfig: effectiveIsHourlyBudget ? {
         frequency: hourlyFrequency,
-        slotType: hourlySlotType,
+        slotType: "CUSTOM",
         slots: hourlySlots.map((s) => ({
           ...s,
           value: Number(s.value) || 0,
@@ -351,6 +356,8 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
             flag = true;
             subArr.conditionStringValue = "Condition Status is required";
           }
+        } else if (["OutOfBudget", "Out of Budget", NO_CONDITION_VALUE].includes(el?.conditionType)) {
+          // Out of Budget and No Condition are self-contained without secondary fields
         } else {
           if (!el.conditionOperator) {
             flag = true;
@@ -397,9 +404,10 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
       });
       errorData.timesErr = mainArrCheck;
     } else {
-      if (!hourlySlots.some((s) => s.enabled)) {
+      const scheduleError = validateHourlyTimeWindows(hourlySlots);
+      if (scheduleError) {
         flag = true;
-        errorData.hourlySlots = t("At least one time slot must be enabled");
+        errorData.hourlySlots = t(scheduleError);
       }
     }
 
@@ -426,11 +434,17 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
     seterror(errorData);
 
     if (!flag) {
-      sendData.query = {
-        SP: UpdateBudgetQuery(addBudgetRuleQuery(sendData, mainLabel, "SP"), editData?.campaignIds?.SP ?? []),
-        SB: UpdateBudgetQuery(addBudgetRuleQuery(sendData, mainLabel, "SB"), editData?.campaignIds?.SB ?? []),
-        SD: UpdateBudgetQuery(addBudgetRuleQuery(sendData, mainLabel, "SD"), editData?.campaignIds?.SD ?? []),
-      };
+      const noConditionMode = isNoConditionSelected(sendData.conditions);
+      if (noConditionMode) {
+        sendData.conditions = normalizeSubmittedConditions(sendData.conditions);
+        sendData.query = { SP: "", SB: "", SD: "" };
+      } else {
+        sendData.query = {
+          SP: UpdateBudgetQuery(addBudgetRuleQuery(sendData, mainLabel, "SP"), editData?.campaignIds?.SP ?? []),
+          SB: UpdateBudgetQuery(addBudgetRuleQuery(sendData, mainLabel, "SB"), editData?.campaignIds?.SB ?? []),
+          SD: UpdateBudgetQuery(addBudgetRuleQuery(sendData, mainLabel, "SD"), editData?.campaignIds?.SD ?? []),
+        };
+      }
 
       if (!editId) {
         setCreationDraft(JSON.parse(JSON.stringify(sendData)));
@@ -481,6 +495,28 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
       }
       setMainRuleData(data);
       removeError('conditions', index, 'conditionValue');
+      return;
+    }
+
+    if (address_type === "conditionType") {
+      if (value === NO_CONDITION_VALUE) {
+        setMainRuleData(collapseToNoCondition());
+        removeError('conditions', 0, 'conditionType');
+        return;
+      }
+      obj.conditionType = value;
+      if (["OutOfBudget", "Out of Budget"].includes(value)) {
+        obj.conditionStringValue = obj.conditionStringValue || "OUT_OF_BUDGET";
+        obj.conditionOperator = "EQUAL_TO";
+        obj.conditionValue = "";
+      } else if (["Status", "Type", "Targeting Type"].includes(value)) {
+        obj.conditionOperator = "EQUAL_TO";
+        obj.conditionValue = "";
+      } else {
+        obj.conditionStringValue = "";
+      }
+      setMainRuleData(data);
+      removeError('conditions', index, 'conditionType');
       return;
     }
 
@@ -611,6 +647,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
     });
     setTimeData([""]);
     setRuleType("");
+    setAutoRevertOnEnd(false);
     setStartDate(null);
     setEndDate(null);
     setAllowMultiTimeChanges(false);
@@ -619,7 +656,6 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
     setIsHourlyBudgetEnabled(false);
     setHourlySlots([]);
     setHourlyFrequency("DAILY");
-    setHourlySlotType("2_HOUR");
     setaddModalFlag(false)
   };
 
@@ -647,6 +683,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
         onSelectScratch={() => {
           setRuleName("");
           setRuleType("");
+          setAutoRevertOnEnd(false);
           setReportDate(null);
           setSelectedDays([]);
           setTimeData([""]);
@@ -746,14 +783,15 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
               {error?.daysSinceCreation && <p className="error">{error.daysSinceCreation}</p>}
             </div>
           </div> {/* Rule Type and Dates */}
-          <div className="flex flex-wrap -mx-2 items-start mb-3">
+          <div className="flex flex-wrap -mx-2 items-start gap-y-3 mb-3">
             <div className="w-full md:w-4/12 px-2" id="budget-rule-type">
-              <label className="mb-1 block">{t("Rule Type")} <span className="text-danger">*</span></label>
+              <label htmlFor="budget-rule-type-select" className="mb-1 block">{t("Rule Type")} <span className="text-danger">*</span></label>
               <Select value={ruleType || undefined} onValueChange={(value) => {
                 setRuleType(value);
+                if (value !== "T") setAutoRevertOnEnd(false);
                 removeError('ruleType');
               }}>
-                <SelectTrigger className={error?.ruleType ? 'error' : '' ? 'border-red-500' : ''}>
+                <SelectTrigger id="budget-rule-type-select" className={error?.ruleType ? 'border-red-500' : ''}>
                   <SelectValue placeholder={t("Select")} />
                 </SelectTrigger>
                 <SelectContent>
@@ -769,7 +807,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
               <>
                 <div className="w-full md:w-4/12 px-2">
                   <label className="mb-1 block">{t("Start Date")} <span className="text-danger">*</span></label>
-                  <ShadcnDatePicker className={`${error?.startDate ? 'border-red-500' : ''}`}
+                  <ShadcnDatePicker className={`h-[38px] ${error?.startDate ? 'border-red-500' : ''}`}
                     placeholder={t("Select Start Date")}
                     value={startDate}
                     onChange={(date) => {
@@ -780,7 +818,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
                 </div>
                 <div className="w-full md:w-4/12 px-2">
                   <label className="mb-1 block">{t("End Date")} <span className="text-danger">*</span></label>
-                  <ShadcnDatePicker className={`${error?.endDate ? 'border-red-500' : ''}`}
+                  <ShadcnDatePicker className={`h-[38px] ${error?.endDate ? 'border-red-500' : ''}`}
                     placeholder={t("Select End Date")}
                     value={endDate}
                     onChange={(date) => {
@@ -789,6 +827,12 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
                     }} />
                   {error?.endDate && <p className="error">{error.endDate}</p>}
                 </div>
+                <AutoRevertOnEndField
+                  id="budget-auto-revert-on-end"
+                  className="w-full px-2 mt-3"
+                  checked={autoRevertOnEnd}
+                  onCheckedChange={setAutoRevertOnEnd}
+                />
               </>)}
           </div>
           <div className="add_border"></div>
@@ -796,14 +840,18 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
           <div className="mb-4" id="budget-rule-conditions">
             <div className="flex justify-between items-center mb-3">
               <div className="section-title">{t("Conditions")}</div>
-              <ShadcnButton type="button" variant="default" onClick={addConditionHandler}>
-                <AiOutlinePlus size={13} /> {t("Add Condition")}
-              </ShadcnButton>
+              {!isNoConditionSelected(mainRuleData) && (
+                <ShadcnButton type="button" variant="default" onClick={addConditionHandler}>
+                  <AiOutlinePlus size={13} /> {t("Add Condition")}
+                </ShadcnButton>
+              )}
             </div>
             {mainRuleData?.map((element, index) => {
               const conditionError = error?.conditions?.[index] || {};
+              const isNoCondition = element?.conditionType === NO_CONDITION_VALUE;
               const isStatusType = ["Status", "Type", "Targeting Type"].includes(element?.conditionType);
-              const showOperators = !isStatusType && element?.conditionType;
+              const isOutOfBudgetType = ["OutOfBudget", "Out of Budget"].includes(element?.conditionType);
+              const showOperators = !isStatusType && !isOutOfBudgetType && !isNoCondition && element?.conditionType;
               return (
                 <div className="flex flex-wrap -mx-2 items-start mb-2" key={index}>
                   <div className="w-full md:w-3/12 px-2">
@@ -832,6 +880,11 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
                     </Select>
 
                     {conditionError.conditionType && <p className="error">{conditionError.conditionType}</p>}
+                    {isNoCondition && (
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                        {t("Rule will apply to all selected campaigns without metric filtering.")}
+                      </p>
+                    )}
                   </div>
 
                   {isStatusType && (
@@ -852,6 +905,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
                           {element?.conditionType === 'Targeting Type' && targeting_type.map(el => (
                             <SelectItem key={el.value} value={String(el.value)}>{t(el.label)}</SelectItem>
                           ))}
+
                         </SelectContent>
                       </Select>
 
@@ -991,58 +1045,14 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
             {/* Days Section */}
             <div className="w-full px-2 mb-4" id="budget-rule-rule-days">
               <label className="mb-1 block">{t("Rule Days")} <span className="text-danger">*</span></label>
-              <div className={`days-container flex flex-col gap-2 ${error?.days ? 'has-error' : ''}`}>
-                {/* Row 1: All */}
-                <div className="flex flex-wrap gap-2">
-                  <div
-                    className={`day-btn ${selectedDays.length === allDays.length ? 'active' : ''}`}
-                    onClick={() => {
-                      setSelectedDays(selectedDays.length === allDays.length ? [] : allDays);
-                      removeError('days');
-                    }}
-                  >
-                    {t("All")}
-                  </div>
-                </div>
-
-                {/* Row 2: Days of the week */}
-                <div className="flex flex-wrap gap-2">
-                  {daysOfWeek.map((day) => (
-                    <div
-                      key={day}
-                      className={`day-btn ${selectedDays.includes(day) ? 'active' : ''}`}
-                      onClick={() => {
-                        const newDays = selectedDays.includes(day)
-                          ? selectedDays.filter(d => d !== day)
-                          : [...selectedDays, day];
-                        setSelectedDays(newDays);
-                        removeError('days');
-                      }}
-                    >
-                      {t(day)}
-                    </div>
-                  ))}
-                </div>
-
-                {/* Row 3: Intervals */}
-                <div className="flex flex-wrap gap-2">
-                  {intervalDays.map((day) => (
-                    <div
-                      key={day}
-                      className={`day-btn ${selectedDays.includes(day) ? 'active' : ''}`}
-                      onClick={() => {
-                        const newDays = selectedDays.includes(day)
-                          ? selectedDays.filter(d => d !== day)
-                          : [...selectedDays, day];
-                        setSelectedDays(newDays);
-                        removeError('days');
-                      }}
-                    >
-                      {t(day)}
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <RuleDaysPicker
+                selectedDays={selectedDays}
+                onChange={(days) => {
+                  setSelectedDays(days);
+                  removeError("days");
+                }}
+                hasError={Boolean(error?.days)}
+              />
               {error?.days && <p className="error">{error.days}</p>}
             </div>
 
@@ -1148,9 +1158,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
                     onCheckedChange={(checked) => {
                       setIsHourlyBudgetEnabled(checked);
                       if (checked) {
-                        if (hourlySlots.length === 0) {
-                          setHourlySlots(generateSlots(hourlySlotType, actionType));
-                        }
+                        setHourlySlots((slots) => slots.length ? slots : [createHourlyTimeWindow(slots, getNewHourlySlot())]);
                       } else {
                         setTimeData((prev) => (prev && prev.length > 0 ? prev : [""]));
                       }
@@ -1179,48 +1187,21 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
                       </div>
                     </div>
 
-                    {/* Slot Type */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div className="flex flex-col gap-1.5">
-                        <div className="flex items-center gap-1.5">
-                          <Label className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                            {t("Slot Type")} <span className="text-danger">*</span>
-                          </Label>
-                          <AppTooltip text={t("Interval duration for each time block across the 24-hour day.")}>
-                            <FiInfo size={12} className="text-slate-400 cursor-pointer" />
-                          </AppTooltip>
-                        </div>
-                        <Select
-                          value={hourlySlotType}
-                          onValueChange={(value) => {
-                            setHourlySlotType(value);
-                            setHourlySlots(generateSlots(value, actionType));
-                          }}
-                        >
-                          <SelectTrigger className="w-full">
-                            <SelectValue placeholder={t("Select")} />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="1_HOUR">1 {t("Hour Slots (24 blocks)")}</SelectItem>
-                            <SelectItem value="2_HOUR">2 {t("Hour Slots (12 blocks)")}</SelectItem>
-                            <SelectItem value="3_HOUR">3 {t("Hour Slots (8 blocks)")}</SelectItem>
-                            <SelectItem value="4_HOUR">4 {t("Hour Slots (6 blocks)")}</SelectItem>
-                            <SelectItem value="6_HOUR">6 {t("Hour Slots (4 blocks)")}</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </div>
-                    </div>
-
                     {/* Time Slot Grid */}
                     {(() => {
                       const isStateAction = ["Enabled", "Paused"].includes(actionType.actionName);
                       const isNumberMode = !isStateAction && actionType.actionValueType === "Number";
                       const currSym = getCurrencySymbol(currencyCode);
+                      const adjustmentLabel = isStateAction
+                          ? t("Campaign Status")
+                          : isNumberMode
+                          ? (actionType.actionName === "setBudget" ? `${t("Target Budget")} (${currSym})` : `${t("Budget Adjustment")} (${currSym})`)
+                          : t("Budget / Action Value (%)");
 
                       return (
                         <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-4 bg-white dark:bg-slate-900/90 shadow-sm">
                           <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                               <FiClock size={15} className="text-sky-500" />
                               <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
                                 {t("Configured Time Slots")}
@@ -1228,6 +1209,7 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
                               <span className="text-[11px] text-slate-400">
                                 ({hourlySlots.length} {t("slots")})
                               </span>
+                              {timezone && <span className="text-[11px] text-slate-500 dark:text-slate-400">{timezone}</span>}
                             </div>
 
                             {/* Quick Presets for Bulk Adjustment */}
@@ -1376,18 +1358,17 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
                                 </>
                               )}
                             </div>
+                            <AddHourlyTimeWindow slots={hourlySlots} onChange={updateHourlyWindows} newSlot={getNewHourlySlot()} />
                           </div>
 
+                          <HourlyTimeWindowNotice slots={hourlySlots} error={error?.hourlySlots} id="budget-hourly-window-error" />
+
                           {/* Header row */}
-                          <div className="grid grid-cols-12 gap-3 text-xs font-semibold text-slate-500 dark:text-slate-400 py-2 border-b border-slate-100 dark:border-slate-800">
-                            <div className="col-span-5">{t("Time Window")}</div>
-                            <div className="col-span-7 flex items-center justify-between">
+                          <div className="hidden sm:grid grid-cols-12 gap-3 px-2.5 text-xs font-semibold text-slate-500 dark:text-slate-400 py-2 border-b border-slate-100 dark:border-slate-800">
+                            <div className="col-span-12 sm:col-span-7">{t("Time Window")}</div>
+                            <div className="col-span-12 sm:col-span-5 flex items-center justify-between">
                               <span>
-                                {isStateAction
-                                  ? t("Campaign Status")
-                                  : isNumberMode
-                                  ? (actionType.actionName === "setBudget" ? `${t("Target Budget")} (${currSym})` : `${t("Budget Adjustment")} (${currSym})`)
-                                  : t("Budget / Action Value (%)")}
+                                {adjustmentLabel}
                               </span>
                               <span className="text-[10px] text-slate-400 font-normal">
                                 {isStateAction
@@ -1400,102 +1381,104 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
                           </div>
 
                           {/* Scrollable Slots */}
-                          <div className={`flex flex-col gap-1.5 overflow-y-auto custom-scroll pr-1 mt-2 ${
+                          <div className={`flex flex-col gap-1.5 overflow-y-auto custom-scroll mt-2 ${
                             hourlySlots.length > 12 ? "max-h-[420px]" : "max-h-none"
                           }`}>
                             {hourlySlots.map((slot, index) => {
                               return (
                                 <div
                                   key={slot.slotIndex}
-                                  className="grid grid-cols-12 gap-3 items-center hover:bg-slate-50 dark:hover:bg-slate-800/60 py-1.5 px-2.5 rounded-lg transition-colors"
+                                  className="grid grid-cols-12 gap-3 items-end hover:bg-slate-50 dark:hover:bg-slate-800/60 py-1.5 px-2.5 rounded-lg transition-colors"
                                 >
-                                  <div className="col-span-5 flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-200">
-                                    <span className="inline-block w-2 h-2 rounded-full bg-sky-500 shrink-0" />
-                                    {slot.startTime} – {slot.endTime}
+                                  <div className="col-span-12 sm:col-span-7">
+                                    <HourlyTimeWindowFields slot={slot} index={index} slots={hourlySlots} onChange={updateHourlyWindows} error={error?.hourlySlots} errorId="budget-hourly-window-error" />
                                   </div>
 
-                                  {isStateAction ? (
-                                    <div className="col-span-7 flex items-center justify-between gap-3">
+                                  <div className="col-span-12 min-w-0 sm:col-span-5">
+                                    <span className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300 sm:hidden">{adjustmentLabel}</span>
+                                    {isStateAction ? (
+                                      <div className="flex items-center justify-between gap-3">
+                                        <div className="flex items-center gap-2">
+                                          <span
+                                            className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold tracking-wide transition-all ${
+                                              slot.state === "ENABLED"
+                                                ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800"
+                                                : "bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700"
+                                            }`}
+                                          >
+                                            {slot.state === "ENABLED" ? t("Enabled") : t("Paused")}
+                                          </span>
+                                        </div>
+                                        <Switch
+                                          checked={slot.state === "ENABLED"}
+                                          onCheckedChange={(checked) => {
+                                            const newSlots = [...hourlySlots];
+                                            newSlots[index] = {
+                                              ...newSlots[index],
+                                              state: checked ? "ENABLED" : "PAUSED",
+                                            };
+                                            setHourlySlots(newSlots);
+                                          }}
+                                        />
+                                      </div>
+                                    ) : isNumberMode ? (
                                       <div className="flex items-center gap-2">
-                                        <span
-                                          className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold tracking-wide transition-all ${
-                                            slot.state === "ENABLED"
-                                              ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800"
-                                              : "bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700"
-                                          }`}
-                                        >
-                                          {slot.state === "ENABLED" ? t("Enabled") : t("Paused")}
-                                        </span>
+                                        <div className="relative w-full">
+                                          <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400 pointer-events-none">
+                                            {currSym}
+                                          </span>
+                                          <Input
+                                            type="number"
+                                            step="0.01"
+                                            min="0"
+                                            value={slot.value ?? ""}
+                                            onChange={(e) => {
+                                              const newSlots = [...hourlySlots];
+                                              newSlots[index] = {
+                                                ...newSlots[index],
+                                                value: e.target.value,
+                                              };
+                                              setHourlySlots(newSlots);
+                                            }}
+                                            className="w-full h-8 pl-6 pr-3 text-xs font-semibold"
+                                            placeholder="0.00"
+                                          />
+                                        </div>
                                       </div>
-                                      <Switch
-                                        checked={slot.state === "ENABLED"}
-                                        onCheckedChange={(checked) => {
-                                          const newSlots = [...hourlySlots];
-                                          newSlots[index] = {
-                                            ...newSlots[index],
-                                            state: checked ? "ENABLED" : "PAUSED",
-                                          };
-                                          setHourlySlots(newSlots);
-                                        }}
-                                      />
-                                    </div>
-                                  ) : isNumberMode ? (
-                                    <div className="col-span-7 flex items-center gap-2">
-                                      <div className="relative w-full">
-                                        <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400 pointer-events-none">
-                                          {currSym}
-                                        </span>
-                                        <Input
-                                          type="number"
-                                          step="0.01"
-                                          min="0"
-                                          value={slot.value ?? ""}
-                                          onChange={(e) => {
-                                            const newSlots = [...hourlySlots];
-                                            newSlots[index] = {
-                                              ...newSlots[index],
-                                              value: e.target.value,
-                                            };
-                                            setHourlySlots(newSlots);
-                                          }}
-                                          className="w-full h-8 pl-6 pr-3 text-xs font-semibold"
-                                          placeholder="0.00"
-                                        />
+                                    ) : (
+                                      <div className="flex items-center gap-2">
+                                        <div className="relative w-full">
+                                          <Input
+                                            type="number"
+                                            step="1"
+                                            min="-90"
+                                            max="500"
+                                            value={slot.budgetPercentage ?? slot.bidPercentage ?? ""}
+                                            onChange={(e) => {
+                                              const newSlots = [...hourlySlots];
+                                              newSlots[index] = {
+                                                ...newSlots[index],
+                                                budgetPercentage: e.target.value,
+                                                bidPercentage: e.target.value,
+                                              };
+                                              setHourlySlots(newSlots);
+                                            }}
+                                            className={`w-full h-8 pl-3 pr-7 text-xs font-semibold ${
+                                              Number(slot.budgetPercentage ?? slot.bidPercentage) > 0
+                                                ? "border-emerald-400 dark:border-emerald-600/60 text-emerald-600 dark:text-emerald-400 bg-emerald-50/30 dark:bg-emerald-950/20"
+                                                : Number(slot.budgetPercentage ?? slot.bidPercentage) < 0
+                                                ? "border-rose-400 dark:border-rose-600/60 text-rose-600 dark:text-rose-400 bg-rose-50/30 dark:bg-rose-950/20"
+                                                : ""
+                                            }`}
+                                            placeholder="0"
+                                          />
+                                          <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400 pointer-events-none">
+                                            %
+                                          </span>
+                                        </div>
                                       </div>
-                                    </div>
-                                  ) : (
-                                    <div className="col-span-7 flex items-center gap-2">
-                                      <div className="relative w-full">
-                                        <Input
-                                          type="number"
-                                          step="1"
-                                          min="-90"
-                                          max="500"
-                                          value={slot.budgetPercentage ?? slot.bidPercentage ?? ""}
-                                          onChange={(e) => {
-                                            const newSlots = [...hourlySlots];
-                                            newSlots[index] = {
-                                              ...newSlots[index],
-                                              budgetPercentage: e.target.value,
-                                              bidPercentage: e.target.value,
-                                            };
-                                            setHourlySlots(newSlots);
-                                          }}
-                                          className={`w-full h-8 pl-3 pr-7 text-xs font-semibold ${
-                                            Number(slot.budgetPercentage ?? slot.bidPercentage) > 0
-                                              ? "border-emerald-400 dark:border-emerald-600/60 text-emerald-600 dark:text-emerald-400 bg-emerald-50/30 dark:bg-emerald-950/20"
-                                              : Number(slot.budgetPercentage ?? slot.bidPercentage) < 0
-                                              ? "border-rose-400 dark:border-rose-600/60 text-rose-600 dark:text-rose-400 bg-rose-50/30 dark:bg-rose-950/20"
-                                              : ""
-                                          }`}
-                                          placeholder="0"
-                                        />
-                                        <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400 pointer-events-none">
-                                          %
-                                        </span>
-                                      </div>
-                                    </div>
-                                  )}
+                                    )}
+                                  </div>
                                 </div>
                               );
                             })}
@@ -1503,13 +1486,9 @@ function AddRule({ setaddModalFlag, editId, setEditId, getRule, editData, setEdi
 
                           
                           <p className="text-xs text-slate-500 dark:text-slate-400 mt-2 italic">
-                            * {t("Note: If you set the 0 in slot then it will set the value to its base value.")}
+                            {t("Choose start and end times for each adjustment. The original value is restored when the schedule ends.")}
                           </p>
-                          {error?.hourlySlots && (
-                            <p className="error text-red-500 text-[10px] font-bold mt-2">
-                              {error.hourlySlots}
-                            </p>
-                          )}
+
                         </div>
                       );
                     })()}

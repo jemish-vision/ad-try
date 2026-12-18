@@ -36,6 +36,9 @@ const StatusBadge = ({ value, isRefunded }) => {
         SHIPPED: { icon: "fa-truck", label: t("Payment Complete") },
         CANCELLED: { icon: "fa-circle-xmark", label: t("Cancelled") },
         UNFULFILLABLE: { icon: "fa-triangle-exclamation", label: t("Unfulfillable") },
+        NEW: { icon: "fa-envelope-open-text", label: t("New PO") },
+        ACKNOWLEDGED: { icon: "fa-clipboard-check", label: t("Acknowledged") },
+        CLOSED: { icon: "fa-check-double", label: t("Closed") },
     }[value] ?? { icon: "fa-circle-dot", label: t(value) };
 
     const statusClass = value.toLowerCase().replace(/_/g, "-");
@@ -204,6 +207,7 @@ export const OrdersGrid = forwardRef(({
     rowData, totalRecords, loading,
     currentPage, rowsPerPage,
     onPageChange, onPerPageChange, onSortChanged, onRefresh,
+    isVendorProfile = false,
 }, ref) => {
     const { t } = useTranslation();
     const gridRef = useRef(null);
@@ -238,12 +242,12 @@ export const OrdersGrid = forwardRef(({
 
         // 1. Order Date
         {
-            headerName: t("Order Date"),
+            headerName: isVendorProfile ? t("PO Date") : t("Order Date"),
             field: "orderCreatedTime",
-            title: "Order Created Time",
+            title: isVendorProfile ? "Purchase Order Date" : "Order Created Time",
             width: 155,
             headerComponent: CustomHeader,
-            headerComponentParams: { tooltipText: t("Date and time when the order was placed.") },
+            headerComponentParams: { tooltipText: isVendorProfile ? t("Date when Amazon placed this Purchase Order.") : t("Date and time when the order was placed.") },
             exportFormatter: (val) => val ? moment(val).format("DD MMM YYYY hh:mm A") : "—",
             cellRenderer: (params) => {
                 const val = params.value;
@@ -263,16 +267,19 @@ export const OrdersGrid = forwardRef(({
             },
         },
 
-        // 2. Order Details
+        // 2. Order Details / PO Details
         {
-            headerName: t("Order Details"),
+            headerName: isVendorProfile ? t("Purchase Order #") : t("Order Details"),
             field: "orderId",
-            title: "Order ID",
+            title: isVendorProfile ? "Purchase Order Number" : "Order ID",
             minWidth: 230,
             flex: 1,
             cellRenderer: (params) => {
                 const row = params.data;
                 if (!row) return null;
+                const poNum = row.purchaseOrderNumber || row.orderId;
+                const isVendorOrder = isVendorProfile || row.accountType === "VENDOR";
+
                 return (
                     <div className="flex flex-col justify-center h-full" style={{ gap: 4, padding: "6px 0" }}>
                         <span
@@ -285,24 +292,47 @@ export const OrdersGrid = forwardRef(({
                             }}
                             onClick={() => handleOrderClick(row)}
                         >
-                            {row.orderId}
+                            {poNum}
                         </span>
-                        {row.buyer?.buyerName && (
-                            <span style={{ fontSize: 11, color: isDark ? "#94a3b8" : P.neutral600 }}>
-                                <i className="fa-solid fa-user mr-1" style={{ fontSize: 9, color: P.neutral400 }} />
-                                {row.buyer.buyerName}
-                            </span>
+
+                        {isVendorOrder ? (
+                            <>
+                                <span style={{ fontSize: 11, color: isDark ? "#94a3b8" : P.neutral600 }}>
+                                    <i className="fa-solid fa-warehouse mr-1" style={{ fontSize: 9, color: P.neutral400 }} />
+                                    {row.shipToParty?.partyId ? `Ship to FC: ${row.shipToParty.partyId}` : (row.recipient?.deliveryAddress?.name || "Amazon FC")}
+                                </span>
+                                <div className="flex items-center flex-wrap" style={{ gap: 4 }}>
+                                    <span className="order-fulfilment-badge fulfilment-fba">
+                                        <i className="fa-solid fa-file-invoice" style={{ fontSize: 9 }} />
+                                        Vendor Central PO
+                                    </span>
+                                    {row.sellingParty?.partyId && (
+                                        <span className="order-payment-badge payment-prepaid">
+                                            Vendor: {row.sellingParty.partyId}
+                                        </span>
+                                    )}
+                                </div>
+                            </>
+                        ) : (
+                            <>
+                                {row.buyer?.buyerName && (
+                                    <span style={{ fontSize: 11, color: isDark ? "#94a3b8" : P.neutral600 }}>
+                                        <i className="fa-solid fa-user mr-1" style={{ fontSize: 9, color: P.neutral400 }} />
+                                        {row.buyer.buyerName}
+                                    </span>
+                                )}
+                                <div className="flex items-center flex-wrap" style={{ gap: 4 }}>
+                                    <FulfilmentBadge value={row.fulfillment?.fulfilledBy} />
+                                    <PaymentBadge value={row.paymentMethod} />
+                                </div>
+                                <span style={{ fontSize: 10, color: P.neutral400 }}>
+                                    {row.salesChannel?.marketplaceName}
+                                    {row.fulfillment?.fulfillmentServiceLevel
+                                        ? ` · ${row.fulfillment.fulfillmentServiceLevel}`
+                                        : ""}
+                                </span>
+                            </>
                         )}
-                        <div className="flex items-center flex-wrap" style={{ gap: 4 }}>
-                            <FulfilmentBadge value={row.fulfillment?.fulfilledBy} />
-                            <PaymentBadge value={row.paymentMethod} />
-                        </div>
-                        <span style={{ fontSize: 10, color: P.neutral400 }}>
-                            {row.salesChannel?.marketplaceName}
-                            {row.fulfillment?.fulfillmentServiceLevel
-                                ? ` · ${row.fulfillment.fulfillmentServiceLevel}`
-                                : ""}
-                        </span>
                     </div>
                 );
             },
@@ -332,17 +362,29 @@ export const OrdersGrid = forwardRef(({
             },
         },
 
-        // 4. Order Type
+        // 4. Order Type / Fulfillment FC
         {
-            headerName: t("Order Type"),
+            headerName: isVendorProfile ? t("Fulfillment / FC") : t("Order Type"),
             field: "fulfillmentServiceLevel",
-            title: "Fulfillment Service Level",
-            width: 135,
+            title: isVendorProfile ? "Fulfillment Center" : "Fulfillment Service Level",
+            width: 145,
             sortable: false,
             cellStyle: { display: "flex", alignItems: "center", justifyContent: "center" },
-            exportFormatter: (val, row) => row?.fulfillment?.fulfillmentServiceLevel || "—",
+            exportFormatter: (val, row) => isVendorProfile ? (row?.shipToParty?.partyId || "Amazon FC") : (row?.fulfillment?.fulfillmentServiceLevel || "—"),
             cellRenderer: (params) => {
-                const level = params.data?.fulfillment?.fulfillmentServiceLevel;
+                const row = params.data;
+                if (isVendorProfile) {
+                    const fc = row?.shipToParty?.partyId || row?.recipient?.deliveryAddress?.name || "Amazon FC";
+                    return (
+                        <div className="flex items-center justify-center h-full">
+                            <span className="order-type-badge">
+                                <i className="fa-solid fa-warehouse" style={{ fontSize: 10 }} />
+                                {fc}
+                            </span>
+                        </div>
+                    );
+                }
+                const level = row?.fulfillment?.fulfillmentServiceLevel;
                 if (!level) return <span style={{ color: P.neutral400 }}>—</span>;
                 return (
                     <div className="flex items-center justify-center h-full">
@@ -355,31 +397,74 @@ export const OrdersGrid = forwardRef(({
             },
         },
 
-        // 5. Order Status
+        // 5. Order Status / PO State
         {
-            headerName: t("Order Status"),
+            headerName: isVendorProfile ? t("PO State") : t("Order Status"),
             field: "orderStatus",
             minWidth: 160,
-            title: "Order Status",
+            title: isVendorProfile ? "Purchase Order State" : "Order Status",
             cellStyle: { display: "flex", alignItems: "center", justifyContent: "center" },
-            cellRenderer: (params) => <StatusBadge value={params.value} isRefunded={params.data?.isRefunded} />,
+            cellRenderer: (params) => {
+                const row = params.data;
+                const statusVal = (isVendorProfile && row?.purchaseOrderState) ? String(row.purchaseOrderState).toUpperCase() : params.value;
+                return <StatusBadge value={statusVal} isRefunded={params.data?.isRefunded} />;
+            },
         },
 
-        // 6. Shipping Date  (NEW — separate column)
+        // 6. Shipping Date / Ship Window
         {
-            headerName: t("Shipping Date"),
+            headerName: isVendorProfile ? t("Ship Window") : t("Shipping Date"),
             field: "orderLastUpdatedTime",
-            title: "Order Last Updated Time",
-            width: 145,
+            title: isVendorProfile ? "Ship Window" : "Order Last Updated Time",
+            width: 155,
             headerComponent: CustomHeader,
-            headerComponentParams: { tooltipText: t("Date when the order was last updated / shipped.") },
+            headerComponentParams: { tooltipText: isVendorProfile ? t("Expected shipping window dates agreed with Amazon.") : t("Date when the order was last updated / shipped.") },
             exportFormatter: (val, row) => {
+                if (isVendorProfile) {
+                    if (row?.shipWindow?.startDate && row?.shipWindow?.endDate) {
+                        return `${moment(row.shipWindow.startDate).format("DD MMM YYYY")} - ${moment(row.shipWindow.endDate).format("DD MMM YYYY")}`;
+                    }
+                    return val ? moment(val).format("DD MMM YYYY") : "—";
+                }
                 const shippable = ["SHIPPED", "PARTIALLY_SHIPPED"].includes(row?.orderStatus);
                 return (shippable && val) ? moment(val).format("DD MMM YYYY hh:mm A") : "—";
             },
             cellRenderer: (params) => {
                 const row = params.data;
-                // Only show shipping date for SHIPPED / PARTIALLY_SHIPPED
+                if (isVendorProfile) {
+                    const sWin = row?.shipWindow;
+                    const dWin = row?.deliveryWindow;
+                    if (sWin?.startDate && sWin?.endDate) {
+                        return (
+                            <div className="flex flex-col justify-center h-full" style={{ gap: 2 }}>
+                                <span style={{ fontSize: 12, fontWeight: 700, color: isDark ? "#cbd5e1" : P.neutral800 }}>
+                                    {moment(sWin.startDate).format("DD MMM")} – {moment(sWin.endDate).format("DD MMM YYYY")}
+                                </span>
+                                <span style={{ fontSize: 10, color: P.neutral400 }}>
+                                    {t("Ship Window")}
+                                </span>
+                            </div>
+                        );
+                    }
+                    if (dWin?.startDate && dWin?.endDate) {
+                        return (
+                            <div className="flex flex-col justify-center h-full" style={{ gap: 2 }}>
+                                <span style={{ fontSize: 12, fontWeight: 700, color: isDark ? "#cbd5e1" : P.neutral800 }}>
+                                    {moment(dWin.startDate).format("DD MMM")} – {moment(dWin.endDate).format("DD MMM YYYY")}
+                                </span>
+                                <span style={{ fontSize: 10, color: P.neutral400 }}>
+                                    {t("Delivery Window")}
+                                </span>
+                            </div>
+                        );
+                    }
+                    return (
+                        <span style={{ fontSize: 12, color: P.neutral400 }}>
+                            {row?.orderLastUpdatedTime ? moment(row.orderLastUpdatedTime).format("DD MMM YYYY") : "—"}
+                        </span>
+                    );
+                }
+
                 const shippable = ["SHIPPED", "PARTIALLY_SHIPPED"].includes(row?.orderStatus);
                 const val = shippable ? row?.orderLastUpdatedTime : null;
                 return (
@@ -401,15 +486,15 @@ export const OrdersGrid = forwardRef(({
             },
         },
 
-        // 7. Amount
+        // 7. Amount / Wholesale Value
         {
-            headerName: t("Amount"),
+            headerName: isVendorProfile ? t("Wholesale Value") : t("Amount"),
             field: "totalAmount",
-            title: "Total Amount",
-            width: 130,
+            title: isVendorProfile ? "Total Wholesale PO Value" : "Total Amount",
+            width: 140,
             headerComponent: CustomHeader,
-            headerComponentParams: { tooltipText: t("Total order value and quantity.") },
-            exportFormatter: (val, row) => val != null ? `${CurrencyCode(val, row.currencyCode)} (Qty: ${row.totalQuantity || 0})` : "—",
+            headerComponentParams: { tooltipText: isVendorProfile ? t("Total purchase order net cost and units ordered.") : t("Total order value and quantity.") },
+            exportFormatter: (val, row) => val != null ? `${CurrencyCode(val, row.currencyCode)} (${isVendorProfile ? "Units" : "Qty"}: ${row.totalQuantity || 0})` : "—",
             cellRenderer: (params) => {
                 const row = params.data;
                 if (!row) return null;
@@ -419,7 +504,7 @@ export const OrdersGrid = forwardRef(({
                             {CurrencyCode(row.totalAmount || 0, row.currencyCode)}
                         </span>
                         <span style={{ fontSize: 10, color: P.neutral400 }}>
-                            Qty: {row.totalQuantity || 0}
+                            {isVendorProfile ? `${t("Units")}: ` : `${t("Qty")}: `}{row.totalQuantity || 0}
                         </span>
                     </div>
                 );
@@ -455,7 +540,7 @@ export const OrdersGrid = forwardRef(({
                 </div>
             ),
         },
-    ], [t, isDark]);
+    ], [t, isDark, isVendorProfile]);
 
     useImperativeHandle(ref, () => ({
         getColumns: () => columns
@@ -468,7 +553,7 @@ export const OrdersGrid = forwardRef(({
             <div className="camapgin_btn flex flex-wrap justify-between items-center gap-3 pb-4">
                 <div className="flex items-center">
                     <CardTitle className="m-0 flex items-center cron-title-bar" style={{ fontSize: 14, fontWeight: 700, color: isDark ? "#f8fafc" : "#0F172A" }}>
-                        {t("Orders")}
+                        {isVendorProfile ? t("Purchase Orders") : t("Orders")}
                     </CardTitle>
                 </div>
 
@@ -517,6 +602,7 @@ export const OrdersGrid = forwardRef(({
                 show={showModal}
                 onHide={() => setShowModal(false)}
                 order={selectedOrder}
+                isVendorProfile={isVendorProfile}
             />
         </div>
     );

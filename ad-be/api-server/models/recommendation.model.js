@@ -19,6 +19,9 @@ const recommendationSnapshotSchema = new mongoose.Schema({
 
 }, { timestamps: true });
 
-recommendationSnapshotSchema.index({ configId: 1, profileId: 1, date: 1, type: 1 }, { unique: true });
+recommendationSnapshotSchema.index(
+    { configId: 1, profileId: 1, reportedDate: 1, campaignType: 1, type: 1 },
+    { unique: true }
+);
 
 module.exports = mongoose.model("recommendationSnapshots", recommendationSnapshotSchema);

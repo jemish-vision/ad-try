@@ -1,6 +1,15 @@
 import * as Yup from "yup";
+import { validateInternationalPhone } from "../helper/phone/phoneValidation";
+
 const email =
   /^[a-z0-9]([a-z0-9_\-.]*)@([a-z0-9_\-.]*)(\.[a-z]{2,4}(\.[a-z]{2}){0,2})$/i;
+
+const internationalPhoneTest = (value, context) => {
+  const { countryCode } = context.parent || {};
+  const result = validateInternationalPhone(value, countryCode || "IN");
+  if (result.isValid) return true;
+  return context.createError({ message: result.message });
+};
 
 export const loginSchema = Yup.object().shape({
   email: Yup.string()
@@ -17,9 +26,10 @@ export const registerSchema = Yup.object({
   email: Yup.string()
     .email("Invalid email address")
     .required("Email is required"),
+  countryCode: Yup.string().default("IN"),
   phoneNumber: Yup.string()
-    .matches(/^[0-9]{10}$/, "Mobile number must be 10 digits")
-    .required("Mobile number is required"),
+    .required("Mobile number is required")
+    .test("international-phone", "Please enter a valid mobile number", internationalPhoneTest),
   password: Yup.string()
     .min(8, "Password must be at least 8 characters")
     .required("Password is required"),
@@ -33,9 +43,10 @@ export const registerSchemaInvited = Yup.object({
   email: Yup.string()
     .email("Invalid email address")
     .required("Email is required"),
+  countryCode: Yup.string().default("IN"),
   phoneNumber: Yup.string()
-    .matches(/^[0-9]{10}$/, "Mobile number must be 10 digits")
-    .required("Mobile number is required"),
+    .required("Mobile number is required")
+    .test("international-phone", "Please enter a valid mobile number", internationalPhoneTest),
   password: Yup.string()
     .min(8, "Password must be at least 8 characters")
     .required("Password is required"),

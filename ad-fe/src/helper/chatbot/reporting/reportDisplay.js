@@ -1,5 +1,5 @@
 const LABELS = {
-  spend: "Ad spend", sales: "Ad sales", orders: "Orders", clicks: "Clicks",
+  spend: "Ad spend", sales: "Ad sales", orders: "Purchases", clicks: "Clicks",
   impressions: "Impressions", acos: "ACOS", roas: "ROAS", cpc: "Cost per click",
   cvr: "Conversion rate", ctr: "Click-through rate", aov: "Average order value",
   tacos: "TACOS", profit: "Profit after ads", stock: "Available stock",
@@ -180,9 +180,15 @@ export function cleanCategoryLabel(value, profileNames = {}) {
 }
 
 export function displayColumns(dataset) {
-  return (dataset?.columns || []).filter(column => ![
+  const columns = (dataset?.columns || []).filter(column => ![
     "profileId", "campaignId", "adGroupId", "keywordId", "targetId", "ruleId", "entityId",
   ].includes(column.key));
+  // In a search-term report the "name" column repeats the search term verbatim,
+  // so drop it to avoid two identical columns.
+  if (columns.some(column => column.key === "searchTerm")) {
+    return columns.filter(column => column.key !== "name");
+  }
+  return columns;
 }
 
 export function createReportContext(report) {

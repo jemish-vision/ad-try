@@ -14,6 +14,7 @@ const userSchema = require("../models/user.model");
 const roleSchema = require("../models/superAdmin/role.model");
 const auditLogSchema = require("../models/auditLog.model");
 const organizationSchema = require("../models/organization.model");
+const { writeAuditEvent } = require("../helpers/auditHelper");
 
 const { getGoogleConfig, getRuleDate, generatePassword, getActivePlanProfiles, generateAuthToken, safeJsonParse } = require("../helper/common");
 const { sendEmailHelper } = require("../helper/emailHelper");
@@ -71,6 +72,7 @@ exports.login = async (req, res) => {
 
     const scopes = [
       "https://www.googleapis.com/auth/drive.file",
+      "https://www.googleapis.com/auth/spreadsheets",
     ];
 
     const url = oauth2Client.generateAuthUrl({
@@ -91,10 +93,6 @@ exports.login = async (req, res) => {
 
 exports.callBackGoogleAuth = async (req, res) => {
   try {
-    write_logs({
-      message: `callBackGoogleAuth: Req: ${JSON.stringify(req.query)}`,
-      log_type: "info",
-    });
     const code = req.query.code;
     const state = safeJsonParse(req.query?.state || "{}");
     let userId = state?.userId;
@@ -112,10 +110,6 @@ exports.callBackGoogleAuth = async (req, res) => {
     const { tokens } = await oauth2Client.getToken(code);
     oauth2Client.setCredentials(tokens);
 
-    write_logs({
-      message: `callBackGoogleAuth: Token: ${JSON.stringify(tokens)}`,
-      log_type: "info",
-    });
 
     if (!userId) {
       userId = await getUserFromIDToken(oauth2Client, tokens);
@@ -127,8 +121,10 @@ exports.callBackGoogleAuth = async (req, res) => {
         {
           userId,
           googleAccessToken: tokens.access_token,
-          googleRefreshToken: tokens.refresh_token,
-          googleTokenExpire: tokens.refresh_token_expires_in,
+          ...(tokens.refresh_token && {
+            googleRefreshToken: tokens.refresh_token,
+            googleTokenExpire: tokens.refresh_token_expires_in,
+          }),
           clientId: process.env.GOOGLE_CLIENT_ID,
           clientSecret: process.env.GOOGLE_CLIENT_SECRET
         },
@@ -136,12 +132,13 @@ exports.callBackGoogleAuth = async (req, res) => {
       ).lean();
     }
 
-    await auditLogSchema.create({
+    await writeAuditEvent({
+      req,
       userId,
       event: "GOOGLE_USER_LOGIN",
       message: "User logged in with Google successfully",
-      ipAddress: req?.ip,
-      userAgent: req?.headers["user-agent"],
+      outcome: "SUCCESS",
+      actorType: "user",
       metadata: { status: "SUCCESS", loginType: "GOOGLE", googleEmail: tokens?.id_token ? "AVAILABLE" : "NOT_AVAILABLE" },
     });
 
@@ -942,6 +939,7 @@ exports.loginWithGoogle = async (req, res) => {
       "email",
       "profile",
       "https://www.googleapis.com/auth/drive.file",
+      "https://www.googleapis.com/auth/spreadsheets",
     ];
 
     const url = oauth2Client.generateAuthUrl({

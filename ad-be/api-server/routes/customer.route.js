@@ -1,6 +1,7 @@
 const { validateRoutePermission } = require("../middleware/routePermission");
 const { SYSTEM_PAGES, PAGE_ACTIONS } = require("../constants/permissions");
 const express = require("express");
+const { withAiCredits } = require("../services/aiCredits/withAiCredits");
 const router = express.Router();
 const {
   login,
@@ -15,6 +16,7 @@ const {
   getAllUsers,
   getAllConfigs,
   getAllSellerConfigs,
+  getAllVendorConfigs,
   customChatBot,
   createSupportTicket,
   getSupportTicket,
@@ -56,15 +58,16 @@ router.post("/getPageFilter", verifyToken, getPageFilter);
 router.post("/getCampaignAndAdGroupAutoSearch", verifyToken, AdTypeModels, getCampaignAndAdGroupAutoSearch);
 router.post("/getCampaignAndAdGroup", verifyToken, AdTypeModels, getCampaignAndAdGroup);
 
-router.post("/get-all-users", verifyToken, validateRoutePermission(SYSTEM_PAGES.USERS, PAGE_ACTIONS.VIEW_ONLY), getAllUsers)
-router.post("/get-all-config", verifyToken, validateRoutePermission(SYSTEM_PAGES.SETTINGS, PAGE_ACTIONS.VIEW_ONLY, [{ pageName: SYSTEM_PAGES.USERS, actionType: PAGE_ACTIONS.VIEW_ONLY }]), getAllConfigs)
-router.post("/get-all-sellerConfig", verifyToken, validateRoutePermission(SYSTEM_PAGES.SETTINGS, PAGE_ACTIONS.VIEW_ONLY, [{ pageName: SYSTEM_PAGES.USERS, actionType: PAGE_ACTIONS.VIEW_ONLY }]), getAllSellerConfigs)
+router.post("/get-all-users", verifyToken, validateRoutePermission(SYSTEM_PAGES.USERS, PAGE_ACTIONS.VIEW_ONLY), getAllUsers);
+router.post("/get-all-config", verifyToken, validateRoutePermission(SYSTEM_PAGES.SETTINGS, PAGE_ACTIONS.VIEW_ONLY, [{ pageName: SYSTEM_PAGES.USERS, actionType: PAGE_ACTIONS.VIEW_ONLY }]), getAllConfigs);
+router.post("/get-all-sellerConfig", verifyToken, validateRoutePermission(SYSTEM_PAGES.SETTINGS, PAGE_ACTIONS.VIEW_ONLY, [{ pageName: SYSTEM_PAGES.USERS, actionType: PAGE_ACTIONS.VIEW_ONLY }]), getAllSellerConfigs);
+router.post("/get-all-vendorConfig", verifyToken, validateRoutePermission(SYSTEM_PAGES.SETTINGS, PAGE_ACTIONS.VIEW_ONLY, [{ pageName: SYSTEM_PAGES.USERS, actionType: PAGE_ACTIONS.VIEW_ONLY }]), getAllVendorConfigs);
 
-router.post("/getadsNotification", verifyToken, getadsNotification)
-router.post("/readAdsNotification", verifyToken, readAdsNotification)
-router.post("/reaAllAdsNotification", verifyToken, readAllAdsNotification)
+router.post("/getadsNotification", verifyToken, getadsNotification);
+router.post("/readAdsNotification", verifyToken, readAdsNotification);
+router.post("/reaAllAdsNotification", verifyToken, readAllAdsNotification);
 
-router.post("/chatbot", verifyToken, customChatBot);
+router.post("/chatbot", verifyToken, withAiCredits("AI_ASSISTANT", customChatBot));
 router.post("/createSupportTicket", ticketLimiter, verifyToken, createSupportTicket);
 router.post("/getSupportTicket", verifyToken, getSupportTicket);
 router.post("/sendSupportTicketMessage", ticketLimiter, verifyToken, sendSupportTicketMessage);

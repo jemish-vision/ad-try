@@ -4,7 +4,7 @@ import { ProfileContext } from "../../../helper/usecontext/useContext";
 import useSpConnection from "../../../helper/hooks/useSpConnection";
 import SpAccountNotConnected from "../../../common/components/SpAccountNotConnected";
 import Filter from "../../../helper/filter/Filter";
-import { ApiGetAllOrders } from "../../../api-wrapper/orders/ApiOrders";
+import { ApiGetAllOrders, ApiSyncVendorOrders } from "../../../api-wrapper/orders/ApiOrders";
 import moment from "moment";
 import { ShadcnDateRangePicker as DateRangePicker } from "../../../components/ui/date-range-picker";
 import { predefinedRanges } from "../../../common/helper/calendarValues/calendarValues";
@@ -12,9 +12,11 @@ import { MultiSelect } from "../../../components/ui/multi-select";
 import { Select as ShadcnSelect, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
 import AgTable from "../../../common/grid/AgTable";
 import { OrdersGrid } from "./OrderTrackingGrid";
-import { Search as SearchIcon } from "lucide-react";
+import { Search as SearchIcon, RefreshCw } from "lucide-react";
 import { MdOutlineClose } from "react-icons/md";
 import { Input } from "../../../components/ui/input";
+import { Button } from "../../../components/ui/button";
+import Toast from "../../../common/helper/toast/Toast";
 
 // ─── Theme ────────────────────────────────────────────────────────────────────
 const P = {
@@ -30,8 +32,6 @@ const P = {
   success: "#16A34A",
 };
 
-
-
 const STATUS_STYLES = {
   PENDING_AVAILABILITY: { label: "Pending Availability", color: "#166534", bg: "#f0fdf4", darkBg: "rgba(22,101,52,0.15)", darkColor: "#86efac" },
   PENDING: { label: "Pending", color: "#b45309", bg: "#fef3c7", darkBg: "rgba(245,158,11,0.15)", darkColor: "#fbbf24" },
@@ -40,6 +40,9 @@ const STATUS_STYLES = {
   SHIPPED: { label: "Payment Complete", color: "#1d4ed8", bg: "#dbeafe", darkBg: "rgba(59,130,246,0.15)", darkColor: "#93bbfd" },
   CANCELLED: { label: "Cancelled", color: "#b91c1c", bg: "#fee2e2", darkBg: "rgba(239,68,68,0.15)", darkColor: "#fca5a5" },
   UNFULFILLABLE: { label: "Unfulfillable", color: "#9d174d", bg: "#fce7f3", darkBg: "rgba(236,72,153,0.15)", darkColor: "#f9a8d4" },
+  NEW: { label: "New PO", color: "#7e22ce", bg: "#f3e8ff", darkBg: "rgba(139,92,246,0.15)", darkColor: "#c4b5fd" },
+  ACKNOWLEDGED: { label: "Acknowledged", color: "#0369a1", bg: "#e0f2fe", darkBg: "rgba(14,165,233,0.15)", darkColor: "#7dd3fc" },
+  CLOSED: { label: "Closed", color: "#1d4ed8", bg: "#dbeafe", darkBg: "rgba(59,130,246,0.15)", darkColor: "#93bbfd" },
 };
 
 const STATUS_OPTIONS = Object.keys(STATUS_STYLES).map(key => {
@@ -60,7 +63,29 @@ const STATUS_OPTIONS = Object.keys(STATUS_STYLES).map(key => {
 const OrderTracking = () => {
   const { t } = useTranslation();
   const { profileId, selectedAdType, selectedDate, setSelectedDate } = useContext(ProfileContext);
-  const { isConnected: isSpConnected, isLoaded: isSpLoaded } = useSpConnection();
+  const { isConnected: isSpConnected, isLoaded: isSpLoaded, isVendor: isSpVendor } = useSpConnection();
+
+  const activeProfile = useMemo(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem('profile')) || {};
+      return stored?.selectedProfile || stored || profileId?.profile || {};
+    } catch {
+      return profileId?.profile || {};
+    }
+  }, [profileId]);
+
+  const isVendorProfile = useMemo(() => {
+    if (isSpVendor) return true;
+    const pType = String(
+      selectedAdType?.type ||
+      selectedAdType?.profileType ||
+      activeProfile?.type ||
+      profileId?.type ||
+      profileId?.accountType ||
+      ''
+    ).toLowerCase();
+    return pType === 'vendor';
+  }, [isSpVendor, selectedAdType, activeProfile, profileId]);
 
   const [isDark, setIsDark] = useState(document.documentElement.getAttribute("data-theme") === "dark");
   useEffect(() => {
@@ -69,8 +94,6 @@ const OrderTracking = () => {
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     return () => observer.disconnect();
   }, []);
-
-
 
   const [isMobile, setIsMobile] = useState(window.innerWidth < 1024);
   const [isNarrow, setIsNarrow] = useState(window.innerWidth < 500);
@@ -86,6 +109,9 @@ const OrderTracking = () => {
   // ── Sticky bar state ──────────────────────────────────────────────────────
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [isSyncing, setIsSyncing] = useState(false);
+  const syncPollTimeoutRef = useRef(null);
+  const activeProfileIdRef = useRef(profileId?.value);
 
   useEffect(() => {
     const handler = setTimeout(() => {
@@ -94,28 +120,56 @@ const OrderTracking = () => {
     return () => clearTimeout(handler);
   }, [search]);
 
-  const [status, setStatus] = useState(["PENDING_AVAILABILITY", "PENDING", "UNSHIPPED", "PARTIALLY_SHIPPED", "SHIPPED", "UNFULFILLABLE"]);
+  const [status, setStatus] = useState(() =>
+    isVendorProfile
+      ? ["NEW", "ACKNOWLEDGED", "CLOSED", "UNSHIPPED", "PARTIALLY_SHIPPED", "SHIPPED"]
+      : ["PENDING_AVAILABILITY", "PENDING", "UNSHIPPED", "PARTIALLY_SHIPPED", "SHIPPED", "UNFULFILLABLE"]
+  );
   const [fulfillmentChannel, setFulfillmentChannel] = useState("ALL");
 
-  const statusOptions = useMemo(() => Object.keys(STATUS_STYLES).map(key => {
-    const st = STATUS_STYLES[key];
-    const translatedLabel = t(st.label);
-    return {
-      value: key,
-      label: translatedLabel,
-      badgeLabel: translatedLabel,
-      searchLabel: translatedLabel,
-      statusColor: st.color,
-      statusBg: st.bg,
-      statusDarkBg: st.darkBg,
-      statusDarkColor: st.darkColor,
+  useEffect(() => {
+    activeProfileIdRef.current = profileId?.value;
+    setGridData([]);
+    setTotalRecords(0);
+    lastFetchParamsRef.current = "";
+    setGridPage(1);
+
+    if (isVendorProfile) {
+      setStatus(["NEW", "ACKNOWLEDGED", "CLOSED", "UNSHIPPED", "PARTIALLY_SHIPPED", "SHIPPED"]);
+    } else {
+      setStatus(["PENDING_AVAILABILITY", "PENDING", "UNSHIPPED", "PARTIALLY_SHIPPED", "SHIPPED", "UNFULFILLABLE"]);
+    }
+
+    return () => {
+      if (syncPollTimeoutRef.current) clearTimeout(syncPollTimeoutRef.current);
     };
-  }), [t]);
+  }, [profileId?.value, isVendorProfile]);
+
+  const statusOptions = useMemo(() => {
+    const keys = isVendorProfile
+      ? ["NEW", "ACKNOWLEDGED", "CLOSED", "UNSHIPPED", "PARTIALLY_SHIPPED", "SHIPPED", "CANCELLED"]
+      : Object.keys(STATUS_STYLES);
+
+    return keys.map((key) => {
+      const st = STATUS_STYLES[key] || { label: key, color: P.neutral600, bg: P.neutral100 };
+      const translatedLabel = t(st.label);
+      return {
+        value: key,
+        label: translatedLabel,
+        badgeLabel: translatedLabel,
+        searchLabel: translatedLabel,
+        statusColor: st.color,
+        statusBg: st.bg,
+        statusDarkBg: st.darkBg,
+        statusDarkColor: st.darkColor,
+      };
+    });
+  }, [t, isVendorProfile]);
   const [orderDateRange, setOrderDateRange] = useState(() => {
     if (selectedDate && Array.isArray(selectedDate) && selectedDate.length >= 2) {
       return [moment(selectedDate[0]).toDate(), moment(selectedDate[1]).toDate()];
     }
-    return [moment().subtract(30, "days").toDate(), new Date()];
+    return [moment().subtract(30, "days").toDate(), moment().subtract(1, "days").toDate()];
   });
 
   useEffect(() => {
@@ -224,15 +278,51 @@ const OrderTracking = () => {
         sortType: order === "desc" ? "DESC" : order === "asc" ? "ASC" : undefined,
       };
       const res = await ApiGetAllOrders(payload);
+      if (activeProfileIdRef.current !== profileId?.value) return;
       if (res?.isSuccess) {
         setGridData(res.data || []);
         setTotalRecords(res.totalRecords || 0);
         setGridPage(page);
+
+        if (res?.syncInProgress) {
+          setIsSyncing(true);
+          clearTimeout(syncPollTimeoutRef.current);
+          syncPollTimeoutRef.current = setTimeout(() => {
+            fetchGrid(page, perPage, col, order, true);
+          }, 6000);
+        } else {
+          setIsSyncing(false);
+        }
       }
     } catch (err) {
       console.error("Orders Grid Error:", err);
     } finally {
       setLoadingGrid(false);
+    }
+  };
+
+  const handleSyncVendorOrders = async () => {
+    if (!profileId?.value || isSyncing) return;
+    setIsSyncing(true);
+    Toast.info(t("Syncing Amazon Vendor Purchase Orders..."));
+    try {
+      const fromDateStr = orderDateRange?.[0] ? moment(orderDateRange[0]).format("YYYY-MM-DD") : undefined;
+      const toDateStr = orderDateRange?.[1] ? moment(orderDateRange[1]).format("YYYY-MM-DD") : undefined;
+      const res = await ApiSyncVendorOrders({
+        profileId: profileId.value,
+        fromDate: fromDateStr,
+        toDate: toDateStr,
+      });
+      if (res?.isSuccess) {
+        Toast.success(res.message || t("Vendor Purchase Orders synced successfully"));
+        fetchGrid(1, gridPerPage, sortCol, sortOrder, true);
+      } else {
+        Toast.error(res?.message || t("Failed to sync Vendor Purchase Orders"));
+      }
+    } catch (err) {
+      Toast.error(err?.message || t("Something went wrong"));
+    } finally {
+      setIsSyncing(false);
     }
   };
 
@@ -310,7 +400,7 @@ const OrderTracking = () => {
             <Input
               type="text"
               value={search}
-              placeholder={t("Search by Order ID, ASIN, SKU, Buyer, Product...")}
+              placeholder={isVendorProfile ? t("Search by PO Number, ASIN, SKU, FC, Product...") : t("Search by Order ID, ASIN, SKU, Buyer, Product...")}
               onChange={(e) => setSearch(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && setDebouncedSearch(search)}
               className="flex-grow border-0 focus-visible:ring-0 focus-visible:ring-offset-0 bg-transparent shadow-none px-0 h-10"
@@ -342,7 +432,9 @@ const OrderTracking = () => {
 
           {/* Right-aligned filters group */}
           <div style={{ display: "flex", flexWrap: "wrap", gap: 12, marginLeft: "auto", justifyContent: "flex-end", flex: "1 1 auto", width: isNarrow ? "100%" : undefined }}>
-            {/* Fulfillment Channel Select */}
+
+            {/* Fulfillment Channel Select (Hidden for Vendor POs) */}
+            {!isVendorProfile && (
             <div id="orders-fulfillment" style={{ flex: "1 1 auto", minWidth: 190, maxWidth: isNarrow ? "100%" : 230, width: isNarrow ? "100%" : undefined }}>
               <ShadcnSelect
                 value={fulfillmentChannel}
@@ -374,6 +466,7 @@ const OrderTracking = () => {
                 </SelectContent>
               </ShadcnSelect>
             </div>
+            )}
 
             {/* Status Multi-Select */}
             <div id="orders-status" style={{ flex: "1 1 auto", minWidth: 200, maxWidth: isNarrow ? "100%" : 280, width: isNarrow ? "100%" : undefined }}>
@@ -463,6 +556,7 @@ const OrderTracking = () => {
             <SpAccountNotConnected feature={t("Orders")} isDark={isDark} />
           ) : (
             <OrdersGrid
+              isVendorProfile={isVendorProfile}
               onRefresh={handleRefresh}
               rowData={gridData}
               totalRecords={totalRecords}

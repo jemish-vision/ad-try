@@ -1,4 +1,6 @@
 import axios from "axios";
+import { newAiRequestId, isCreditsExhausted, creditsExhaustedHtml, notifyAiCreditsChanged, isAiKeyError, aiKeyErrorHtml } from "../../helper/aiCredits/aiCredits";
+import { getAccountScopeHeaders } from "../../helper/accountScopeHeaders";
 
 const api = `${process.env.REACT_APP_API_BASE}/api/customer/`;
 const authToken = localStorage.getItem("sellerToken");
@@ -58,7 +60,7 @@ const ApiSiteTourCompleted = (data) => {
 
 const ApiCustomChatBot = (data) => {
   return axios.post(`${api}chatbot`, data, { headers: { ...headers } })
-    .then((res) => res.data)
+    .then((res) => (isAiKeyError(res.data) ? { ...res.data, replyMessage: aiKeyErrorHtml(res.data) } : res.data))
     .catch((error) => ({
       ...(error.response?.data || {}),
       replyMessage: error.response?.data?.replyMessage || "I could not load this report right now. Please try again in a moment.",
@@ -66,7 +68,17 @@ const ApiCustomChatBot = (data) => {
     }));
 };
 
-const ApiCustomChatBotStream = async ({ data, signal, onStatus, onReport, onToken, onDone, onError }) => {
+const ApiCustomChatBotStream = async ({ data, signal, onStatus, onReport, onToken, onDone: onDoneRaw, onError }) => {
+  // AI credits: show a translated "out of credits" reply, and refresh the credit badges after every answer.
+  const onDone = (payload) => {
+    const res = isCreditsExhausted(payload)
+      ? { ...payload, replyMessage: creditsExhaustedHtml() }
+      : isAiKeyError(payload) // the organization's own AI key couldn't be used
+        ? { ...payload, replyMessage: aiKeyErrorHtml(payload) }
+        : payload;
+    onDoneRaw?.(res);
+    notifyAiCreditsChanged();
+  };
   try {
     const token = localStorage.getItem("sellerToken");
     const response = await fetch(`${api}chatbot`, {
@@ -76,6 +88,9 @@ const ApiCustomChatBotStream = async ({ data, signal, onStatus, onReport, onToke
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
         Authorization: `Bearer ${token}`,
+        // One id per message: a repeated submit is never charged twice (AI credits)
+        "X-AI-Request-Id": newAiRequestId(),
+        ...getAccountScopeHeaders(),
       },
       body: JSON.stringify({ ...data, stream: true }),
     });
@@ -84,7 +99,8 @@ const ApiCustomChatBotStream = async ({ data, signal, onStatus, onReport, onToke
       throw new Error(`HTTP ${response.status}`);
     }
 
-    if (!response.body) {
+    const contentType = response.headers.get("content-type") || "";
+    if (!contentType.includes("text/event-stream") || !response.body) {
       const fallback = await response.json();
       onDone?.(fallback);
       return fallback;
@@ -93,6 +109,7 @@ const ApiCustomChatBotStream = async ({ data, signal, onStatus, onReport, onToke
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let isDoneDispatched = false;
 
     while (true) {
       const { done, value } = await reader.read();
@@ -126,11 +143,35 @@ const ApiCustomChatBotStream = async ({ data, signal, onStatus, onReport, onToke
           } else if (eventType === "token") {
             onToken?.(parsed.delta);
           } else if (eventType === "done") {
+            isDoneDispatched = true;
             onDone?.(parsed);
           } else if (eventType === "error") {
+            isDoneDispatched = true;
             onError?.(parsed);
+            notifyAiCreditsChanged();
           }
         } catch (_) {}
+      }
+    }
+
+    if (!isDoneDispatched) {
+      if (buffer.trim()) {
+        try {
+          let eventType = "message";
+          let dataPayload = "";
+          for (const line of buffer.split("\n")) {
+            if (line.startsWith("event: ")) eventType = line.slice(7).trim();
+            else if (line.startsWith("data: ")) dataPayload = line.slice(6);
+          }
+          if (dataPayload) {
+            const parsed = JSON.parse(dataPayload);
+            if (eventType === "done") { isDoneDispatched = true; onDone?.(parsed); }
+            else if (eventType === "error") { isDoneDispatched = true; onError?.(parsed); }
+          }
+        } catch (_) {}
+      }
+      if (!isDoneDispatched) {
+        onDone?.({ replyMessage: "Response complete." });
       }
     }
   } catch (err) {

@@ -17,6 +17,12 @@ const pageSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    userType: {
+      type: String,
+      enum: ["vendor", "seller", "both"],
+      default: "both",
+      trim: true,
+    },
     isActive: {
       type: Boolean,
       trim: true,

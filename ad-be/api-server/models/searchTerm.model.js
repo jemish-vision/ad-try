@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const { calcMetrics } = require("../helper/common");
+const { nullableSearchTermIndex } = require("../constants/queryPerformanceIndexes");
 
 const searchTermReportSchema = new mongoose.Schema(
     {
@@ -115,56 +116,22 @@ const searchTermReportSchema = new mongoose.Schema(
             trim: true,
             default: 0,
         },
+    lastImportRunId: {
+      type: String,
+      trim: true,
+    },
+    importSourceVersion: {
+      type: Number,
+    },
     },
     {
         timestamps: true,
     }
 );
 
-// Uniqueness / upsert
-searchTermReportSchema.index(
-    { configId: 1, profileId: 1, reportDate: 1, campaignId: 1, adGroupId: 1, keywordId: 1, searchTerm: 1 },
-    { unique: true }
-);
-
-// Core filters
-searchTermReportSchema.index({ configId: 1, profileId: 1, reportDate: -1 });
-
 // Drilldowns
 searchTermReportSchema.index({ configId: 1, profileId: 1, campaignId: 1, reportDate: -1 });
 searchTermReportSchema.index({ configId: 1, profileId: 1, adGroupId: 1, reportDate: -1 });
-
-searchTermReportSchema.index({
-    campaignId: 1,
-    adGroupId: 1,
-    keywordId: 1,
-    searchTerm: 1,
-    profileId: 1,
-    reportDate: -1
-});
-
-searchTermReportSchema.index({
-    campaignId: 1,
-    adGroupId: 1,
-    keywordId: 1,
-    searchTerm: 1,
-    profileId: 1,
-    reportDate: -1,
-    impressions: 1,
-    clicks: 1,
-    orders: 1,
-    spend: 1,
-    sales: 1
-});
-
-searchTermReportSchema.index({
-    configId: 1,
-    profileId: 1,
-    reportDate: -1,
-    searchTerm: 1,
-    campaignId: 1,
-    adGroupId: 1
-}, { name: "keyword_suggestion_main" });
 
 searchTermReportSchema.index({
     configId: 1,
@@ -172,6 +139,15 @@ searchTermReportSchema.index({
     keywordType: 1,
     reportDate: -1
 }, { name: "keywordType_filter" });
+
+searchTermReportSchema.index({
+    configId: 1,
+    profileId: 1,
+    sales: 1,
+    reportDate: -1,
+    keywordType: 1,
+    searchTerm: 1
+}, { name: "sales_keywordType_covering" });
 
 searchTermReportSchema.index({
     configId: 1,
@@ -233,6 +209,9 @@ searchTermReportSchema.index({
     spend: 1,
     sales: 1
 }, { name: "optimized_searchterms_aggregation" });
+
+// Isolate legacy rows whose compound grouping identity cannot be read from a covering index.
+searchTermReportSchema.index(...nullableSearchTermIndex);
 
 // TTL index for 396-day data retention
 searchTermReportSchema.index({ createdAt: 1 }, { expireAfterSeconds: 34214400 });

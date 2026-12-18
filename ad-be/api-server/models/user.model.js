@@ -25,7 +25,7 @@ const userSchema = new mongoose.Schema(
       select: false,
     },
     phoneNumber: {
-      type: Number,
+      type: String,
       trim: true,
     },
     roleId: {
@@ -77,6 +77,10 @@ const userSchema = new mongoose.Schema(
     twoFactorLastUsed: {
       type: Date,
       default: null,
+    },
+    isMockUser: {
+      type: Boolean,
+      default: false,
     },
   },
   {

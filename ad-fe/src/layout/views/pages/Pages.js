@@ -5,6 +5,7 @@ import { useEffect, useState, useRef, useCallback } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "../../../components/ui/dialog";
 import { Input } from "../../../components/ui/input";
 import { Switch } from "../../../components/ui/switch";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
 import AgTable from "../../../common/grid/AgTable";
 import { firstPageRows, paginationRowsPerPageOptions } from "../../../helper/table/TableStyle";
 import { ApiGetAllPages, ApiCreatePages, ApiUpdatePages, ApiRemovePages, ApiStatusChangePages } from "../../../api-wrapper/ApiPages";
@@ -15,7 +16,7 @@ import { AppTooltip } from "../../../components/ui/AppTooltip";
 // ─── Add / Edit Page Modal ────────────────────────────────────────────────────
 const PageFormModal = ({ show, onClose, onSave, selectedPage }) => {
   const isEdit = !!selectedPage;
-  const [form, setForm] = useState({ pageSlug: "", pageName: "", displayName: "", order: 0 });
+  const [form, setForm] = useState({ pageSlug: "", pageName: "", displayName: "", order: 0, userType: "both" });
 
   useEffect(() => {
     if (selectedPage) {
@@ -24,9 +25,10 @@ const PageFormModal = ({ show, onClose, onSave, selectedPage }) => {
         pageName: selectedPage.pageName || "",
         displayName: selectedPage.displayName || "",
         order: selectedPage.order !== undefined ? selectedPage.order : 0,
+        userType: selectedPage.userType || "both",
       });
     } else {
-      setForm({ pageSlug: "", pageName: "", displayName: "", order: 0 });
+      setForm({ pageSlug: "", pageName: "", displayName: "", order: 0, userType: "both" });
     }
   }, [selectedPage, show]);
 
@@ -34,7 +36,12 @@ const PageFormModal = ({ show, onClose, onSave, selectedPage }) => {
     if (!form.pageSlug.trim()) return Toast.error(t("Page slug is required"));
     if (!form.pageName.trim()) return Toast.error(t("Page name is required"));
     if (!form.displayName.trim()) return Toast.error(t("Display name is required"));
-    onSave(isEdit ? { ...form, order: Number(form.order) || 0, _id: selectedPage._id, id: selectedPage._id } : { ...form, order: Number(form.order) || 0 });
+    const payload = {
+      ...form,
+      order: Number(form.order) || 0,
+      userType: form.userType || "both",
+    };
+    onSave(isEdit ? { ...payload, _id: selectedPage._id, id: selectedPage._id } : payload);
   };
 
   return (
@@ -91,6 +98,24 @@ const PageFormModal = ({ show, onClose, onSave, selectedPage }) => {
               value={form.order}
               onChange={(e) => setForm((p) => ({ ...p, order: e.target.value }))}
             />
+          </div>
+          <div id="user-type-field" className="mb-3">
+            <label className="mb-2 block font-semibold text-sm text-slate-800 dark:text-slate-200">
+              {t("User Type")}
+            </label>
+            <Select
+              value={form.userType}
+              onValueChange={(val) => setForm((p) => ({ ...p, userType: val }))}
+            >
+              <SelectTrigger className="w-full">
+                <SelectValue placeholder={t("Select user type")} />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="vendor">{t("Vendor")}</SelectItem>
+                <SelectItem value="seller">{t("Seller")}</SelectItem>
+                <SelectItem value="both">{t("Vendor & Seller")}</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
         </div>
         <DialogFooter style={{ borderTop: "1px solid var(--glass-border, rgba(148, 163, 184, 0.15))", padding: "12px 24px" }}>
@@ -347,6 +372,40 @@ const Pages = () => {
           <div style={{ display: "flex", alignItems: "center", padding: "10px 8px" }}>
             <span style={{ color: "var(--text-primary)", fontWeight: "600", fontSize: "13px" }}>
               {row.order ?? 0}
+            </span>
+          </div>
+        );
+      },
+    },
+    {
+      headerName: t("USER TYPE"),
+      field: "userType",
+      title: t("USER TYPE"),
+      minWidth: 150,
+      sortable: true,
+      resizable: true,
+      wrapText: true,
+      autoHeight: true,
+      cellRenderer: (params) => {
+        const row = params.data;
+        if (!row) return null;
+        const type = (row.userType || "both").toLowerCase().trim();
+
+        let badgeStyle = "bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800";
+        let label = t("Vendor & Seller");
+
+        if (type === "vendor") {
+          badgeStyle = "bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300 border-amber-200 dark:border-amber-800";
+          label = t("Vendor");
+        } else if (type === "seller") {
+          badgeStyle = "bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300 border-blue-200 dark:border-blue-800";
+          label = t("Seller");
+        }
+
+        return (
+          <div style={{ display: "flex", alignItems: "center", padding: "10px 8px" }}>
+            <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[12px] font-semibold border ${badgeStyle}`}>
+              {label}
             </span>
           </div>
         );

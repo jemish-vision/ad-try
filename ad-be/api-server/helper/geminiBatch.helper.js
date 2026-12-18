@@ -37,8 +37,8 @@ async function resizeToExact(base64, size) {
 /**
  * Submits an asynchronous batch image generation request to Google Gemini Batch API (50% cost discount)
  */
-exports.submitAPlusImageBatchJob = async ({ imageModules = [], productRef = null, type = "basic" }) => {
-  const apiKey = process.env.GOOGLE_AI_STUDIO_KEY;
+exports.submitAPlusImageBatchJob = async ({ imageModules = [], productRef = null, type = "basic", apiKey = process.env.GOOGLE_AI_STUDIO_KEY }) => {
+  // apiKey: the platform's key, or the organization's own Gemini key (the job is then polled with it)
   if (!apiKey) throw new Error("GOOGLE_AI_STUDIO_KEY is not configured");
 
   const model = IMAGE_MODEL();
@@ -71,7 +71,8 @@ exports.submitAPlusImageBatchJob = async ({ imageModules = [], productRef = null
     };
   });
 
-  const batchEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:batchGenerateContent?key=${apiKey}`;
+  // The key goes in a header, not the URL, so it never ends up in proxy or request logs
+  const batchEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:batchGenerateContent`;
 
   const payload = {
     batch: {
@@ -85,7 +86,7 @@ exports.submitAPlusImageBatchJob = async ({ imageModules = [], productRef = null
 
   try {
     const res = await axios.post(batchEndpoint, payload, {
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
       timeout: 60000,
     });
 
@@ -95,11 +96,12 @@ exports.submitAPlusImageBatchJob = async ({ imageModules = [], productRef = null
       log_type: "info",
     });
 
+    const immediateResponses = extractBatchResponses(res.data);
     return {
       batchJobName,
       rawResponse: res.data,
-      isImmediate: Boolean(res.data?.response?.responses || res.data?.responses),
-      responses: res.data?.response?.responses || res.data?.responses || null,
+      isImmediate: immediateResponses.length > 0,
+      responses: immediateResponses.length ? immediateResponses : null,
     };
   } catch (error) {
     write_logs({
@@ -113,37 +115,55 @@ exports.submitAPlusImageBatchJob = async ({ imageModules = [], productRef = null
 /**
  * Polls Google Gemini Batch Job status
  */
-exports.checkBatchJobStatus = async (batchJobName) => {
-  const apiKey = process.env.GOOGLE_AI_STUDIO_KEY;
+exports.checkBatchJobStatus = async (batchJobName, apiKey = process.env.GOOGLE_AI_STUDIO_KEY) => {
+  // apiKey: the key the job was submitted with (the platform's or the organization's own)
   if (!apiKey) throw new Error("GOOGLE_AI_STUDIO_KEY is not configured");
 
   // Ensure batchJobName has proper prefix
   const cleanName = batchJobName.startsWith("batches/") ? batchJobName : `batches/${batchJobName}`;
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/${cleanName}?key=${apiKey}`;
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/${cleanName}`;
 
-  const res = await axios.get(endpoint, { timeout: 30000 });
+  const res = await axios.get(endpoint, { timeout: 30000, headers: { "x-goog-api-key": apiKey } });
   const data = res.data;
 
   const state = data?.metadata?.state || data?.state || data?.status || "BATCH_STATE_RUNNING";
+  const responses = extractBatchResponses(data);
   const isCompleted =
     state === "BATCH_STATE_SUCCEEDED" ||
     state === "SUCCEEDED" ||
     state === "COMPLETED" ||
-    Boolean(data?.response?.responses || data?.responses);
+    Boolean(data?.done && !data?.error) ||
+    responses.length > 0;
   const isFailed =
     state === "BATCH_STATE_FAILED" ||
     state === "FAILED" ||
     state === "BATCH_STATE_CANCELLED" ||
-    state === "CANCELLED";
+    state === "CANCELLED" ||
+    Boolean(data?.error);
 
   return {
     state,
     isCompleted,
     isFailed,
     error: data?.error?.message || data?.metadata?.error?.message || null,
-    responses: data?.response?.responses || data?.responses || data?.output?.responses || [],
+    responses,
   };
 };
+
+exports.extractBatchResponses = extractBatchResponses;
+
+function extractBatchResponses(data) {
+  const inline =
+    data?.response?.inlinedResponses?.inlinedResponses ||
+    data?.response?.inlinedResponses ||
+    data?.metadata?.output?.inlinedResponses?.inlinedResponses ||
+    data?.metadata?.output?.inlinedResponses ||
+    data?.output?.inlinedResponses?.inlinedResponses ||
+    data?.output?.inlinedResponses;
+  if (Array.isArray(inline)) return inline;
+  const legacy = data?.response?.responses || data?.responses || data?.output?.responses;
+  return Array.isArray(legacy) ? legacy : [];
+}
 
 /**
  * Processes completed batch image data and saves it locally

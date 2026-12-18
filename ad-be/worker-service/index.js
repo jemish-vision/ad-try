@@ -12,7 +12,8 @@ const { cronNegativeListingFromAmazon } = require('../api-server/controllers/key
 const { cronGeneratePlacementReport, CronPlacementRule } = require("../api-server/controllers/placement.controller");
 const { cronGenerateSearchTermReport } = require('../api-server/controllers/searchTerm.controller');
 const { cronGenerateTargetingReport, cronListTargetingFromAmazon, CronTargetingRule } = require("../api-server/controllers/targeting.controller");
-const { cronGenerateOrderReport, SyncProductListing, cronRequestReview, cronBestSellerRank, monitorInventory, cronGenerateRefundReport, cronGenerateOrderListing } = require("../api-server/controllers/order.controller");
+const { cronGenerateOrderReport, SyncProductListing, cronVendorCatalogSync, cronVendorOrderSync, cronRequestReview, cronBestSellerRank, monitorInventory, cronGenerateRefundReport, cronGenerateOrderListing } = require("../api-server/controllers/order.controller");
+const { cronVendorRemittanceSync } = require("../api-server/controllers/vendorReturns.controller");
 const { cronBudgetRulesSchedules } = require("../api-server/controllers/budgetRules.controller");
 const { updateAccessToken, SyncPastData, cronDisconnectReminder } = require('../api-server/controllers/config.controller');
 const { resetStuckSyncRecords } = require('../api-server/controllers/organization.controller');
@@ -20,8 +21,9 @@ const { cronBestPerformerGoogleReportGenerate, cronKeywordAnalysisReportGenerate
 const { cronDaypartingRule } = require("../api-server/controllers/daypartingstretegy.controller");
 const { cronSendSubscriptionRenewalEmail } = require("../api-server/controllers/user.controller");
 const { cronHolidayReminder, cronSpecialDayReminder, cronApplyHolidayProtection } = require("../api-server/controllers/holiday.controller");
-const { cronGenerateInvetoryReport, cronGenerateSalesReport, cronDetectDeadInventory, cronInventoryForecastAlerts } = require("../api-server/controllers/inventory.controller");
-const { cronListCouponFromAmazon } = require("../api-server/controllers/coupon.controller");
+const { cronGenerateInvetoryReport, cronGenerateVendorInventoryReport, cronGenerateSalesReport, cronDetectDeadInventory, cronInventoryForecastAlerts } = require("../api-server/controllers/inventory.controller");
+const { cronListCouponFromAmazon, cronListVendorCouponFromAmazon } = require("../api-server/controllers/coupon.controller");
+const { cronVendorSalesSync } = require("../api-server/services/vendorProfitAnalysis.service");
 const { cronSyncDealPerformance } = require("../api-server/controllers/deals.controller");
 const { cronUnlockStuckRules } = require("../api-server/services/stuckRulesCleanup.service");
 
@@ -39,7 +41,7 @@ const { cronWeeklyPerformanceEmail } = require("../api-server/controllers/dashbo
 const { runRecommendationSnapshot, cronRecommendationSnapshot } = require("../api-server/controllers/recommendation.controller");
 const { cronGenerateReimbursementReport, cronGenerateShipmentQueueReport, cronReminderForReimbursement } = require("../api-server/controllers/reconciliationReimbursement.controller");
 const { cronGenerateTransactionsReport } = require("../api-server/controllers/transactions.controller");
-const { cronFetchCompetitorsFromAmazon } = require("../api-server/controllers/products.controller");
+const { cronFetchCompetitorsFromAmazon, cronFetchVendorCompetitors } = require("../api-server/controllers/products.controller");
 const { cronFetchAPlusContentFromAmazon } = require("../api-server/controllers/aplusContent.controller");
 const { cronDeleteExpiredAccountsData } = require("../api-server/services/accountDataCleanup.service");
 const { cronBrandAnalytics } = require("../api-server/controllers/brandAnalytics.controller");
@@ -123,6 +125,22 @@ const taskHandlers = {
         await runJobSafely(CRON_JOBS.PRODUCTS_LISTING, SyncProductListing);
     },
 
+    "AmazonVendorCatalog&BSRSync": async () => { //0 0 3 * * *
+        await runJobSafely(CRON_JOBS.AMAZON_VENDOR_CATALOG_SYNC, cronVendorCatalogSync);
+    },
+
+    AmazonVendorCatalogBSRSync: async () => { //0 0 3 * * *
+        await runJobSafely(CRON_JOBS.AMAZON_VENDOR_CATALOG_SYNC, cronVendorCatalogSync);
+    },
+
+    AmazonVendorPurchaseOrdersSync: async () => { //0 0 */3 * * *
+        await runJobSafely(CRON_JOBS.AMAZON_VENDOR_ORDER_SYNC, cronVendorOrderSync);
+    },
+
+    VendorRemittanceSync: async () => { //0 30 5 * * *
+        await runJobSafely(CRON_JOBS.VENDOR_REMITTANCE_SYNC, cronVendorRemittanceSync);
+    },
+
     ReviewRequest: async () => { //0 45 4 * * *
         await runJobSafely("Review Request", cronRequestReview);
     },
@@ -160,8 +178,20 @@ const taskHandlers = {
         await runJobSafely(CRON_JOBS.SYNC_INVENTORY, cronGenerateInvetoryReport);
     },
 
+    SyncVendorInventory: async () => { //0 0 4 * * *
+        await runJobSafely(CRON_JOBS.SYNC_VENDOR_INVENTORY, cronGenerateVendorInventoryReport);
+    },
+
     SyncCoupons: async () => { //0 25 */1 * * *
         await runJobSafely(CRON_JOBS.SYNC_COUPONS, cronListCouponFromAmazon);
+    },
+
+    SyncVendorCoupons: async () => { //0 30 */4 * * *
+        await runJobSafely(CRON_JOBS.SYNC_VENDOR_COUPONS, cronListVendorCouponFromAmazon);
+    },
+
+    AmazonVendorSalesSync: async () => { //0 15 */3 * * *
+        await runJobSafely(CRON_JOBS.AMAZON_VENDOR_SALES_SYNC, cronVendorSalesSync);
     },
 
     SalesReport: async () => { //0 24 */1 * * *
@@ -283,6 +313,10 @@ const taskHandlers = {
         await runJobSafely(CRON_JOBS.COMPETITOR_ANALYSIS, cronFetchCompetitorsFromAmazon);
     },
 
+    VendorCompetitorAnalysis: async () => { //0 30 6 * * *
+        await runJobSafely(CRON_JOBS.VENDOR_COMPETITOR_ANALYSIS, cronFetchVendorCompetitors);
+    },
+
     APlusContentSync: async () => { //0 40 */1 * * *
         await runJobSafely(CRON_JOBS.APLUS_CONTENT_SYNC, cronFetchAPlusContentFromAmazon);
     },
@@ -392,7 +426,6 @@ const startCronChangeStream = () => {
     }
 
     cronChangeStream = cronJobSchema.watch([], options);
-
 
     cronChangeStream.on("change", async (data) => {
         try {
@@ -629,10 +662,9 @@ setInterval(async () => {
         await cronUnlockStuckRules();
     });
 
-    await processQueue();
+    await processQueue();  
 
 })();
-
 
 process.on("unhandledRejection", async (reason) => {
     cron_logs({

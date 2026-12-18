@@ -23,7 +23,8 @@ exports.getAllPage = async (req, res) => {
       filter.$or = [
         { pageName: { $regex: new RegExp(RegExp.escape(`${search}`?.trim()), "i") } },
         { pageSlug: { $regex: new RegExp(RegExp.escape(`${search}`?.trim()), "i") } },
-        { displayName: { $regex: new RegExp(RegExp.escape(`${search}`?.trim()), "i") } }
+        { displayName: { $regex: new RegExp(RegExp.escape(`${search}`?.trim()), "i") } },
+        { userType: { $regex: new RegExp(RegExp.escape(`${search}`?.trim()), "i") } }
       ];
     }
 
@@ -46,6 +47,7 @@ exports.getAllPage = async (req, res) => {
           displayName: 1,
           order: 1,
           isActive: 1,
+          userType: { $ifNull: ["$userType", "both"] },
           createdAt: 1,
           updatedAt: 1,
           actions: {
@@ -82,7 +84,7 @@ exports.getAllPage = async (req, res) => {
 
 exports.createPage = async (req, res) => {
   try {
-    const { pageSlug, pageName, displayName, order = 0 } = req.body;
+    const { pageSlug, pageName, displayName, order = 0, userType = "both" } = req.body;
 
     if (!pageSlug || !pageName || !displayName) {
       return res.status(203).json({ isSuccess: false, message: "Page Slug, Name and Display Name are required" });
@@ -91,7 +93,21 @@ exports.createPage = async (req, res) => {
     const existingPage = await pagesSchema.findOne({ $or: [{ pageName: pageName.trim() }, { pageSlug: pageSlug.trim() }] });
     if (existingPage) return res.status(203).json({ isSuccess: false, message: "Page already exists" });
 
-    const page = await pagesSchema.create({ pageSlug: pageSlug.trim(), pageName: pageName.trim(), displayName: displayName.trim(), order: Number(order) || 0, isActive: true });
+    let normalizedUserType = "both";
+    if (userType === "vendor" || userType === "seller" || userType === "both") {
+      normalizedUserType = userType;
+    } else if (typeof userType === "string" && userType.toLowerCase().includes("vendor") && userType.toLowerCase().includes("seller")) {
+      normalizedUserType = "both";
+    }
+
+    const page = await pagesSchema.create({
+      pageSlug: pageSlug.trim(),
+      pageName: pageName.trim(),
+      displayName: displayName.trim(),
+      order: Number(order) || 0,
+      userType: normalizedUserType,
+      isActive: true
+    });
 
     const defaultActions = ["View Only", "Create", "Update", "Remove"];
     const actionsPayload = defaultActions.map((actionType) => ({
@@ -124,7 +140,7 @@ exports.createPage = async (req, res) => {
 
 exports.updatePage = async (req, res) => {
   try {
-    const { _id, id, pageId, pageSlug, pageName, displayName, order } = req.body;
+    const { _id, id, pageId, pageSlug, pageName, displayName, order, userType } = req.body;
     const targetId = _id || id || pageId;
     if (!targetId) return res.status(203).json({ isSuccess: false, message: "Page document ID is required" });
 
@@ -134,7 +150,29 @@ exports.updatePage = async (req, res) => {
     const existingPage = await pagesSchema.findOne({ _id: { $ne: targetId }, $or: [{ pageName: pageName.trim() }, { pageSlug: pageSlug.trim() }] });
     if (existingPage) return res.status(203).json({ isSuccess: false, message: "Page with this Name or Slug already exists" });
 
-    await pagesSchema.updateOne({ _id: targetId }, { $set: { pageSlug: pageSlug.trim(), pageName: pageName.trim(), displayName: displayName.trim(), ...(order !== undefined && { order: Number(order) || 0 }) } });
+    let normalizedUserType;
+    if (userType !== undefined) {
+      if (userType === "vendor" || userType === "seller" || userType === "both") {
+        normalizedUserType = userType;
+      } else if (typeof userType === "string" && userType.toLowerCase().includes("vendor") && userType.toLowerCase().includes("seller")) {
+        normalizedUserType = "both";
+      } else {
+        normalizedUserType = "both";
+      }
+    }
+
+    await pagesSchema.updateOne(
+      { _id: targetId },
+      {
+        $set: {
+          pageSlug: pageSlug.trim(),
+          pageName: pageName.trim(),
+          displayName: displayName.trim(),
+          ...(order !== undefined && { order: Number(order) || 0 }),
+          ...(normalizedUserType !== undefined && { userType: normalizedUserType }),
+        }
+      }
+    );
 
     return res.status(200).json({
       isSuccess: true,
@@ -276,7 +314,7 @@ exports.getPageById = async (req, res) => {
         }
         const getUserPermission = await permissionSchema
           .findOne({ userId })
-          .populate("pages.pageId", { pageName: 1, pageSlug: 1, displayName: 1, order: 1 })
+          .populate("pages.pageId", { pageName: 1, pageSlug: 1, displayName: 1, order: 1, userType: 1 })
           .populate("pages.allocatedActions.actionId", { actionType: 1 });
         let permissionData;
         if (getUserPermission) {
@@ -339,7 +377,7 @@ exports.listRemainingPages = async (req, res) => {
     const userId = req.body.userId;
     const getUserPermission = await permissionSchema
       .findOne({ userId })
-      .populate("pages.pageId", { pageName: 1, pageSlug: 1, displayName: 1, order: 1 })
+      .populate("pages.pageId", { pageName: 1, pageSlug: 1, displayName: 1, order: 1, userType: 1 })
       .populate("pages.allocatedActions.actionId", { actionType: 1 });
     let permissionData;
     if (getUserPermission) {

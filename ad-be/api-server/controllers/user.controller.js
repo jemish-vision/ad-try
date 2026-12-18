@@ -1,3 +1,4 @@
+const cronJobHistorySchema = require("../models/cronJobHistory.model");
 const moment = require("moment-timezone");
 const bcrypt = require("bcrypt");
 const crypto = require("crypto");
@@ -19,7 +20,7 @@ const packageSchema = require("../models/packages.model");
 const subscriptionSchema = require("../models/subscriptions.model");
 const subscriptionHistorySchema = require("../models/subscriptionHistories.model");
 const googleconfigSchema = require("../models/googleconfig.model");
-const auditLogSchema = require("../models/auditLog.model");
+const { writeAuditEvent } = require("../helpers/auditHelper");
 const organizationSchema = require("../models/organization.model");
 const userInvitationSchema = require("../models/userInvitation.model");
 const roleBasedPermissionSchema = require("../models/roleBasedPermission.model");
@@ -38,6 +39,11 @@ const { write_logs } = require("../../winston/subscription/logger");
 const { generateOtp, encryptData } = require("../helper/common");
 const { buildOtpVerificationEmail } = require("../../emailTemplate/buildOtpVerificationEmail");
 const { ROLES } = require("../constants/roles");
+const { getPricingContext, priceForPlan, toMinorUnits, fromMinorUnits } = require("../helper/regionalPricing");
+const { clearAuthCache } = require("../middleware/user.auth");
+const { ensureMockDataSeeded } = require("../services/mockTestingData.service");
+
+const { parseAndValidatePhone } = require("../helper/phone.helper");
 
 exports.registortUser = async (req, res) => {
   const {
@@ -46,9 +52,15 @@ exports.registortUser = async (req, res) => {
     email,
     password,
     phoneNumber,
+    countryCode,
     invitationToken,
   } = req.body;
   try {
+    const phoneResult = parseAndValidatePhone(phoneNumber, countryCode || "IN");
+    if (!phoneResult.isValid) {
+      return res.status(203).send({ message: phoneResult.message, isSuccess: false });
+    }
+
     const findEmail = await userSchema.findOne({ email }).lean();
     if (findEmail) {
       return res.status(203).send({ message: "Email is already existing!", isSuccess: false });
@@ -61,7 +73,7 @@ exports.registortUser = async (req, res) => {
       fullName,
       email,
       password: Password,
-      phoneNumber,
+      phoneNumber: phoneResult.e164,
       roleId: role?._id,
       isVerify: false,
     });
@@ -100,7 +112,7 @@ exports.registortUser = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[registortUser Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[registortUser Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
 
     return res.status(203).send({
       error: "An internal server error occurred",
@@ -144,7 +156,7 @@ exports.sendOtp = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[sendOtp Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[sendOtp Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       message: "An internal server error occurred",
       isSuccess: false,
@@ -184,7 +196,7 @@ exports.verifyOtp = async (req, res) => {
       isSuccess: true,
     });
   } catch (error) {
-      write_logs({ message: `[verifyOtp Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[verifyOtp Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       message: "An internal server error occurred",
       isSuccess: false,
@@ -241,7 +253,7 @@ exports.forgotPassword = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[forgotPassword Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[forgotPassword Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     console.error("Forgot Password Error:", error);
 
     return res.status(500).send({
@@ -288,7 +300,8 @@ exports.resetPassword = async (req, res) => {
       }
     );
 
-    await auditLogSchema.create({
+    await writeAuditEvent({
+      req,
       userId: user._id,
       event: "PASSWORD_CHANGE",
       message: "Password reset successfully",
@@ -302,7 +315,7 @@ exports.resetPassword = async (req, res) => {
       isSuccess: true,
     });
   } catch (error) {
-      write_logs({ message: `[resetPassword Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[resetPassword Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again",
       isSuccess: false,
@@ -336,8 +349,13 @@ exports.createUser = async (req, res) => {
       phoneNumber,
       roleId,
       companyName,
+      isMockUser: Boolean(req.body.isMockUser),
     });
     await newUser.save();
+    req.auditChange = {
+      resourceType: "user", resourceId: String(newUser._id),
+      newValue: { fullName: newUser.fullName, roleId: newUser.roleId, isMockUser: newUser.isMockUser }
+    };
 
     return res.status(200).send({
       message: "User added successfully.",
@@ -346,7 +364,7 @@ exports.createUser = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[createUser Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[createUser Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
 
     return res.status(203).send({
       error: "An internal server error occurred",
@@ -399,9 +417,11 @@ exports.updateUser = async (req, res) => {
         ...(fullName && { fullName }),
         ...(phoneNumber && { phoneNumber }),
         ...(allowRoleIdUpdate && { roleId }),
-        ...(companyName && { companyName })
+        ...(companyName && { companyName }),
+        ...(typeof req.body.isMockUser === "boolean" && { isMockUser: req.body.isMockUser }),
       }
     });
+    clearAuthCache(userId);
 
     if (companyName) {
       await organizationSchema.updateOne({ userId: userId }, { $set: { organizationName: companyName } });
@@ -415,6 +435,17 @@ exports.updateUser = async (req, res) => {
         { upsert: true }
       );
     }
+    const trackedChanges = {
+      ...(fullName && { fullName }),
+      ...(companyName && { companyName }),
+      ...(allowRoleIdUpdate && { roleId }),
+      ...(typeof req.body.isMockUser === "boolean" && { isMockUser: req.body.isMockUser }),
+    };
+    req.auditChange = {
+      resourceType: "user", resourceId: String(user._id),
+      previousValue: Object.fromEntries(Object.keys(trackedChanges).map(field => [field, user[field] ?? null])),
+      newValue: trackedChanges, metadata: { phoneNumberChanged: Boolean(phoneNumber && phoneNumber !== user.phoneNumber) }
+    };
 
     return res.status(200).send({
       message: "User profile updated successfully.",
@@ -422,11 +453,54 @@ exports.updateUser = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[updateUser Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[updateUser Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
       error: "An internal server error occurred",
+    });
+  }
+};
+
+exports.toggleMockMode = async (req, res) => {
+  try {
+    const targetUserId = req.body.userId || req.user?._id;
+    if (!targetUserId) {
+      return res.status(400).send({ isSuccess: false, message: "User ID is required." });
+    }
+
+    const isOwnerOrAdmin = req?.role?.roleName === ROLES.SUPER_ADMIN || req?.role?.roleName === ROLES.ADMIN;
+    if (!isOwnerOrAdmin && String(targetUserId) !== String(req.user?._id)) {
+      return res.status(403).send({ isSuccess: false, message: "Forbidden: You cannot modify another user's mock mode." });
+    }
+
+    const user = await userSchema.findById(targetUserId).lean();
+    if (!user) {
+      return res.status(404).send({ isSuccess: false, message: "User not found." });
+    }
+
+    const nextMockFlag =
+      typeof req.body.isMockUser === "boolean" ? req.body.isMockUser : !Boolean(user.isMockUser);
+
+    await userSchema.updateOne({ _id: targetUserId }, { $set: { isMockUser: nextMockFlag } });
+    clearAuthCache(targetUserId);
+
+    if (nextMockFlag) {
+      await ensureMockDataSeeded();
+    }
+
+    return res.status(200).send({
+      isSuccess: true,
+      isMockUser: nextMockFlag,
+      message: nextMockFlag
+        ? "Mock Testing Mode enabled! Dummy records are now active across all modules."
+        : "Mock Testing Mode disabled! Live account data restored.",
+    });
+  } catch (error) {
+    write_logs({ message: `[toggleMockMode Error] ${error?.message || error}`, log_type: "error" });
+    return res.status(500).send({
+      isSuccess: false,
+      message: "Failed to toggle Mock Testing Mode.",
     });
   }
 };
@@ -467,7 +541,7 @@ exports.updateProfile = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[updateProfile Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[updateProfile Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -494,6 +568,9 @@ exports.updateProfileAccess = async (req, res) => {
     userId = new mongoose.Types.ObjectId(userId);
 
     let orgId = req.organizationId || req.body.organizationId;
+    const before = await profileBasedPermissionSchema.find({ userId, ...(orgId && { organizationId: orgId }), hasAccess: true })
+      .select("configId profileId -_id").lean();
+    const granted = [];
     if (orgId) {
       orgId = new mongoose.Types.ObjectId(orgId);
       await profileBasedPermissionSchema.deleteMany({ userId, organizationId: orgId });
@@ -522,17 +599,22 @@ exports.updateProfileAccess = async (req, res) => {
             hasAccess: true
           });
           await perm.save();
+          granted.push({ configId, profileId: numericProfileId });
         }
       }
     }
 
+    req.auditChange = {
+      organizationId: orgId, resourceType: "user", resourceId: String(userId),
+      previousValue: before, newValue: granted, metadata: { previousGrantCount: before.length, updatedGrantCount: granted.length }
+    };
     return res.status(200).send({
       message: "Profile access updated successfully.",
       isSuccess: true,
     });
 
   } catch (error) {
-      write_logs({ message: `[updateProfileAccess Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[updateProfileAccess Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -579,7 +661,7 @@ exports.deleteUser = async (req, res) => {
       isSuccess: true,
     });
   } catch (error) {
-      write_logs({ message: `[deleteUser Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[deleteUser Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -612,7 +694,8 @@ exports.changePassword = async (req, res) => {
 
     const isMatch = await bcrypt.compare(oldPassword, user.password);
     if (!isMatch) {
-      await auditLogSchema.create({
+      await writeAuditEvent({
+        req,
         userId,
         event: "PASSWORD_CHANGE",
         message: "Password change failed due to invalid old password",
@@ -637,7 +720,8 @@ exports.changePassword = async (req, res) => {
       { new: true }
     );
 
-    await auditLogSchema.create({
+    await writeAuditEvent({
+      req,
       userId,
       event: "PASSWORD_CHANGE",
       message: "Password changed successfully",
@@ -652,13 +736,32 @@ exports.changePassword = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[changePassword Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[changePassword Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
       error: "An internal server error occurred",
     });
   }
+}
+
+/**
+ * Stripe product for a plan, found by the plan's id (product metadata.packageId) so renaming a plan
+ * keeps the same product. Older products were matched by name: the first match by the (new or old)
+ * name is adopted and tagged with the plan id. The product name follows the plan name.
+ */
+async function findProductForPackage(pkg) {
+  const packageId = String(pkg._id);
+  const byId = await stripe.products.search({ query: `metadata['packageId']:'${packageId}'`, limit: 1 });
+  let product = byId.data[0];
+  if (!product) {
+    product = await findProductByName(pkg.name);
+    product = await stripe.products.update(product.id, { metadata: { ...(product.metadata || {}), packageId } });
+  }
+  if (product.name !== pkg.name) {
+    product = await stripe.products.update(product.id, { name: pkg.name });
+  }
+  return product;
 }
 
 async function findProductByName(name) {
@@ -682,11 +785,12 @@ async function findProductByName(name) {
 async function findRecurringPrice(productId, amount, currency, interval = "month") {
   const prices = await stripe.prices.search({
     query: `product:'${productId}' AND active:'true' AND type:'recurring'`,
+    limit: 100,
   });
 
-  // Check if there is an existing price with the exact interval and amount
+  // Reuse an existing price with the same interval, amount AND currency (regional prices share a product)
   let price = prices.data.find(
-    (p) => p.recurring?.interval === interval && p.unit_amount === amount
+    (p) => p.recurring?.interval === interval && p.unit_amount === amount && p.currency === String(currency).toLowerCase()
   );
 
   if (!price) {
@@ -704,6 +808,26 @@ async function findRecurringPrice(productId, amount, currency, interval = "month
 
 async function findMonthlyPrice(productId, amount, currency) {
   return findRecurringPrice(productId, amount, currency, "month");
+}
+
+/** Currency (lower case) of the customer's active/trialing subscriptions, or null. */
+async function getActiveSubscriptionCurrency(customerId) {
+  try {
+    const subs = await stripe.subscriptions.list({ customer: customerId, status: "all", limit: 20 });
+    const live = subs.data.find((s) => ["active", "trialing", "past_due"].includes(s.status));
+    return live ? (live.currency || live.items?.data?.[0]?.price?.currency || null) : null;
+  } catch (error) {
+    write_logs({ message: `[getActiveSubscriptionCurrency] ${error?.message || error}`, log_type: "error" });
+    return null;
+  }
+}
+
+/**
+ * After a paid checkout: lock the organization's billing country (first purchase only) and flag a
+ * regional-price checkout whose card or billing address country is outside the priced region.
+ */
+async function applyBillingCountry(orgQuery, existingOrg, session, subscription) {
+  // Organization billing country feature removed
 }
 
 async function findCustomerByEmail(email) {
@@ -830,7 +954,7 @@ exports.saveTrialSubscription = async (userId, resObj = null) => {
     return true;
 
   } catch (error) {
-      write_logs({ message: `[saveTrialSubscription Error] ${error?.message || error} [body] ${JSON.stringify(userId?.body)}`, log_type: "error" });
+    write_logs({ message: `[saveTrialSubscription Error] ${error?.message || error} [body] ${JSON.stringify(userId?.body)}`, log_type: "error" });
     if (isRoute && res) {
       return res.status(500).send({
         message: "Something went wrong, please try again!",
@@ -845,7 +969,7 @@ exports.saveTrialSubscription = async (userId, resObj = null) => {
 exports.createSubscription = async (req, res) => {
   try {
     const { _id: userId } = req.user;
-    const { packageName, billingCycle = "monthly" } = req.body;
+    const { packageId, packageName, billingCycle = "monthly" } = req.body;
 
     const user = await userSchema.findOne({ _id: userId }).lean();
     if (!user) {
@@ -855,7 +979,10 @@ exports.createSubscription = async (req, res) => {
       });
     }
 
-    const package = await packageSchema.findOne({ name: packageName }).lean();
+    // By id (stable when a plan is renamed); name only for older clients.
+    const package = packageId && mongoose.Types.ObjectId.isValid(packageId)
+      ? await packageSchema.findById(packageId).lean()
+      : await packageSchema.findOne({ name: packageName }).lean();
     if (!package) {
       return res.status(200).send({
         message: "Package not found!",
@@ -863,21 +990,39 @@ exports.createSubscription = async (req, res) => {
       });
     }
 
-    const product = await findProductByName(packageName);
     const isYearly = billingCycle === "yearly";
     const interval = isYearly ? "year" : "month";
-    const baseAmount = isYearly
-      ? (package.yearlyPrice > 0 ? package.yearlyPrice : (package.monthlyPrice ? package.monthlyPrice * 10 : package.price * 10))
-      : (package.monthlyPrice > 0 ? package.monthlyPrice : package.price);
-    const currency = (package.currency || "USD").toUpperCase();
-    const price = await findRecurringPrice(product.id, baseAmount * 100, currency, interval);
-    const customer = await findCustomerByEmail(user.email);
 
     const orgId = req.organizationId || req.headers["x-organization-id"] || user.organizationId;
     const orgQuery = orgId && mongoose.Types.ObjectId.isValid(orgId)
       ? { _id: new mongoose.Types.ObjectId(orgId) }
       : { $or: [{ userId: new mongoose.Types.ObjectId(userId) }, { userId: String(userId) }] };
     const existingOrg = await organizationSchema.findOne(orgQuery).lean();
+
+    // Price is always worked out here (never taken from the browser): visitor's request country;
+    // no region → the plan's default price.
+    const pricingCtx = await getPricingContext(null, req);
+    const planPrice = priceForPlan(package, pricingCtx);
+    const baseAmount = isYearly ? planPrice.yearlyPrice : planPrice.monthlyPrice;
+    const currency = planPrice.currency;
+    if (!(baseAmount > 0)) {
+      return res.status(200).send({ message: "This plan has no price for your region. Please contact support.", isSuccess: false });
+    }
+
+    const customer = await findCustomerByEmail(user.email);
+
+    // Stripe can't hold active subscriptions in two currencies for one customer.
+    const activeCurrency = await getActiveSubscriptionCurrency(customer.id);
+    if (activeCurrency && activeCurrency !== currency.toLowerCase()) {
+      write_logs({ message: `[createSubscription] currency conflict org=${orgId} active=${activeCurrency} new=${currency} country=${pricingCtx.country}`, log_type: "error" });
+      return res.status(200).send({
+        message: "Your current subscription is billed in a different currency. Please contact support to change your billing country.",
+        isSuccess: false,
+      });
+    }
+
+    const product = await findProductForPackage(package);
+    const price = await findRecurringPrice(product.id, toMinorUnits(baseAmount, currency), currency, interval);
 
     if (existingOrg?.isUpcomingPlanPaid) {
       return res.status(200).send({
@@ -892,7 +1037,12 @@ exports.createSubscription = async (req, res) => {
       userId: user?._id.toString(),
       packageId: package._id.toString(),
       organizationId: orgId ? orgId.toString() : "",
-      isSwitch: hasActivePlan ? "true" : "false"
+      isSwitch: hasActivePlan ? "true" : "false",
+      pricingCountry: planPrice.country || "",
+      pricingCountrySource: planPrice.countrySource || "",
+      pricingRegionId: planPrice.regionId || "",
+      pricingRegionCountries: (pricingCtx.region?.countries || []).join(",").slice(0, 450),
+      pricingCurrency: currency,
     };
 
     const subscription_data = {
@@ -910,6 +1060,8 @@ exports.createSubscription = async (req, res) => {
       ],
       metadata: metadata,
       subscription_data: subscription_data,
+      // Needed for the card/billing-country check against the regional price.
+      billing_address_collection: "required",
       success_url: `${process.env.FRONTEND_REDIRECT_URL}/payment-success?session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${process.env.FRONTEND_REDIRECT_URL}/payment-failed`,
     });
@@ -921,7 +1073,7 @@ exports.createSubscription = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[createSubscription Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[createSubscription Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -950,41 +1102,74 @@ exports.stripeWebhook = async (req, res) => {
     return res.status(400).send(`Webhook Error: ${err.message}`);
   }
 
+  // AI credit purchases (one-off Checkout payments) — handled separately from plan subscriptions.
+  // Errors return 500 so Stripe retries; adding the credits is safe to repeat.
   try {
+    const aiCredit = await require("../services/aiCredits/aiCreditPurchase.service").handleStripeEvent(event);
+    if (aiCredit.handled) {
+      req.auditChange = {
+        organizationId: event.data.object?.metadata?.organizationId,
+        resourceType: "ai credit payment",
+        resourceId: event.data.object?.metadata?.paymentId || event.id,
+        outcome: aiCredit.error ? "FAILURE" : "SUCCESS",
+        metadata: { providerEventId: event.id, providerEventType: event.type, paymentStatus: aiCredit.status },
+      };
+      return res.json({ received: true });
+    }
+  } catch (err) {
+    write_logs({ message: `[stripeWebhook] AI credit event ${event.type} failed: ${err.message}`, log_type: "error" });
+    return res.status(500).json({ error: "Webhook processing failed" });
+  }
+
+  try {
+    const payload = event.data.object;
+    const stripeSubscriptionId = typeof payload.subscription === "string" ? payload.subscription :
+      event.type.startsWith("customer.subscription.") ? payload.id : null;
+    let processed = true;
     switch (event.type) {
       case "checkout.session.completed":
         console.log('Checkout session completed:');
-        await handleCheckoutCompleted(event.data.object);
+        processed = await handleCheckoutCompleted(payload);
         break;
 
       case "invoice.payment_succeeded":
         console.log('Invoice payment succeeded:');
-        await handleInvoicePaymentSucceeded(event.data.object);
+        processed = await handleInvoicePaymentSucceeded(payload);
         break;
 
       case "invoice.payment_failed":
         console.log('Invoice payment failed:');
-        await handleInvoicePaymentFailed(event.data.object);
+        processed = await handleInvoicePaymentFailed(payload);
         break;
 
       case "customer.subscription.updated":
         console.log('Customer subscription updated:');
-        await handleSubscriptionUpdated(event.data.object);
+        processed = await handleSubscriptionUpdated(payload);
         break;
 
       case "customer.subscription.deleted":
         console.log('Customer subscription deleted:');
-        await handleSubscriptionDeleted(event.data.object);
+        processed = await handleSubscriptionDeleted(payload);
         break;
 
       default:
         console.log(`Unhandled event: ${event.type}`);
     }
 
+    const subscription = stripeSubscriptionId && await subscriptionSchema.findOne({ stripeSubscriptionId })
+      .select("_id").lean().catch(() => null);
+    const organization = subscription && await organizationSchema.findOne({ subscriptionId: subscription._id })
+      .select("_id").lean().catch(() => null);
+    req.auditChange = {
+      organizationId: organization?._id,
+      resourceType: stripeSubscriptionId ? "subscription" : "billing webhook",
+      resourceId: String(subscription?._id || stripeSubscriptionId || event.id),
+      outcome: processed === false || event.type === "invoice.payment_failed" ? "FAILURE" : "SUCCESS",
+      metadata: { providerEventId: event.id, providerEventType: event.type },
+    };
     res.json({ received: true });
   } catch (err) {
-      write_logs({ message: `[stripeWebhook Error] ${err?.message || err} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
-    console.error("🔥 Webhook handler failed:", err);
+    write_logs({ message: "[stripeWebhook Error] Webhook processing failed", log_type: "error" });
     res.status(500).json({ error: "Webhook processing failed" });
   }
 }
@@ -1013,7 +1198,7 @@ const handleCheckoutCompleted = async (session) => {
       write_logs({
         message: `handleCheckoutCompleted -> Warning: userId is missing in session metadata. Returning.`
       });
-      return;
+      return false;
     }
 
     write_logs({
@@ -1040,6 +1225,9 @@ const handleCheckoutCompleted = async (session) => {
             paymentDate: packageStartDate,
             nextBillingDate: packageEndDate,
             subscriptionStatus: subscription.status,
+            pricingCountry: session.metadata?.pricingCountry || undefined,
+            pricingRegionId: session.metadata?.pricingRegionId || undefined,
+            currency: (session.currency || "").toUpperCase() || undefined,
           }
         },
         { new: true, upsert: true }
@@ -1055,6 +1243,7 @@ const handleCheckoutCompleted = async (session) => {
 
       const existingOrg = await organizationSchema.findOne(orgQuery).lean();
       const isSwitch = session.metadata?.isSwitch === "true" || Boolean(existingOrg?.planId && existingOrg?.endDate && new Date(existingOrg.endDate) > new Date());
+      await applyBillingCountry(orgQuery, existingOrg, session, subscription);
 
       if (!isSwitch) {
         // Mark all other subscriptions for this user as canceled (prevent multiple active subscriptions)
@@ -1123,7 +1312,8 @@ const handleCheckoutCompleted = async (session) => {
         userId,
         packageId,
         subscriptionId: subscription.id,
-        price: package?.price || 0,
+        price: session.amount_total != null ? fromMinorUnits(session.amount_total, session.currency) : (package?.price || 0),
+        currency: (session.currency || package?.currency || "").toUpperCase() || undefined,
         paymentDate: packageStartDate,
         startDate: packageStartDate,
         endDate: packageEndDate,
@@ -1135,10 +1325,12 @@ const handleCheckoutCompleted = async (session) => {
       });
     }
 
+    return subscription.status === "active";
   } catch (error) {
     write_logs({
       message: `handleCheckoutCompleted -> Error: ${error.message}`
     });
+    return false;
   }
 }
 
@@ -1161,7 +1353,11 @@ exports.verifyPaymentSession = async (req, res) => {
     }
 
     if (session.payment_status === "paid" || session.status === "complete") {
-      await handleCheckoutCompleted(session);
+      const activated = await handleCheckoutCompleted(session);
+      req.auditChange = {
+        outcome: activated ? "SUCCESS" : "FAILURE", resourceType: "subscription",
+        resourceId: typeof session.subscription === "string" ? session.subscription : undefined
+      };
       return res.status(200).send({
         isSuccess: true,
         message: "Payment verified and subscription activated successfully!",
@@ -1260,7 +1456,8 @@ const handleInvoicePaymentSucceeded = async (invoice) => {
         userId,
         packageId,
         subscriptionId: subscription.id,
-        price: package.price,
+        price: invoice.amount_paid != null ? fromMinorUnits(invoice.amount_paid, invoice.currency) : (package?.price || 0),
+        currency: (invoice.currency || package?.currency || "").toUpperCase() || undefined,
         paymentDate: packageStartDate,
         startDate: packageStartDate,
         endDate: packageEndDate,
@@ -1268,10 +1465,12 @@ const handleInvoicePaymentSucceeded = async (invoice) => {
       });
     }
 
+    return subscription.status === "active";
   } catch (error) {
     write_logs({
       message: `handleInvoicePaymentSucceeded -> Error: ${error.message}`
     });
+    return false;
   }
 }
 
@@ -1282,18 +1481,13 @@ const handleInvoicePaymentFailed = async (invoice) => {
       message: `handleInvoicePaymentFailed -> Invoice: ${JSON.stringify(invoice)}`
     });
 
-    const subscription = await stripe.subscriptions.retrieve(
-      session.subscription
-    );
-
-    write_logs({
-      message: `handleInvoicePaymentFailed -> Subscription: ${JSON.stringify(subscription)}`
-    });
+    return true;
 
   } catch (error) {
     write_logs({
       message: `handleInvoicePaymentFailed -> Error: ${error.message}`
     });
+    return false;
   }
 }
 
@@ -1303,11 +1497,13 @@ const handleSubscriptionUpdated = async (subscription) => {
     write_logs({
       message: `handleSubscriptionUpdated -> Subscription: ${JSON.stringify(subscription)}`
     });
+    return true;
 
   } catch (error) {
     write_logs({
       message: `handleSubscriptionUpdated -> Error: ${error.message}`
     });
+    return false;
   }
 }
 
@@ -1356,10 +1552,12 @@ const handleSubscriptionDeleted = async (subscription) => {
     }
 
 
+    return subscription.status === "canceled" && Boolean(userId && packageId);
   } catch (error) {
     write_logs({
       message: `handleSubscriptionDeleted -> Error: ${error.message}`
     });
+    return false;
   }
 }
 
@@ -1368,6 +1566,19 @@ exports.cronSendSubscriptionRenewalEmail = async () => {
     message: `cronSendSubscriptionRenewalEmail`,
     log_type: "info",
   });
+  const currentDate = moment().tz("Asia/Kolkata").format("YYYY-MM-DD");
+  let cronDoc = null;
+  try {
+    cronDoc = new cronJobHistorySchema({
+      cronName: "Renewal Reminder",
+      historyDate: currentDate,
+      configId: null,
+      profileId: null,
+      status: "PENDING",
+      details: { startedAt: new Date().toISOString() },
+    });
+    await cronDoc.save();
+  } catch (_e) { }
 
   try {
 
@@ -1438,7 +1649,7 @@ exports.cronSendSubscriptionRenewalEmail = async () => {
 
     const activeUsers = await userSchema.aggregate(pipeline);
     if (activeUsers.length > 0) {
-      activeUsers.map((user) => limit(async () => {
+      const notifications = await Promise.allSettled(activeUsers.map((user) => limit(async () => {
 
         cron_logs({
           message: `User Email: ${user?.email}, Remainning days: ${user?.remainingDays}`,
@@ -1456,7 +1667,7 @@ exports.cronSendSubscriptionRenewalEmail = async () => {
 
         const encodedData = Buffer.from(JSON.stringify(data)).toString("base64");
 
-        await sendEmailHelper(
+        const delivery = await sendEmailHelper(
           user?.email,
           `Your subscription ends in ${user?.remainingDays} days — action required`,
           trialEndReminderEmail({
@@ -1467,19 +1678,43 @@ exports.cronSendSubscriptionRenewalEmail = async () => {
           })
         );
 
-      }));
+        if (!delivery?.delivered) throw new Error("Subscription reminder email delivery failed");
+      })));
+      const failed = notifications.filter(result => result.status === "rejected");
+      if (failed.length) throw new AggregateError(failed.map(result => result.reason), `${failed.length} subscription reminders failed`);
     }
 
+    if (cronDoc?._id) {
+      await cronJobHistorySchema.findByIdAndUpdate(cronDoc._id, {
+        status: "COMPLETED",
+        recordsCount: activeUsers.length,
+        $set: {
+          "details.completedAt": new Date().toISOString(),
+          "details.usersNotified": activeUsers.length,
+        },
+      });
+    }
     cron_logs({
       message: "Subscription renewal email sent successfully.",
       log_type: "info",
     });
+    return { recordsCount: activeUsers.length };
 
   } catch (error) {
     cron_logs({
       message: `Subscription renewal email error: ${error}`,
       log_type: "error",
     });
+    if (cronDoc?._id) {
+      await cronJobHistorySchema.findByIdAndUpdate(cronDoc._id, {
+        status: "FAILED",
+        error: error?.message || String(error),
+        $set: {
+          "details.failedAt": new Date().toISOString(),
+        },
+      });
+    }
+    throw error;
   }
 }
 
@@ -1688,7 +1923,7 @@ exports.inviteUser = async (req, res) => {
       isSuccess: true,
     });
   } catch (error) {
-      write_logs({ message: `[inviteUser Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[inviteUser Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again",
       isSuccess: false,
@@ -1785,7 +2020,7 @@ exports.getInvitationList = async (req, res) => {
       data: invitations,
     });
   } catch (error) {
-      write_logs({ message: `[getInvitationList Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getInvitationList Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again",
       isSuccess: false,
@@ -1807,7 +2042,7 @@ exports.cancelInvitation = async (req, res) => {
       isSuccess: true,
     });
   } catch (error) {
-      write_logs({ message: `[cancelInvitation Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[cancelInvitation Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again",
       isSuccess: false,
@@ -1887,7 +2122,7 @@ exports.resendInvitation = async (req, res) => {
       isSuccess: true,
     });
   } catch (error) {
-      write_logs({ message: `[resendInvitation Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[resendInvitation Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again",
       isSuccess: false,
@@ -1912,7 +2147,7 @@ exports.rejectInvitation = async (req, res) => {
     await invitation.save();
     return res.status(200).send({ message: "Invitation rejected successfully.", isSuccess: true });
   } catch (error) {
-      write_logs({ message: `[rejectInvitation Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[rejectInvitation Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     console.error("Reject invitation error:", error);
     return res.status(500).send({ message: "Something went wrong while rejecting invitation", isSuccess: false });
   }
@@ -1968,7 +2203,7 @@ exports.checkInvitation = async (req, res) => {
       },
     });
   } catch (error) {
-      write_logs({ message: `[checkInvitation Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[checkInvitation Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again",
       isSuccess: false,
@@ -2051,7 +2286,7 @@ exports.acceptInvitation = async (req, res) => {
       organizationId: invitation.organizationId,
     });
   } catch (error) {
-      write_logs({ message: `[acceptInvitation Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[acceptInvitation Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again",
       isSuccess: false,
@@ -2154,14 +2389,12 @@ exports.superAdminLoginAsUser = async (req, res) => {
       { expiresIn: process.env.TOKEN_EXPIRE_TIME }
     );
 
-    await auditLogSchema.create({
-      userId: req.user._id,
-      event: "USER_LOGIN",
-      message: `Super Admin logged in as user ${targetUser.email} for organization ${org.organizationName}`,
-      ipAddress: req?.ip,
-      userAgent: req?.headers["user-agent"],
-      metadata: { targetUserId: targetUser._id, targetEmail: targetUser.email, targetOrganizationId: org._id, status: "SUCCESS" },
-    }).catch((err) => { write_logs({ message: "[superAdminLoginAsUser Silent Error] " + (err?.message || err), log_type: "error" }); });
+    await writeAuditEvent({
+      req, userId: req.user._id, organizationId: org._id,
+      event: "SUPER_ADMIN_IMPERSONATION", resourceType: "user", resourceId: String(targetUser._id),
+      message: "Super Admin started an impersonation session",
+      metadata: { targetUserId: targetUser._id },
+    });
 
     const hasFutureEndDate = org.endDate && new Date(org.endDate) > new Date();
     if (hasFutureEndDate && !org.isTrialActive && !org.planId) {
@@ -2184,7 +2417,7 @@ exports.superAdminLoginAsUser = async (req, res) => {
       message: `Logged in as ${targetUser.fullName} (${org.organizationName}) successfully.`,
     });
   } catch (error) {
-      write_logs({ message: `[superAdminLoginAsUser Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[superAdminLoginAsUser Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       isSuccess: false,
       message: "Something went wrong while logging in as user.",
@@ -2207,7 +2440,7 @@ exports.generate2fa = async (req, res) => {
       secret,
     });
   } catch (error) {
-      write_logs({ message: `[generate2fa Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[generate2fa Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       isSuccess: false,
       message: "Something went wrong while generating 2FA.",
@@ -2240,7 +2473,7 @@ exports.verifyAndEnable2fa = async (req, res) => {
       message: "2FA enabled successfully.",
     });
   } catch (error) {
-      write_logs({ message: `[verifyAndEnable2fa Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[verifyAndEnable2fa Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       isSuccess: false,
       message: "Something went wrong while enabling 2FA.",
@@ -2261,7 +2494,7 @@ exports.disable2fa = async (req, res) => {
       message: "2FA disabled successfully.",
     });
   } catch (error) {
-      write_logs({ message: `[disable2fa Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[disable2fa Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       isSuccess: false,
       message: "Something went wrong while disabling 2FA.",

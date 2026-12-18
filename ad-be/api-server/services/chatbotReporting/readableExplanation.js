@@ -19,10 +19,13 @@ const LABELS = {
 };
 
 // Reuse the three formatting rules across cards and table summaries.
+// Match the KPI cards' grouping (ReportKPICards.formatMetricValue). Both are pinned
+// to en-US so the narrative and the cards never disagree (e.g. 1,507,100 in both,
+// never 15,07,100 in the text beside 1,507,100 on the card).
 const NUMBER_FORMATTERS = {
-  currency: new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
-  count: new Intl.NumberFormat('en-IN', { maximumFractionDigits: 0 }),
-  ratio: new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }),
+  currency: new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+  count: new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }),
+  ratio: new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }),
 };
 
 function formatValue(value, unit, currencyCode) {
@@ -52,8 +55,13 @@ function scopeLabel(report, profileId, adType, currencyCode) {
 function missingRequirements(report) {
   const raw = (report.freshness?.missingInputs || []).join(' ');
   const messages = [];
-  if (/coverage|complete.*source|matched reporting periods|conflict.free/i.test(raw)) {
-    messages.push('Some advertising records are still being checked. Available figures may change as reporting completes.');
+  // Only caveat figures when there ARE figures. On an unavailable report there is
+  // nothing to mature, so this attribution note just adds noise.
+  if (report.status !== 'unavailable' &&
+    /coverage|complete.*source|matched reporting periods|conflict.free/i.test(raw)) {
+    // Name the real reason rather than a blanket "records still being checked":
+    // spend/clicks/impressions settle quickly; recent sales/ACOS keep maturing.
+    messages.push('Figures are based on imported reporting. Recent sales and ACOS can still rise as Amazon attributes orders within the attribution window.');
   }
   if (/keyword inventory/i.test(raw)) messages.push('A current keyword list is needed to check which search terms are already keywords.');
   if (/target ACOS/i.test(raw)) messages.push('Tell me your target ACOS to evaluate growth opportunities.');
@@ -63,6 +71,9 @@ function missingRequirements(report) {
   }
   if (/total.*sales.*organic|reconciled.*total.*sales/i.test(raw)) {
     messages.push('Total product sales, including organic sales, are needed to complete this product report.');
+  }
+  if (/Seller account.*connection|SP-API/i.test(raw)) {
+    messages.push("This profile's Amazon Seller account is not connected, so product sales, inventory, profit and TACOS are unavailable. Connect the Seller account to enable these reports; advertising reports still work.");
   }
   if (/costs|fees/i.test(raw)) messages.push('Product costs and fees are needed to calculate profit after advertising.');
   if (/inventory|sellable stock/i.test(raw) && !/keyword inventory/i.test(raw)) messages.push('Current product inventory is needed to identify low stock.');
@@ -101,10 +112,11 @@ function explainReport(report) {
     return [day, hour].filter(Boolean).join(' ') || String(rawName);
   };
   const hasAnalysisText = report.text && !report.text.startsWith('Read-only ') && !report.text.includes('automatic explanations, opportunity checks and anomaly analysis are added in Step 5');
-  if (report.status === 'partial') {
+  const hasInventoryOrCostGaps = (report.freshness?.missingInputs || []).some(item => /keyword inventory|product costs|selling fees/i.test(item));
+  if (report.status === 'partial' && hasInventoryOrCostGaps) {
     paragraphs.push('Here are the available results. Some data is incomplete, so these figures may change.');
   }
-  if (report.status === 'unavailable') paragraphs.push('I do not have enough information to answer this reliably yet.');
+  if (report.status === 'unavailable') paragraphs.push("I can't show this exact view yet — here's what it needs, and you can use the suggestions below for what I can show now:");
   if (report.status === 'empty') {
     paragraphs.push(report.category === 'rules'
       ? 'No rule changes were recorded for this period.'

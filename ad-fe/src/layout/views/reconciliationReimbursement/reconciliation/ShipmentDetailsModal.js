@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import {
     Dialog,
     DialogContent,
@@ -6,10 +7,13 @@ import {
     DialogTitle,
 } from "../../../../components/ui/dialog";
 import { Button } from "../../../../components/ui/button";
+import { FiRefreshCw } from "react-icons/fi";
 import moment from "moment";
 
 import AgTable from "../../../../common/grid/AgTable";
 import Toast from "../../../../common/helper/toast/Toast";
+import { getCurrentProfileType } from "../../../../helper/permission/PermissionCheck";
+import { getCurrencySymbol } from "../../../../helper/currencyCode/CurrencyCode";
 
 import { ApiGetShippingQueueDetails } from "../../../../api-wrapper/reconciliation-reimbursement/ApiReconciliationReimbursement";
 
@@ -98,9 +102,33 @@ function StatCard({ label, value, color, sub, isDark }) {
 }
 
 function ShipmentDetailsModal({ show, handleClose, shipmentId, profileId, isDark }) {
+    const { t } = useTranslation();
     const gridRef = useRef(null);
     const [loading, setLoading] = useState(false);
     const [details, setDetails] = useState(null);
+    const isVendor = getCurrentProfileType() === "vendor" || Boolean(details?.isVendor);
+
+    const formatWindow = (win) => {
+        if (!win || typeof win !== "string") return "--";
+        const parts = win.split("--").map((p) => p.trim()).filter(Boolean);
+        if (parts.length === 2) {
+            const start = moment(parts[0]);
+            const end = moment(parts[1]);
+            if (start.isValid() && end.isValid()) {
+                return `${start.format("D MMM YYYY")} – ${end.format("D MMM YYYY")}`;
+            }
+        }
+        const single = moment(win);
+        return single.isValid() ? single.format("D MMM YYYY") : win;
+    };
+
+    const formatMoney = (val, code) => {
+        if (val === null || val === undefined || val === "") return "--";
+        const num = Number(val);
+        if (!Number.isFinite(num)) return "--";
+        const sym = getCurrencySymbol(code || details?.currencyCode);
+        return `${sym}${num.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    };
 
     const fetchShipmentDetails = async () => {
         if (!shipmentId || !profileId) return;
@@ -219,7 +247,9 @@ function ShipmentDetailsModal({ show, handleClose, shipmentId, profileId, isDark
                             {/* Pill tags */}
                             <div className="flex flex-wrap" style={{ gap: 5 }}>
                                 <span style={tagStyleVal}>ASIN: {params?.data?.product?.asin || "--"}</span>
-                                <span style={tagStyleVal}>FNSKU: {params?.data?.fulfillmentNetworkSKU || "--"}</span>
+                                {!isVendor && (
+                                    <span style={tagStyleVal}>FNSKU: {params?.data?.fulfillmentNetworkSKU || "--"}</span>
+                                )}
                                 {isClosed ? (
                                     <>
                                         {missing > 0 && !isOverItem && (
@@ -265,7 +295,7 @@ function ShipmentDetailsModal({ show, handleClose, shipmentId, profileId, isDark
         },
 
         {
-            headerName: "Expected",
+            headerName: isVendor ? t("Ordered") : "Expected",
             field: "quantityShipped",
             width: 110,
             sortable: true,
@@ -376,25 +406,60 @@ function ShipmentDetailsModal({ show, handleClose, shipmentId, profileId, isDark
             },
         },
 
-        {
-            headerName: "Prep Details",
-            field: "prepDetails",
-            minWidth: 160,
-            sortable: false,
-            cellRenderer: (params) => {
-                const prep = params?.data?.prepDetailsList?.[0];
-                return (
-                    <div className="flex flex-col justify-center" style={{ gap: 3, height: "100%", padding: "0 4px" }}>
-                        <span style={{ fontSize: 12, fontWeight: 600, color: isDark ? "rgba(255,255,255,0.9)" : "#374151" }}>
-                            {prep?.prepInstruction || "--"}
-                        </span>
-                        <span style={{ fontSize: 11, color: isDark ? "rgba(255,255,255,0.4)" : "#9ca3af" }}>
-                            Owner: {prep?.prepOwner || "--"}
-                        </span>
-                    </div>
-                );
-            },
-        },
+        ...(isVendor
+            ? [
+                {
+                    headerName: t("Net Cost"),
+                    field: "unitCost",
+                    minWidth: 120,
+                    cellRenderer: (params) => (
+                        <div className="flex items-center" style={{ height: "100%", fontWeight: 600, fontSize: 13, color: isDark ? "rgba(255,255,255,0.9)" : "#1e293b" }}>
+                            {formatMoney(params?.data?.unitCost, params?.data?.currencyCode)}
+                        </div>
+                    ),
+                },
+                {
+                    headerName: t("Line Total"),
+                    field: "lineTotal",
+                    minWidth: 130,
+                    cellRenderer: (params) => (
+                        <div className="flex items-center" style={{ height: "100%", fontWeight: 700, fontSize: 13, color: isDark ? "#60a5fa" : "#1d4ed8" }}>
+                            {formatMoney(params?.data?.lineTotal, params?.data?.currencyCode)}
+                        </div>
+                    ),
+                },
+                {
+                    headerName: t("Unit"),
+                    field: "unitOfMeasure",
+                    minWidth: 100,
+                    cellRenderer: (params) => (
+                        <div className="flex items-center" style={{ height: "100%", fontSize: 12, color: isDark ? "rgba(255,255,255,0.6)" : "#64748b" }}>
+                            {params?.data?.unitOfMeasure || "Eaches"}
+                        </div>
+                    ),
+                },
+            ]
+            : [
+                {
+                    headerName: "Prep Details",
+                    field: "prepDetails",
+                    minWidth: 160,
+                    sortable: false,
+                    cellRenderer: (params) => {
+                        const prep = params?.data?.prepDetailsList?.[0];
+                        return (
+                            <div className="flex flex-col justify-center" style={{ gap: 3, height: "100%", padding: "0 4px" }}>
+                                <span style={{ fontSize: 12, fontWeight: 600, color: isDark ? "rgba(255,255,255,0.9)" : "#374151" }}>
+                                    {prep?.prepInstruction || "--"}
+                                </span>
+                                <span style={{ fontSize: 11, color: isDark ? "rgba(255,255,255,0.4)" : "#9ca3af" }}>
+                                    Owner: {prep?.prepOwner || "--"}
+                                </span>
+                            </div>
+                        );
+                    },
+                },
+            ]),
     ];
 
     return (
@@ -419,18 +484,31 @@ function ShipmentDetailsModal({ show, handleClose, shipmentId, profileId, isDark
                     }}
                 >
                     <DialogTitle className="flex flex-col" style={{ gap: 6 }}>
-                        <div className="flex items-center flex-wrap" style={{ gap: 14 }}>
-                            <span style={{ fontSize: 20, fontWeight: 800, color: isDark ? "rgba(255, 255, 255, 0.92)" : "#1e293b", fontFamily: "'Outfit', sans-serif" }}>
-                                Shipment Summary
-                            </span>
-                            {details?.shipmentStatus && <StatusBadge status={details.shipmentStatus} isDark={isDark} />}
-                            {details?.shipmentStatus === "CLOSED" && totalMissing > 0 && (
-                                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, background: isDark ? "rgba(239, 68, 68, 0.15)" : "#fee2e2", borderRadius: 20, padding: "4px 12px", border: isDark ? "1px solid rgba(239, 68, 68, 0.3)" : "1px solid #fecaca" }}>
-                                    <span style={{ fontSize: 11, fontWeight: 700, color: isDark ? "#f87171" : "#b91c1c" }}>
-                                        ⚠️ {totalMissing} Missing Unit{totalMissing !== 1 ? 's' : ''}
-                                    </span>
-                                </div>
-                            )}
+                        <div className="flex items-center justify-between flex-wrap gap-2 w-full pr-8">
+                            <div className="flex items-center flex-wrap" style={{ gap: 14 }}>
+                                <span style={{ fontSize: 20, fontWeight: 800, color: isDark ? "rgba(255, 255, 255, 0.92)" : "#1e293b", fontFamily: "'Outfit', sans-serif" }}>
+                                    {isVendor ? t("PO Shortage Summary") : "Shipment Summary"}
+                                </span>
+                                {details?.shipmentStatus && <StatusBadge status={details.shipmentStatus} isDark={isDark} />}
+                                {details?.shipmentStatus === "CLOSED" && totalMissing > 0 && (
+                                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, background: isDark ? "rgba(239, 68, 68, 0.15)" : "#fee2e2", borderRadius: 20, padding: "4px 12px", border: isDark ? "1px solid rgba(239, 68, 68, 0.3)" : "1px solid #fecaca" }}>
+                                        <span style={{ fontSize: 11, fontWeight: 700, color: isDark ? "#f87171" : "#b91c1c" }}>
+                                            ⚠️ {totalMissing} Missing Unit{totalMissing !== 1 ? 's' : ''}
+                                        </span>
+                                    </div>
+                                )}
+                            </div>
+                            <button
+                                type="button"
+                                id="shipment-details-refresh-btn"
+                                onClick={fetchShipmentDetails}
+                                disabled={loading}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-200/90 dark:border-white/10 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-sky-500/50 hover:bg-sky-50/50 dark:hover:bg-white/5 transition-all duration-150 cursor-pointer shadow-sm active:scale-95 disabled:opacity-50"
+                                title="Refresh Shipment Details"
+                            >
+                                <FiRefreshCw className={`text-slate-500 dark:text-slate-400 ${loading ? "animate-spin text-sky-500" : ""}`} size={12} />
+                                <span>Refresh</span>
+                            </button>
                         </div>
                         <div style={{ fontSize: 14, fontWeight: 600, color: "var(--accent-primary)" }}>
                             {details?.shipmentName || "--"}
@@ -451,54 +529,104 @@ function ShipmentDetailsModal({ show, handleClose, shipmentId, profileId, isDark
                             {/* ── ROW 1: INFO CARDS ─────────────────────────────── */}
                             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 w-full">
 
-                                {/* Shipment card */}
-                                <div style={getCardStyle()}>
-                                    <div style={cardHeading}>Shipment</div>
-                                    <InfoRow label="Shipment ID" value={<span style={{ fontFamily: "monospace", fontSize: 13 }}>{details?.shipmentId}</span>} isDark={isDark} />
-                                    <InfoRow label="Created At" value={details?.shipmentCreatedAt ? moment(details.shipmentCreatedAt).format("D MMM YYYY, hh:mm A") : "--"} isDark={isDark} />
-                                    <InfoRow label="Label Prep" value={details?.labelPrepType} isDark={isDark} />
-                                    <InfoRow label="Box Source" value={details?.boxContentsSource} isDark={isDark} />
-                                </div>
-
-                                {/* Ship From card */}
-                                <div style={getCardStyle()}>
-                                    <div style={cardHeading}>Ship From</div>
-                                    <div style={{ fontSize: 13, fontWeight: 700, color: isDark ? "rgba(255, 255, 255, 0.9)" : "#1e293b", marginBottom: 8 }}>
-                                        {details?.shipFromAddress?.name || "--"}
+                            {isVendor ? (
+                                <>
+                                    {/* Purchase Order card */}
+                                    <div style={getCardStyle()}>
+                                        <div style={cardHeading}>{t("Purchase Order")}</div>
+                                        <InfoRow label={t("PO Number")} value={<span style={{ fontFamily: "monospace", fontSize: 13 }}>{details?.shipmentId}</span>} isDark={isDark} />
+                                        <InfoRow label={t("Created At")} value={details?.shipmentCreatedAt ? moment(details.shipmentCreatedAt).format("D MMM YYYY, hh:mm A") : "--"} isDark={isDark} />
+                                        <InfoRow label={t("PO Status")} value={details?.poState || details?.shipmentStatus || "--"} isDark={isDark} />
+                                        <InfoRow label={t("Total PO Value")} value={formatMoney(details?.totalPoValue, details?.currencyCode)} isDark={isDark} />
                                     </div>
-                                    <div style={{ fontSize: 13, color: isDark ? "rgba(255, 255, 255, 0.6)" : "#64748b", lineHeight: 1.8 }}>
-                                        <div>{details?.shipFromAddress?.addressLine1}</div>
-                                        <div>{details?.shipFromAddress?.addressLine2}</div>
-                                        <div>{details?.shipFromAddress?.city}, {details?.shipFromAddress?.stateOrProvinceCode}</div>
-                                        <div>{details?.shipFromAddress?.postalCode} — {details?.shipFromAddress?.countryCode}</div>
-                                    </div>
-                                </div>
 
-                                {/* Destination card */}
-                                <div style={getCardStyle()}>
-                                    <div style={cardHeading}>Destination</div>
-                                    <div style={{ marginBottom: 16 }}>
-                                        <div style={{ fontSize: 10, fontWeight: 700, color: isDark ? "rgba(255,255,255,0.4)" : "#64748b", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 6 }}>
-                                            Fulfillment Center
+                                    {/* Vendor & Schedule card */}
+                                    <div style={getCardStyle()}>
+                                        <div style={cardHeading}>{t("Vendor & Schedule")}</div>
+                                        <InfoRow label={t("Vendor Code")} value={<span style={{ fontFamily: "monospace", fontSize: 13 }}>{details?.vendorCode || "--"}</span>} isDark={isDark} />
+                                        <InfoRow label={t("Ship Window")} value={formatWindow(details?.shipWindow)} isDark={isDark} />
+                                        <InfoRow label={t("Delivery Window")} value={formatWindow(details?.deliveryWindow)} isDark={isDark} />
+                                    </div>
+
+                                    {/* Destination card */}
+                                    <div style={getCardStyle()}>
+                                        <div style={cardHeading}>{t("Destination")}</div>
+                                        <div style={{ marginBottom: 16 }}>
+                                            <div style={{ fontSize: 10, fontWeight: 700, color: isDark ? "rgba(255,255,255,0.4)" : "#64748b", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 6 }}>
+                                                {t("Fulfillment Center")}
+                                            </div>
+                                            <span style={{
+                                                display: "inline-block",
+                                                padding: "6px 16px",
+                                                borderRadius: 10,
+                                                background: isDark ? "rgba(29, 78, 216, 0.15)" : "linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%)",
+                                                border: isDark ? "1px solid rgba(29, 78, 216, 0.3)" : "1px solid rgba(29, 78, 216, 0.15)",
+                                                color: isDark ? "#60a5fa" : "#1d4ed8",
+                                                fontSize: 20,
+                                                fontWeight: 800,
+                                                fontFamily: "'Outfit', sans-serif",
+                                                letterSpacing: "0.08em",
+                                                boxShadow: isDark ? "none" : "0 4px 12px rgba(29, 78, 216, 0.05)",
+                                            }}>
+                                                {details?.destinationFulfillmentCenterId || "--"}
+                                            </span>
                                         </div>
-                                        <span style={{
-                                            display: "inline-block",
-                                            padding: "6px 16px",
-                                            borderRadius: 10,
-                                            background: isDark ? "rgba(29, 78, 216, 0.15)" : "linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%)",
-                                            border: isDark ? "1px solid rgba(29, 78, 216, 0.3)" : "1px solid rgba(29, 78, 216, 0.15)",
-                                            color: isDark ? "#60a5fa" : "#1d4ed8",
-                                            fontSize: 20,
-                                            fontWeight: 800,
-                                            fontFamily: "'Outfit', sans-serif",
-                                            letterSpacing: "0.08em",
-                                            boxShadow: isDark ? "none" : "0 4px 12px rgba(29, 78, 216, 0.05)",
-                                        }}>
-                                            {details?.destinationFulfillmentCenterId || "--"}
-                                        </span>
+                                        <InfoRow label={t("Bill-To")} value={details?.billToPartyId || "--"} isDark={isDark} />
+                                        <InfoRow label={t("Total Items")} value={`${details?.items?.length || 0} ${t("Items")}`} isDark={isDark} />
                                     </div>
-                                    <InfoRow label="Total SKUs" value={`${details?.items?.length || 0} SKUs`} isDark={isDark} />
-                                </div>
+                                </>
+                            ) : (
+                                <>
+                                    {/* Shipment card */}
+                                    <div style={getCardStyle()}>
+                                        <div style={cardHeading}>Shipment</div>
+                                        <InfoRow label="Shipment ID" value={<span style={{ fontFamily: "monospace", fontSize: 13 }}>{details?.shipmentId}</span>} isDark={isDark} />
+                                        <InfoRow label="Created At" value={details?.shipmentCreatedAt ? moment(details.shipmentCreatedAt).format("D MMM YYYY, hh:mm A") : "--"} isDark={isDark} />
+                                        <InfoRow label="Label Prep" value={details?.labelPrepType} isDark={isDark} />
+                                        <InfoRow label="Box Source" value={details?.boxContentsSource} isDark={isDark} />
+                                    </div>
+
+                                    {/* Ship From card */}
+                                    <div style={getCardStyle()}>
+                                        <div style={cardHeading}>Ship From</div>
+                                        <div style={{ fontSize: 13, fontWeight: 700, color: isDark ? "rgba(255, 255, 255, 0.9)" : "#1e293b", marginBottom: 8 }}>
+                                            {details?.shipFromAddress?.name || "--"}
+                                        </div>
+                                        <div style={{ fontSize: 13, color: isDark ? "rgba(255, 255, 255, 0.6)" : "#64748b", lineHeight: 1.8 }}>
+                                            <div>{details?.shipFromAddress?.addressLine1}</div>
+                                            <div>{details?.shipFromAddress?.addressLine2}</div>
+                                            <div>{details?.shipFromAddress?.city}, {details?.shipFromAddress?.stateOrProvinceCode}</div>
+                                            <div>{details?.shipFromAddress?.postalCode} — {details?.shipFromAddress?.countryCode}</div>
+                                        </div>
+                                    </div>
+
+                                    {/* Destination card */}
+                                    <div style={getCardStyle()}>
+                                        <div style={cardHeading}>Destination</div>
+                                        <div style={{ marginBottom: 16 }}>
+                                            <div style={{ fontSize: 10, fontWeight: 700, color: isDark ? "rgba(255,255,255,0.4)" : "#64748b", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 6 }}>
+                                                Fulfillment Center
+                                            </div>
+                                            <span style={{
+                                                display: "inline-block",
+                                                padding: "6px 16px",
+                                                borderRadius: 10,
+                                                background: isDark ? "rgba(29, 78, 216, 0.15)" : "linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%)",
+                                                border: isDark ? "1px solid rgba(29, 78, 216, 0.3)" : "1px solid rgba(29, 78, 216, 0.15)",
+                                                color: isDark ? "#60a5fa" : "#1d4ed8",
+                                                fontSize: 20,
+                                                fontWeight: 800,
+                                                fontFamily: "'Outfit', sans-serif",
+                                                letterSpacing: "0.08em",
+                                                boxShadow: isDark ? "none" : "0 4px 12px rgba(29, 78, 216, 0.05)",
+                                            }}>
+                                                {details?.destinationFulfillmentCenterId || "--"}
+                                            </span>
+                                        </div>
+                                        <InfoRow label="Total SKUs" value={`${details?.items?.length || 0} SKUs`} isDark={isDark} />
+                                    </div>
+                                </>
+                            )}
                             </div>
 
                             {/* ── ROW 2: RECEIVING PROGRESS ─────────────────────── */}
@@ -571,9 +699,11 @@ function ShipmentDetailsModal({ show, handleClose, shipmentId, profileId, isDark
                                     background: isDark ? "rgba(255, 255, 255, 0.02)" : "rgba(2, 70, 139, 0.02)",
                                 }}>
                                     <div>
-                                        <div style={{ fontSize: 15, fontWeight: 700, color: isDark ? "rgba(255,255,255,0.92)" : "#1e293b", fontFamily: "'Outfit', sans-serif" }}>Shipment Contents</div>
+                                        <div style={{ fontSize: 15, fontWeight: 700, color: isDark ? "rgba(255,255,255,0.92)" : "#1e293b", fontFamily: "'Outfit', sans-serif" }}>
+                                            {isVendor ? t("PO Line Items") : "Shipment Contents"}
+                                        </div>
                                         <div style={{ fontSize: 12, color: isDark ? "rgba(255,255,255,0.5)" : "#64748b", marginTop: 3 }}>
-                                            Track all shipped and received inventory units
+                                            {isVendor ? t("Track ordered, received, and cost details per SKU") : "Track all shipped and received inventory units"}
                                         </div>
                                     </div>
                                     <span style={{
@@ -585,7 +715,7 @@ function ShipmentDetailsModal({ show, handleClose, shipmentId, profileId, isDark
                                         fontSize: 12,
                                         fontWeight: 700,
                                     }}>
-                                        {details?.items?.length || 0} SKUs
+                                        {details?.items?.length || 0} {isVendor ? t("Items") : "SKUs"}
                                     </span>
                                 </div>
 

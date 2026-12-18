@@ -22,6 +22,18 @@ const FbaPlanning = () => {
   const { profileId, selectedAdType, selectedDate, setSelectedDate } = useContext(ProfileContext);
   const { isConnected: isSpConnected, isLoaded: isSpLoaded } = useSpConnection();
 
+  const isVendorProfile = (() => {
+    const tType = (selectedAdType?.type || selectedAdType?.profileType || "").toLowerCase();
+    if (tType === "vendor") return true;
+    try {
+      const stored = JSON.parse(localStorage.getItem("profile") || "{}");
+      return String(stored?.type || "").toLowerCase() === "vendor";
+    } catch {
+      return false;
+    }
+  })();
+  const hasForecastAccess = isSpConnected || isVendorProfile;
+
   const [isDark, setIsDark] = useState(document.documentElement.getAttribute("data-theme") === "dark");
 
   useEffect(() => {
@@ -31,7 +43,7 @@ const FbaPlanning = () => {
     return () => observer.disconnect();
   }, []);
 
-  const [date, setDate] = useState([moment().subtract(30, 'days').toDate(), new Date()]);
+  const [date, setDate] = useState([moment().subtract(30, 'days').toDate(), moment().subtract(1, 'days').toDate()]);
 
   useEffect(() => {
     if (selectedDate && Array.isArray(selectedDate) && selectedDate.length >= 2) {
@@ -96,6 +108,8 @@ const FbaPlanning = () => {
   const [gridPerPage, setGridPerPage] = useState(25);
   const [sortCol, setSortCol] = useState("availableInventory");
   const [sortOrder, setSortOrder] = useState("desc");
+  const [accountType, setAccountType] = useState(isVendorProfile ? "VENDOR" : "SELLER");
+  const [vendorSalesSyncInProgress, setVendorSalesSyncInProgress] = useState(false);
 
   const statusOptions = [
     { label: t("All"), value: null },
@@ -112,7 +126,7 @@ const FbaPlanning = () => {
   // Load Cards Data
   const fetchCards = async () => {
     if (!profileId?.value) return;
-    if (isSpLoaded && !isSpConnected) {
+    if (isSpLoaded && !hasForecastAccess) {
       setCardData(null);
       setLoadingCards(false);
       return;
@@ -147,7 +161,7 @@ const FbaPlanning = () => {
   // Load Graph Data
   const fetchGraph = async () => {
     if (!profileId?.value) return;
-    if (isSpLoaded && !isSpConnected) {
+    if (isSpLoaded && !hasForecastAccess) {
       setGraphData(null);
       setLoadingGraph(false);
       return;
@@ -185,7 +199,7 @@ const FbaPlanning = () => {
   // Load Grid Data
   const fetchGrid = async (page = gridPage, perPage = gridPerPage, col = sortCol, order = sortOrder, isReload = false) => {
     if (!profileId?.value) return;
-    if (isSpLoaded && !isSpConnected) {
+    if (isSpLoaded && !hasForecastAccess) {
       setGridData([]);
       setTotalGridRecords(0);
       setLoadingGrid(false);
@@ -218,6 +232,9 @@ const FbaPlanning = () => {
         setGridData(res.data || []);
         setTotalGridRecords(res.totalCount || 0);
         setGridPage(page);
+        setGridPerPage(perPage);
+        setAccountType(res.accountType || (isVendorProfile ? "VENDOR" : "SELLER"));
+        setVendorSalesSyncInProgress(Boolean(res.vendorSalesSyncInProgress));
       }
     } catch (error) {
       console.error("FBA Grid Error:", error);
@@ -345,10 +362,16 @@ const FbaPlanning = () => {
         </div>
 
         {/* Content Section */}
-        {!isSpConnected && isSpLoaded ? (
+        {!hasForecastAccess && isSpLoaded ? (
           <SpAccountNotConnected feature={t("FBA Planning")} isDark={isDark} />
         ) : (
           <>
+            {vendorSalesSyncInProgress && (
+              <div className="mb-3 flex items-center gap-2 px-3 py-2 rounded-lg bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300 text-xs">
+                <i className="fa-solid fa-spinner fa-spin" />
+                <span>{t("Syncing 90-day Vendor consumer demand from Amazon SP-API in the background. Forecast metrics will update shortly.")}</span>
+              </div>
+            )}
             {/* Summary Section */}
             <div id="fba-cards">
               <FbaPlanningCards
@@ -378,12 +401,16 @@ const FbaPlanning = () => {
               currentPage={gridPage}
               rowsPerPage={gridPerPage}
               onPageChange={(p) => fetchGrid(p)}
-              onPerPageChange={(pp) => fetchGrid(1, pp)}
+              onPerPageChange={(pp) => {
+                setGridPerPage(pp);
+                fetchGrid(1, pp);
+              }}
               onSortChanged={handleGridSort}
               selectedStatus={selectedStatus}
               setSelectedStatus={setSelectedStatus}
               statusOptions={statusOptions}
               isDark={isDark}
+              accountType={accountType}
               refreshData={(mode = 'all') => {
                 if (mode === 'all') {
                   fetchCards();

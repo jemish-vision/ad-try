@@ -10,6 +10,17 @@ const couponSchema = new mongoose.Schema(
       type: Number,
       trim: true,
     },
+    accountType: {
+      type: String,
+      enum: ["SELLER", "VENDOR"],
+      default: "SELLER",
+    },
+    vendorId: {
+      type: String,
+      default: "",
+    },
+    vendorCode: String,
+    budgetType: String,
 
     couponId: { type: String, index: true },
     merchantId: String,
@@ -70,5 +81,7 @@ const couponSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+couponSchema.index({ profileId: 1, accountType: 1, vendorId: 1, couponId: 1 });
 
 module.exports = new mongoose.model("coupon", couponSchema);

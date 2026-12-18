@@ -139,11 +139,11 @@ function analyzeTime(input, result) {
   result.warnings.push(`Time rankings require at least ${minClicks} observed clicks per group. Ratios use summed inputs, not averages of row ratios.`);
   result.warnings.push('Hourly coverage is observed only; absent hours remain unknown. Compare equal calendar windows and account for attribution lag before creating dayparting rules.');
 
-  // The hourly importer currently stores units in its orders field. Never use
-  // those units to calculate order conversion, even if a caller supplies them.
+  // Hourly orders/sales are Amazon's 7-day attributed figures (a provisional
+  // conversion proxy). The source already nulls them when the profile attribution
+  // window does not match the hourly 7-day data, so keep the values here.
   const rows = current.rows.map(row => ({
     ...row,
-    orders: current.warnings?.includes('HOURLY_ORDERS_ARE_UNITS') ? null : row.orders,
     sales: current.warnings?.includes('HOURLY_ATTRIBUTION_WINDOW_MISMATCH') ? null : row.sales
   }));
   const groups = groupTimeRows(rows, dimensions);
@@ -198,8 +198,8 @@ function analyzeTime(input, result) {
     valueKey: 'value'
   });
 
-  if (rows.some(row => row.orders === null) && request.metrics.some(value => ['orders', 'cvr', 'aov'].includes(value))) {
-    result.missingInputs.push('Validated hourly orders are required; units cannot supply order conversion rate.');
+  if (request.metrics.some(value => ['orders', 'cvr', 'aov'].includes(value))) {
+    result.warnings.push('Hourly conversion uses Amazon 7-day attributed units per click, not settled orders; treat the best-converting times as provisional.');
   }
 
   result.text.push('Time cells distinguish observed, partial coverage, filtered, insufficient sample, missing and weekdays outside the requested period. Low ACOS or CPC alone does not establish the best conversion time.');
@@ -259,12 +259,21 @@ function analyzeRules({ request, current, comparison, profile, idPrefix }, resul
     }, 'Rule records classified by execution evidence');
   }
 
-  result.text.push('Rule history lists recorded old and new settings. A history snapshot is not proof that Amazon applied the action.');
-  result.missingInputs.push('Rule effectiveness requires a verified applied event with timestamp and equal, complete before/after performance windows.');
+  const hasConfirmedApplied = rows.some(row => row.evidence === 'applied');
+
+  if (hasConfirmedApplied) {
+    result.text.push('These are confirmed applied rule actions: each shows when it ran and the before-to-after value it set.');
+  } else {
+    result.text.push('Rule history lists recorded old and new settings. A history snapshot is not proof that Amazon applied the action.');
+    result.missingInputs.push('Rule effectiveness requires a verified applied event with timestamp and equal, complete before/after performance windows.');
+  }
+
   result.warnings.push('Other rules, overlapping changes, seasonality and attribution lag can affect a before/after comparison; a comparison alone cannot prove a rule caused the change.');
 
   if (comparison || request.comparison?.mode !== 'none') {
-    result.text.push('Rule effectiveness is unavailable: this source does not join confirmed applied events to comparable before/after advertising performance.');
+    result.text.push(hasConfirmedApplied
+      ? 'These confirmed actions show what changed and when; a numeric before/after performance comparison around each change is not computed in this view.'
+      : 'Rule effectiveness is unavailable: this source does not join confirmed applied events to comparable before/after advertising performance.');
   }
 }
 

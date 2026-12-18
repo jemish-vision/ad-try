@@ -8,6 +8,7 @@ import {
 import { useTranslation } from "react-i18next";
 import moment from "moment";
 import { X } from "lucide-react";
+import { getCurrencySymbol as moneySymbol } from "../../../utility/regionalNumberFormat";
 
 const MINUS_VALUES = ["DISCOUNT"];
 
@@ -45,6 +46,9 @@ const StatusChip = ({ status }) => {
         PARTIALLY_SHIPPED: { typeClass: "chip-partially-shipped", icon: "fa-truck-fast", label: "Partially Shipped" },
         CANCELLED: { typeClass: "chip-cancelled", icon: "fa-circle-xmark", label: "Cancelled" },
         UNFULFILLABLE: { typeClass: "chip-unfulfillable", icon: "fa-triangle-exclamation", label: "Unfulfillable" },
+        NEW: { typeClass: "chip-pending", icon: "fa-envelope-open-text", label: "New PO" },
+        ACKNOWLEDGED: { typeClass: "chip-partially-shipped", icon: "fa-clipboard-check", label: "Acknowledged" },
+        CLOSED: { typeClass: "chip-shipped", icon: "fa-check-double", label: "Closed" },
     }[status] ?? { typeClass: "chip-default", icon: "fa-circle-dot", label: status };
     return <Chip {...cfg} label={t(cfg.label)} />;
 };
@@ -73,7 +77,7 @@ const OrderItemRow = ({ item, currencyCode = "INR", idx, total }) => {
     const qty = item.quantityOrdered ?? 0;
     const unitPrice = item.product?.price ?? pd.sellingPrice ?? 0;
     const subtotal = qty * unitPrice;
-    const symbol = currencyCode === "INR" ? "₹" : "$";
+    const symbol = moneySymbol(currencyCode);
 
     const itemProceeds = item.proceeds;
 
@@ -155,9 +159,11 @@ const OrderItemRow = ({ item, currencyCode = "INR", idx, total }) => {
 };
 
 // ─── Main Modal ───────────────────────────────────────────────────────────────
-const OrderDetailModal = ({ show, onHide, order }) => {
+const OrderDetailModal = ({ show, onHide, order, isVendorProfile = false }) => {
     const { t } = useTranslation();
     if (!order) return null;
+
+    const isVendorOrder = isVendorProfile || order?.accountType === "VENDOR";
 
     const {
         orderId,
@@ -175,11 +181,13 @@ const OrderDetailModal = ({ show, onHide, order }) => {
         isRefunded,
     } = order;
 
-    const symbol = currencyCode === "INR" ? "₹" : "$";
+    const symbol = moneySymbol(currencyCode);
     const isCOD = paymentMethod === "CashOnDelivery";
     const isAmazon = fulfillment?.fulfilledBy === "AMAZON";
 
     const addr = recipient?.deliveryAddress;
+    const poNum = order.purchaseOrderNumber || orderId;
+    const poState = (isVendorOrder && order.purchaseOrderState) ? String(order.purchaseOrderState).toUpperCase() : orderStatus;
 
     return (
         <Dialog open={show} onOpenChange={onHide}>
@@ -194,14 +202,14 @@ const OrderDetailModal = ({ show, onHide, order }) => {
                                 </div>
                                 <div className="flex flex-col items-start justify-center">
                                     <div className="font-normal text-sm text-slate-500 dark:text-slate-400">
-                                        {t("Order Details")}
+                                        {isVendorOrder ? t("Purchase Order Details") : t("Order Details")}
                                     </div>
-                                    <div className="font-bold text-lg text-slate-900 dark:text-white">
-                                        {orderId}
+                                    <div className="font-bold text-lg text-slate-900 dark:text-white font-mono">
+                                        {poNum}
                                     </div>
                                 </div>
                                 <div className="ml-4 flex items-center gap-2">
-                                    <StatusChip status={orderStatus} />
+                                    <StatusChip status={poState} />
                                     {order?.isRefunded && <RefundedChip />}
                                 </div>
                             </div>
@@ -217,39 +225,88 @@ const OrderDetailModal = ({ show, onHide, order }) => {
                         <div className="grid grid-cols-2 gap-3.5">
 
                             {/* Order Summary */}
-                            <Section title={t("Order Summary")} icon="fa-clipboard-list">
-                                <div className="grid grid-cols-2 gap-3.5">
-                                    <InfoRow
-                                        label={t("Ship By")}
-                                        value={orderLastUpdatedTime ? moment(orderLastUpdatedTime).format("ddd, DD MMM YYYY") + " IST" : "—"}
-                                        valueStyle={{ color: "#1A9FD4", fontWeight: 700 }}
-                                    />
-                                    <InfoRow
-                                        label={t("Purchase Date")}
-                                        value={orderCreatedTime ? moment(orderCreatedTime).format("ddd, DD MMM YYYY, h:mm A") + " IST" : "—"}
-                                    />
-                                    <InfoRow
-                                        label={t("Shipping Service")}
-                                        value={fulfillment?.fulfillmentServiceLevel || "—"}
-                                    />
-                                    <InfoRow
-                                        label={t("Fulfillment")}
-                                        value={isAmazon ? t("Amazon (FBA)") : t("Seller (MFN)")}
-                                    />
-                                    <InfoRow
-                                        label={t("Sales Channel")}
-                                        value={salesChannel?.marketplaceName || "—"}
-                                    />
-                                    <InfoRow
-                                        label={t("Payment Method")}
-                                        value={isCOD ? t("Cash on Delivery") : (paymentMethod ? t(paymentMethod) : t("Prepaid"))}
-                                    />
-                                </div>
-                            </Section>
+                            {isVendorOrder ? (
+                                <Section title={t("Purchase Order Summary")} icon="fa-file-invoice">
+                                    <div className="grid grid-cols-2 gap-3.5">
+                                        <InfoRow
+                                            label={t("PO Number")}
+                                            value={poNum}
+                                            valueStyle={{ color: "#1A9FD4", fontWeight: 700, fontFamily: "monospace" }}
+                                        />
+                                        <InfoRow
+                                            label={t("PO Date")}
+                                            value={orderCreatedTime ? moment(orderCreatedTime).format("ddd, DD MMM YYYY, h:mm A") + " IST" : "—"}
+                                        />
+                                        <InfoRow
+                                            label={t("Vendor Code")}
+                                            value={order.sellingParty?.partyId || "—"}
+                                        />
+                                        <InfoRow
+                                            label={t("Channel")}
+                                            value={salesChannel?.marketplaceName || "Amazon.in Vendor Central"}
+                                        />
+                                        <InfoRow
+                                            label={t("Ship Window")}
+                                            value={order.shipWindow?.startDate && order.shipWindow?.endDate ? `${moment(order.shipWindow.startDate).format("DD MMM YYYY")} – ${moment(order.shipWindow.endDate).format("DD MMM YYYY")}` : "—"}
+                                            valueStyle={{ color: "#16A34A", fontWeight: 600 }}
+                                        />
+                                        <InfoRow
+                                            label={t("Delivery Window")}
+                                            value={order.deliveryWindow?.startDate && order.deliveryWindow?.endDate ? `${moment(order.deliveryWindow.startDate).format("DD MMM YYYY")} – ${moment(order.deliveryWindow.endDate).format("DD MMM YYYY")}` : "—"}
+                                            valueStyle={{ color: "#0369a1", fontWeight: 600 }}
+                                        />
+                                    </div>
+                                </Section>
+                            ) : (
+                                <Section title={t("Order Summary")} icon="fa-clipboard-list">
+                                    <div className="grid grid-cols-2 gap-3.5">
+                                        <InfoRow
+                                            label={t("Ship By")}
+                                            value={orderLastUpdatedTime ? moment(orderLastUpdatedTime).format("ddd, DD MMM YYYY") + " IST" : "—"}
+                                            valueStyle={{ color: "#1A9FD4", fontWeight: 700 }}
+                                        />
+                                        <InfoRow
+                                            label={t("Purchase Date")}
+                                            value={orderCreatedTime ? moment(orderCreatedTime).format("ddd, DD MMM YYYY, h:mm A") + " IST" : "—"}
+                                        />
+                                        <InfoRow
+                                            label={t("Shipping Service")}
+                                            value={fulfillment?.fulfillmentServiceLevel || "—"}
+                                        />
+                                        <InfoRow
+                                            label={t("Fulfillment")}
+                                            value={isAmazon ? t("Amazon (FBA)") : t("Seller (MFN)")}
+                                        />
+                                        <InfoRow
+                                            label={t("Sales Channel")}
+                                            value={salesChannel?.marketplaceName || "—"}
+                                        />
+                                        <InfoRow
+                                            label={t("Payment Method")}
+                                            value={isCOD ? t("Cash on Delivery") : (paymentMethod ? t(paymentMethod) : t("Prepaid"))}
+                                        />
+                                    </div>
+                                </Section>
+                            )}
 
                             {/* Ship To */}
-                            <Section title={t("Ship To")} icon="fa-location-dot">
-                                {addr ? (
+                            <Section title={isVendorOrder ? t("Amazon Fulfillment Center (Ship-To)") : t("Ship To")} icon="fa-location-dot">
+                                {isVendorOrder ? (
+                                    <div className="flex flex-col gap-2.5">
+                                        <div className="flex justify-between items-start">
+                                            <div className="flex flex-col gap-1">
+                                                <span className="recipient-name font-bold text-slate-800 dark:text-slate-100">
+                                                    {order.shipToParty?.partyId ? `FC: ${order.shipToParty.partyId}` : (addr?.name || "Amazon Fulfillment Center")}
+                                                </span>
+                                                <span className="recipient-address">
+                                                    {[order.shipToParty?.address?.addressLine1, order.shipToParty?.address?.city, order.shipToParty?.address?.stateOrRegion, order.shipToParty?.address?.postalCode].filter(Boolean).join(", ")}
+                                                    <br />
+                                                    {order.shipToParty?.address?.countryCode || "IN"}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                ) : addr ? (
                                     <div className="flex flex-col gap-2.5">
                                         <div className="flex justify-between items-start" >
                                             <div className="flex flex-col gap-1">
@@ -276,7 +333,7 @@ const OrderDetailModal = ({ show, onHide, order }) => {
                         <div className="grid grid-cols-[3fr_1fr] gap-3.5 mt-3">
 
                             {/* Order Contents - col-8 */}
-                            <Section title={t("Order Contents")} icon="fa-boxes-stacked">
+                            <Section title={isVendorOrder ? t("PO Line Items") : t("Order Contents")} icon="fa-boxes-stacked">
                                 <div className="max-h-[385px] overflow-y-auto overflow-x-hidden pr-2">
                                     {/* Table header */}
                                     <div className="order-contents-sticky-header">
@@ -284,8 +341,8 @@ const OrderDetailModal = ({ show, onHide, order }) => {
                                         <div className="header-col" style={{ width: 72 }}>{t("Image")}</div>
                                         <div className="header-col" style={{ flex: 1 }}>{t("Product Name")}</div>
                                         <div className="header-col" style={{ minWidth: 50, textAlign: "center" }}>{t("Qty")}</div>
-                                        <div className="header-col" style={{ minWidth: 80, textAlign: "right" }}>{t("Unit Price")}</div>
-                                        <div className="header-col" style={{ minWidth: 180, textAlign: "right" }}>{t("Proceeds")}</div>
+                                        <div className="header-col" style={{ minWidth: 80, textAlign: "right" }}>{isVendorOrder ? t("Net Cost") : t("Unit Price")}</div>
+                                        <div className="header-col" style={{ minWidth: 180, textAlign: "right" }}>{isVendorOrder ? t("Line Total") : t("Proceeds")}</div>
                                     </div>
 
                                     {orderItems.length > 0
@@ -303,7 +360,27 @@ const OrderDetailModal = ({ show, onHide, order }) => {
                                 </div>
                             </Section>
 
-                            {/* Sales Proceeds - col-4 - Show main proceeds breakdown */}
+                            {/* Sales Proceeds / Wholesale PO Summary - col-4 */}
+                            {isVendorOrder ? (
+                                <Section title={t("Wholesale PO Summary")} icon="fa-indian-rupee-sign">
+                                    <div className="proceeds-summary-box">
+                                        <div className="proceeds-summary-row">
+                                            <span className="capitalize font-medium">{t("Line Items")}:</span>
+                                            <span className="font-semibold">{orderItems.length}</span>
+                                        </div>
+                                        <div className="proceeds-summary-row">
+                                            <span className="capitalize font-medium">{t("Total Ordered Units")}:</span>
+                                            <span className="font-semibold">{order.totalQuantity || 0}</span>
+                                        </div>
+                                        <div className="proceeds-grand-total">
+                                            <span>{t("Total Net Cost")}:</span>
+                                            <span className="total-val">
+                                                {symbol}{(totalAmount || 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                                            </span>
+                                        </div>
+                                    </div>
+                                </Section>
+                            ) : (
                             <Section title={t("Sales Proceeds")} icon="fa-indian-rupee-sign">
                                 <div className="proceeds-summary-box">
 
@@ -361,6 +438,7 @@ const OrderDetailModal = ({ show, onHide, order }) => {
                                     )}
                                 </div>
                             </Section>
+                            )}
                         </div>
 
                     </div>

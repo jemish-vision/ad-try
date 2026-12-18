@@ -14,7 +14,6 @@ const reportDetailsSchema = require("../models/reportDetails.model");
 const { ROLES } = require("../constants/roles");
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
-const { ensureDbConnected } = require("../../shared/connection");
 const moment = require("moment-timezone");
 const { getDatesBetween } = require("../helper/common");
 
@@ -25,10 +24,10 @@ const { cronGeneratePlacementReport } = require("./placement.controller");
 const { cronGenerateSearchTermReport } = require("./searchTerm.controller");
 const { cronGenerateTargetingReport, cronListTargetingFromAmazon } = require("./targeting.controller");
 const { cronListKeywordsFromAmazon, cronGenerateKeywordReport } = require("./keyword.controller");
-const { cronBestPerformerGoogleReportGenerate, cronKeywordAnalysisReportGenerate } = require("./google.controller");
+const { historicalReportFilter } = require("../helper/historicalSyncReports");
 const { cronGenerateOrderReport, cronGenerateRefundReport, cronGenerateOrderListing, SyncProductListing } = require("./order.controller");
 const { cronGenerateTransactionsReport } = require("./transactions.controller");
-const { cronGenerateSalesReport, cronGenerateInvetoryReport, cronDetectDeadInventory } = require("./inventory.controller");
+const { cronGenerateSalesReport, cronGenerateInvetoryReport } = require("./inventory.controller");
 const { cronListCouponFromAmazon } = require("./coupon.controller");
 const { cronSyncDealPerformance } = require("./deals.controller");
 const { cronGenerateReimbursementReport, cronGenerateShipmentQueueReport } = require("./reconciliationReimbursement.controller");
@@ -36,176 +35,144 @@ const { cronBrandAnalytics } = require("./brandAnalytics.controller");
 const { cronFetchAPlusContentFromAmazon } = require("./aplusContent.controller");
 const { clearProfileCache, clearActivePlanProfilesCache } = require("../services/redis.service");
 const CRON_JOBS = require("../../worker-service/cronJobs.enum");
+const configSchema = require("../models/config.model");
+const sellerConfigSchema = require("../models/sellerConfig.model");
+const { writeAuditEvent } = require("../helpers/auditHelper");
 const { write_logs } = require("../../winston/utility/logger");
 
+const { historicalDateRange, splitSyncDateRange, brandAnalyticsWeeks, runHistoricalSyncQueue } = require("../services/historicalSyncQueue.service");
+const { runWithBackgroundWorkerContext } = require("../helper/executionContext");
+
+const asyncReportCrons = new Set([
+  CRON_JOBS.CAMPAIGN_REPORT, CRON_JOBS.AD_GROUP_REPORT, CRON_JOBS.TARGETING_REPORT,
+  CRON_JOBS.SEARCH_TERM_REPORT, CRON_JOBS.PLACEMENT_REPORT, CRON_JOBS.KEYWORD_REPORT,
+  CRON_JOBS.PRODUCT_ADS_REPORT, CRON_JOBS.ORDER_LISTING, CRON_JOBS.SYNC_ORDER,
+  CRON_JOBS.REFUND_REPORT, CRON_JOBS.SALES_REPORT, CRON_JOBS.SYNC_COUPONS,
+  CRON_JOBS.SYNC_DEALS_DASHBOARD, CRON_JOBS.REIMBURSEMENT_REPORT, CRON_JOBS.BRAND_ANALYTICS_REPORT,
+]);
+
+const snapshotCrons = new Set([
+  CRON_JOBS.CAMPAIGN_LISTING, CRON_JOBS.AD_GROUPS_LISTING, CRON_JOBS.PRODUCT_ADS_LISTING,
+  CRON_JOBS.TARGETING_LISTING, CRON_JOBS.KEYWORD_LISTING,
+  CRON_JOBS.PRODUCTS_LISTING, CRON_JOBS.SYNC_INVENTORY,
+  CRON_JOBS.SHIPMENT_QUEUE_REPORT, CRON_JOBS.APLUS_CONTENT_SYNC,
+]);
+
 const runReportCronByName = async (reportName, pastSyncObj) => {
-  let attempt = 0;
-  let maxRetries = Number(process.env.MAX_AUTO_CRON_LIMIT);
-  let retryDelayMs = Number(process.env.RETRY_DELAT_MS);
-  let historyDate = moment().format("YYYY-MM-DD");
-  if (pastSyncObj && pastSyncObj.profileId) {
-    const profile = await profileSchema.findOne({ profileId: Number(pastSyncObj.profileId), ...(pastSyncObj.configId && { configId: pastSyncObj.configId }) }).lean();
-    if (profile && profile.timezone) {
-      historyDate = moment().tz(profile.timezone).format("YYYY-MM-DD");
-    }
-  }
-
-  let cronJobRecord = await cronJobHistorySchema.findOneAndUpdate(
-    {
-      configId: pastSyncObj.configId,
-      profileId: pastSyncObj.profileId,
-      cronName: reportName,
-      historyDate: historyDate,
-    },
-    {
-      $setOnInsert: {
-        configId: pastSyncObj.configId,
-        profileId: pastSyncObj.profileId,
-        cronName: reportName,
-        historyDate: historyDate,
-        status: "PENDING",
-      }
-    },
-    { new: true, upsert: true }
-  ).lean();
-
-  if (pastSyncObj) {
-    pastSyncObj.cronjobid = cronJobRecord._id;
-    pastSyncObj.recurring = false;
-  }
-
-  while (attempt < maxRetries) {
-    try {
-      attempt++;
-      console.log("reportName: ", reportName)
-      switch (reportName) {
-        case CRON_JOBS.CAMPAIGN_LISTING:
-          if (typeof cronListCampaignsFromAmazon === "function") await cronListCampaignsFromAmazon(pastSyncObj);
-          break;
-        case CRON_JOBS.CAMPAIGN_REPORT:
-          if (typeof cronGenerateCampaignReport === "function") await cronGenerateCampaignReport(false, false, pastSyncObj);
-          break;
-        case CRON_JOBS.AD_GROUPS_LISTING:
-          if (typeof cronListAdGroupsFromAmazon === "function") await cronListAdGroupsFromAmazon(pastSyncObj);
-          break;
-        case CRON_JOBS.AD_GROUP_REPORT:
-          if (typeof cronGenerateAdGroupReport === "function") await cronGenerateAdGroupReport(false, false, pastSyncObj);
-          break;
-        case CRON_JOBS.TARGETING_LISTING:
-          if (typeof cronListTargetingFromAmazon === "function") await cronListTargetingFromAmazon(pastSyncObj);
-          break;
-        case CRON_JOBS.TARGETING_REPORT:
-          if (typeof cronGenerateTargetingReport === "function") await cronGenerateTargetingReport(false, false, pastSyncObj);
-          break;
-        case CRON_JOBS.SEARCH_TERM_REPORT:
-          if (typeof cronGenerateSearchTermReport === "function") await cronGenerateSearchTermReport(false, false, pastSyncObj);
-          break;
-        case CRON_JOBS.PLACEMENT_REPORT:
-          if (typeof cronGeneratePlacementReport === "function") await cronGeneratePlacementReport(false, false, pastSyncObj);
-          break;
-        case CRON_JOBS.KEYWORD_LISTING:
-          if (typeof cronListKeywordsFromAmazon === "function") await cronListKeywordsFromAmazon(pastSyncObj);
-          break;
-        case CRON_JOBS.KEYWORD_REPORT:
-          if (typeof cronGenerateKeywordReport === "function") await cronGenerateKeywordReport(false, pastSyncObj);
-          break;
-        case CRON_JOBS.PRODUCT_ADS_LISTING:
-          if (typeof cronListProductAdsFromAmazon === "function") await cronListProductAdsFromAmazon(pastSyncObj);
-          break;
-        case CRON_JOBS.PRODUCT_ADS_REPORT:
-          if (typeof cronGenerateAdProductReport === "function") await cronGenerateAdProductReport(false, false, pastSyncObj);
-          break;
-        case CRON_JOBS.PRODUCTS_LISTING:
-          if (typeof SyncProductListing === "function") await SyncProductListing(pastSyncObj);
-          break;
-        case CRON_JOBS.PRODUCTS_META_LISTING:
-          if (typeof cronListProductFromAmazon === "function") await cronListProductFromAmazon(pastSyncObj);
-          break;
-        case CRON_JOBS.ORDER_LISTING:
-          if (typeof cronGenerateOrderListing === "function") await cronGenerateOrderListing(pastSyncObj);
-          break;
-        case CRON_JOBS.SYNC_ORDER:
-          if (typeof cronGenerateOrderReport === "function") await cronGenerateOrderReport(pastSyncObj);
-          break;
-        case CRON_JOBS.TRANSACTION_REPORT:
-          if (typeof cronGenerateTransactionsReport === "function") await cronGenerateTransactionsReport(pastSyncObj);
-          break;
-        case CRON_JOBS.REFUND_REPORT:
-          if (typeof cronGenerateRefundReport === "function") await cronGenerateRefundReport(pastSyncObj);
-          break;
-        case CRON_JOBS.SALES_REPORT:
-          if (typeof cronGenerateSalesReport === "function") await cronGenerateSalesReport(pastSyncObj);
-          break;
-        case CRON_JOBS.SYNC_INVENTORY:
-          if (typeof cronGenerateInvetoryReport === "function") await cronGenerateInvetoryReport(pastSyncObj);
-          break;
-        case CRON_JOBS.SYNC_COUPONS:
-          if (typeof cronListCouponFromAmazon === "function") await cronListCouponFromAmazon(pastSyncObj);
-          break;
-        case CRON_JOBS.SYNC_DEALS_DASHBOARD:
-          if (typeof cronSyncDealPerformance === "function") await cronSyncDealPerformance(pastSyncObj);
-          break;
-        case CRON_JOBS.REIMBURSEMENT_REPORT:
-          if (typeof cronGenerateReimbursementReport === "function") await cronGenerateReimbursementReport(pastSyncObj);
-          break;
-        case CRON_JOBS.SHIPMENT_QUEUE_REPORT:
-          if (typeof cronGenerateShipmentQueueReport === "function") await cronGenerateShipmentQueueReport(pastSyncObj);
-          break;
-        case CRON_JOBS.BRAND_ANALYTICS_REPORT:
-          if (typeof cronBrandAnalytics === "function") await cronBrandAnalytics(pastSyncObj);
-          break;
-        case CRON_JOBS.APLUS_CONTENT_SYNC:
-          if (typeof cronFetchAPlusContentFromAmazon === "function") await cronFetchAPlusContentFromAmazon(pastSyncObj);
-          break;
-        default:
-          await cronJobHistorySchema.findByIdAndUpdate(
-            { _id: cronJobRecord._id },
-            { status: "FAILED" },
-            { new: true },
-          );
-          cron_logs({ message: `[runReportCronByName] No handler matched for report: ${reportName}`, log_type: "warn" });
-          break;
-      }
-
-      const updatedRecord = await cronJobHistorySchema.findById(cronJobRecord._id).lean();
-
-      if (updatedRecord && updatedRecord.status === "COMPLETED") {
-        cron_logs({ message: `[runReportCronByName] ${reportName} completed successfully.`, log_type: "info" });
-        break;
-      }
-      else if (updatedRecord.status === "FAILED") {
-        cron_logs({ message: `[runReportCronByName] No handler matched for report: ${reportName}`, log_type: "warn" });
-        break;
-      }
-
-      if (attempt < maxRetries) {
-        cron_logs({
-          message: `[runReportCronByName] ${reportName} status is not COMPLETED. Retrying in ${retryDelayMs / 1000} seconds...`,
-          log_type: "info"
-        });
-        await new Promise((res) => setTimeout(res, retryDelayMs));
-      } else {
-        throw new Error(`${reportName} did not reach COMPLETED status within max retries.`);
-      }
-
-    } catch (err) {
-      cron_logs({
-        message: `Error in runReportCronByName (${reportName}), Attempt ${attempt}/${maxRetries}: ${err.message || err}`,
-        log_type: "error"
-      });
-
-      if (attempt < maxRetries) {
-        cron_logs({
-          message: `Network/error issue in ${reportName}. Retrying restart after ${retryDelayMs / 1000} seconds...`,
-          log_type: "info"
-        });
-        await new Promise((res) => setTimeout(res, retryDelayMs));
-      } else {
-        throw err;
-      }
-    }
+  switch (reportName) {
+    case CRON_JOBS.CAMPAIGN_LISTING:
+      if (typeof cronListCampaignsFromAmazon === "function") await cronListCampaignsFromAmazon(pastSyncObj);
+      break;
+    case CRON_JOBS.CAMPAIGN_REPORT:
+      if (typeof cronGenerateCampaignReport === "function") await cronGenerateCampaignReport(false, false, pastSyncObj);
+      break;
+    case CRON_JOBS.AD_GROUPS_LISTING:
+      if (typeof cronListAdGroupsFromAmazon === "function") await cronListAdGroupsFromAmazon(pastSyncObj);
+      break;
+    case CRON_JOBS.AD_GROUP_REPORT:
+      if (typeof cronGenerateAdGroupReport === "function") await cronGenerateAdGroupReport(false, false, pastSyncObj);
+      break;
+    case CRON_JOBS.TARGETING_LISTING:
+      if (typeof cronListTargetingFromAmazon === "function") await cronListTargetingFromAmazon(pastSyncObj);
+      break;
+    case CRON_JOBS.TARGETING_REPORT:
+      if (typeof cronGenerateTargetingReport === "function") await cronGenerateTargetingReport(false, false, pastSyncObj);
+      break;
+    case CRON_JOBS.SEARCH_TERM_REPORT:
+      if (typeof cronGenerateSearchTermReport === "function") await cronGenerateSearchTermReport(false, false, pastSyncObj);
+      break;
+    case CRON_JOBS.PLACEMENT_REPORT:
+      if (typeof cronGeneratePlacementReport === "function") await cronGeneratePlacementReport(false, false, pastSyncObj);
+      break;
+    case CRON_JOBS.KEYWORD_LISTING:
+      if (typeof cronListKeywordsFromAmazon === "function") await cronListKeywordsFromAmazon(pastSyncObj);
+      break;
+    case CRON_JOBS.KEYWORD_REPORT:
+      if (typeof cronGenerateKeywordReport === "function") await cronGenerateKeywordReport(false, pastSyncObj);
+      break;
+    case CRON_JOBS.PRODUCT_ADS_LISTING:
+      if (typeof cronListProductAdsFromAmazon === "function") await cronListProductAdsFromAmazon(pastSyncObj);
+      break;
+    case CRON_JOBS.PRODUCT_ADS_REPORT:
+      if (typeof cronGenerateAdProductReport === "function") await cronGenerateAdProductReport(false, false, pastSyncObj);
+      break;
+    case CRON_JOBS.PRODUCTS_LISTING:
+      if (typeof SyncProductListing === "function") await SyncProductListing(pastSyncObj);
+      break;
+    case CRON_JOBS.PRODUCTS_META_LISTING:
+      if (typeof cronListProductFromAmazon === "function") await cronListProductFromAmazon(pastSyncObj);
+      break;
+    case CRON_JOBS.ORDER_LISTING:
+      if (typeof cronGenerateOrderListing === "function") await cronGenerateOrderListing(pastSyncObj);
+      break;
+    case CRON_JOBS.SYNC_ORDER:
+      if (typeof cronGenerateOrderReport === "function") await cronGenerateOrderReport(pastSyncObj);
+      break;
+    case CRON_JOBS.TRANSACTION_REPORT:
+      if (typeof cronGenerateTransactionsReport === "function") await cronGenerateTransactionsReport(pastSyncObj);
+      break;
+    case CRON_JOBS.REFUND_REPORT:
+      if (typeof cronGenerateRefundReport === "function") await cronGenerateRefundReport(pastSyncObj);
+      break;
+    case CRON_JOBS.SALES_REPORT:
+      if (typeof cronGenerateSalesReport === "function") await cronGenerateSalesReport(pastSyncObj);
+      break;
+    case CRON_JOBS.SYNC_INVENTORY:
+      if (typeof cronGenerateInvetoryReport === "function") await cronGenerateInvetoryReport(pastSyncObj);
+      break;
+    case CRON_JOBS.SYNC_COUPONS:
+      if (typeof cronListCouponFromAmazon === "function") await cronListCouponFromAmazon(pastSyncObj);
+      break;
+    case CRON_JOBS.SYNC_DEALS_DASHBOARD:
+      if (typeof cronSyncDealPerformance === "function") await cronSyncDealPerformance(pastSyncObj);
+      break;
+    case CRON_JOBS.REIMBURSEMENT_REPORT:
+      if (typeof cronGenerateReimbursementReport === "function") await cronGenerateReimbursementReport(pastSyncObj);
+      break;
+    case CRON_JOBS.SHIPMENT_QUEUE_REPORT:
+      if (typeof cronGenerateShipmentQueueReport === "function") await cronGenerateShipmentQueueReport(pastSyncObj);
+      break;
+    case CRON_JOBS.BRAND_ANALYTICS_REPORT:
+      if (typeof cronBrandAnalytics === "function") await cronBrandAnalytics(pastSyncObj);
+      break;
+    case CRON_JOBS.APLUS_CONTENT_SYNC:
+      if (typeof cronFetchAPlusContentFromAmazon === "function") await cronFetchAPlusContentFromAmazon(pastSyncObj);
+      break;
+    default:
+      throw new Error("No historical cron handler found for " + reportName);
   }
 };
+
+const queueHistoryScope = job => ({
+  configId: job.configId,
+  profileId: job.profileId,
+  cronName: job.reportName,
+  startDate: job.startDate,
+  endDate: job.endDate,
+  "details.historicalSyncRequestId": job.syncRequestId,
+  "details.historicalSyncRequestVersion": job.requestVersion,
+});
+
+async function runHistoricalCronChunk(job, reportPhase) {
+  const scope = queueHistoryScope(job);
+  let history = await cronJobHistorySchema.findOne(scope).sort({ _id: -1 }).lean();
+  if (history?.status === "COMPLETED") return history;
+  if (!history) {
+    const { configId, profileId, reportName, startDate, endDate, historyDate, syncRequestId, requestVersion } = job;
+    history = await cronJobHistorySchema.create({
+      configId, profileId, cronName: reportName, startDate, endDate, historyDate, status: "PENDING",
+      details: { historicalSyncRequestId: syncRequestId, historicalSyncRequestVersion: requestVersion },
+    });
+  } else {
+    await cronJobHistorySchema.updateOne({ _id: history._id }, { $set: { status: "PENDING", error: null } });
+  }
+  job.historyId = history._id;
+  await runReportCronByName(job.reportName, {
+    configId: job.configId, profileId: job.profileId, startDate: job.startDate, endDate: job.endDate,
+    dates: getDatesBetween(job.startDate, job.endDate), recurring: false, cronjobid: history._id, reportPhase,
+  });
+  return cronJobHistorySchema.findById(history._id).lean();
+}
 
 exports.getUserOrganizations = async (req, res) => {
   try {
@@ -352,6 +319,8 @@ exports.createOrganization = async (req, res) => {
     });
 
     await userSchema.findByIdAndUpdate(userId, { $set: { companyName: organizationName.trim() } });
+    req.auditChange = { organizationId: newOrg._id, resourceType: "ORGANIZATION", resourceId: String(newOrg._id),
+      newValue: { organizationName: newOrg.organizationName } };
 
     return res.status(200).send({
       isSuccess: true,
@@ -461,6 +430,8 @@ exports.selectOrganization = async (req, res) => {
     }
 
     const requiresPlan = !org.planId && !org.isTrialActive && !isFutureEndDate;
+    req.auditChange = { organizationId: org._id, resourceType: "ORGANIZATION", resourceId: String(org._id),
+      newValue: { organizationId: org._id } };
 
     return res.status(200).send({
       isSuccess: true,
@@ -537,7 +508,7 @@ exports.getAllOrganizationsForSuperAdmin = async (req, res) => {
         .find({ hasAccess: true })
         .populate("userId", "fullName email companyName phoneNumber")
         .lean(),
-      synchronizeDetailsSchema.find({ requestStatus: { $in: ["PENDING", "FAILED"] } }).lean(),
+      synchronizeDetailsSchema.find({ requestStatus: { $in: ["PENDING", "FAILED", "IN_PROGRESS"] } }).lean(),
       profileSchema.find({ isActive: true }).select("profileId name countryCode configId").lean(),
       coreGroupSchema.find({ isActive: true }).select("id title").lean(),
     ]);
@@ -636,6 +607,7 @@ exports.getAllOrganizationsForSuperAdmin = async (req, res) => {
             selectedGroups: [],
             syncIds: [],
             hasFailed: false, // Flag to indicate if this profile has failed syncs
+            hasInProgress: false,
           });
         }
         const profileObj = profilesMap.get(pId);
@@ -643,14 +615,19 @@ exports.getAllOrganizationsForSuperAdmin = async (req, res) => {
         if (rec.requestStatus === "FAILED") {
           profileObj.hasFailed = true;
         }
+        if (rec.requestStatus === "IN_PROGRESS") {
+          profileObj.hasInProgress = true;
+        } else {
+          profileObj.syncIds.push(rec._id);
+        }
 
         profileObj.selectedGroups.push({
           groupId: rec.groupId,
           groupTitle: groupTitleMap.get(rec.groupId) || rec.groupId,
           selectedSyncDays: rec.selectedSyncDays,
           syncId: rec._id,
+          requestStatus: rec.requestStatus,
         });
-        profileObj.syncIds.push(rec._id);
       }
 
       const pendingSyncProfiles = Array.from(profilesMap.values()).map((p) => ({
@@ -669,6 +646,8 @@ exports.getAllOrganizationsForSuperAdmin = async (req, res) => {
         usersList: orgUsersList,
         hasPendingSync: pendingSyncProfiles.length > 0,
         pendingSyncProfiles,
+        isDataDeletionStopped: Boolean(org.isDataDeletionStopped),
+        dataDeletionStoppedAt: org.dataDeletionStoppedAt || null,
       };
     });
 
@@ -687,6 +666,117 @@ exports.getAllOrganizationsForSuperAdmin = async (req, res) => {
   }
 };
 
+async function executeHistoricalSyncBatch(syncRecords, req, operationIdFor) {
+  const runInWorker = typeof runWithBackgroundWorkerContext === "function" ? runWithBackgroundWorkerContext : fn => fn();
+  return runInWorker(async () => {
+    const jobs = [];
+  const errors = new Map();
+  for (const rec of syncRecords) {
+    const requestId = String(rec._id);
+    try {
+      const groupReports = await reportDetailsSchema.find({ groupId: rec.groupId, ...historicalReportFilter }).lean();
+      if (!groupReports.length) throw new Error(`No historical reports configured for ${rec.groupId}`);
+      const { configId, profileId } = rec;
+      const profile = await profileSchema.findOne({ configId, profileId }).lean();
+      if (!profile) throw new Error("Profile no longer exists for this configuration");
+      const now = moment().tz(profile.timezone || "UTC");
+      const requestVersion = new Date(rec.syncRequestTime || rec.createdAt || 0).toISOString();
+      const days = Number(rec.selectedSyncDays);
+      const saved = rec.historicalSyncPeriod;
+      const period = saved?.requestVersion === requestVersion && saved.days === days
+        ? saved
+        : { ...historicalDateRange(days, now), requestVersion, days };
+      await synchronizeDetailsSchema.findByIdAndUpdate(rec._id, {
+        $set: { historicalSyncPeriod: period },
+      });
+      const syncFlag = rec.type === "seller" ? "isSpSyncEnabled" : "isAdsSyncEnabled";
+      await profileSchema.updateOne({ configId, profileId }, { $set: { isActive: true, [syncFlag]: true } });
+      await Promise.all([clearProfileCache(String(configId), profileId), clearActivePlanProfilesCache(profileId)]);
+
+      const ranges = splitSyncDateRange(period.startDate, period.endDate);
+      for (const reportName of new Set(groupReports.map(report => report.name))) {
+        let reportRanges = ranges;
+        if (reportName === CRON_JOBS.BRAND_ANALYTICS_REPORT) {
+          reportRanges = brandAnalyticsWeeks(period.startDate, period.endDate);
+        } else if (snapshotCrons.has(reportName)) {
+          reportRanges = [{ startDate: period.startDate, endDate: period.endDate }];
+        }
+        for (const range of reportRanges) {
+          jobs.push({
+            ...range, configId, profileId, reportName, requestVersion, syncRequestId: requestId,
+            historyDate: now.format("YYYY-MM-DD"), isReport: asyncReportCrons.has(reportName),
+          });
+        }
+      }
+    } catch (error) {
+      errors.set(requestId, [error.message]);
+    }
+  }
+
+  const lastProgressTouch = new Map();
+  const touchSyncProgress = async (job) => {
+    const syncId = job?.syncRequestId;
+    if (!syncId || typeof synchronizeDetailsSchema.updateOne !== "function") return;
+    const nowMs = Date.now();
+    if (nowMs - (lastProgressTouch.get(syncId) || 0) < 5 * 60 * 1000) return;
+    lastProgressTouch.set(syncId, nowMs);
+    await synchronizeDetailsSchema.updateOne(
+      { _id: syncId, requestStatus: "IN_PROGRESS" },
+      { $set: { updatedAt: new Date(nowMs) } },
+    ).catch(() => {});
+  };
+
+  const results = await runHistoricalSyncQueue(jobs, {
+    execute: runHistoricalCronChunk,
+    onProgress: touchSyncProgress,
+    fail: async (job, error) => {
+      if (job.historyId) {
+        await cronJobHistorySchema.updateOne(
+          { _id: job.historyId, status: { $ne: "COMPLETED" } },
+          { $set: { status: "FAILED", error } },
+        );
+      }
+    },
+    onError: (job, error) => {
+      cron_logs({ message: `[ExecuteProfileSyncCron] ${job.reportName} ${job.startDate} to ${job.endDate}: ${error.message}`, log_type: "error" });
+    },
+  });
+  const jobCounts = new Map();
+  for (const { job, status, error } of results) {
+    const id = job.syncRequestId;
+    jobCounts.set(id, (jobCounts.get(id) || 0) + 1);
+    if (status === "COMPLETED") continue;
+    if (!errors.has(id)) errors.set(id, []);
+    errors.get(id).push(`${job.reportName} ${job.startDate} to ${job.endDate}: ${error}`);
+  }
+
+  for (const rec of syncRecords) {
+    try {
+      const id = String(rec._id);
+      const failures = errors.get(id);
+      const status = failures ? "FAILED" : "COMPLETED";
+      await synchronizeDetailsSchema.findByIdAndUpdate(rec._id, { $set: { requestStatus: status } });
+      if (failures) {
+        cron_logs({ message: `[ExecuteProfileSyncCron] Sync ${id}: ${failures.join("; ")}`, log_type: "error" });
+      }
+      await writeAuditEvent({
+        req, event: failures ? "HISTORICAL_SYNC_FAILED" : "HISTORICAL_SYNC_COMPLETED",
+        message: failures ? "Historical sync failed" : "Historical sync completed",
+        ...(failures && { outcome: "FAILED" }),
+        configId: rec.configId, profileId: rec.profileId, resourceType: "SYNC_REQUEST", resourceId: rec._id,
+        operationId: operationIdFor(rec), metadata: {
+          type: rec.type, groupId: rec.groupId, reportCount: jobCounts.get(id) || 0,
+          ...(failures && { reason: "IMPORT_EXECUTION_FAILED" }),
+        },
+      });
+    } catch (error) {
+      cron_logs({ message: `[ExecuteProfileSyncCron] Failed to finalize sync ${rec._id}: ${error.message}`, log_type: "error" });
+    }
+  }
+  cron_logs({ message: `[ExecuteProfileSyncCron] Sync batch completed for ${syncRecords.length} record(s)`, log_type: "info" });
+  });
+}
+
 exports.executeProfileSyncCron = async (req, res) => {
   try {
     const { syncIds } = req.body;
@@ -697,89 +787,34 @@ exports.executeProfileSyncCron = async (req, res) => {
       });
     }
 
-    const syncRecords = await synchronizeDetailsSchema
-      .find({ _id: { $in: syncIds } })
-      .lean();
+    const syncRecords = [];
+    for (const id of new Set(syncIds.map(String))) {
+      if (!mongoose.Types.ObjectId.isValid(id)) continue;
+      const record = await synchronizeDetailsSchema.findOneAndUpdate(
+        { _id: id, requestStatus: { $in: ["PENDING", "FAILED"] } },
+        { $set: { requestStatus: "IN_PROGRESS" } },
+        { new: true }
+      ).lean();
+      if (record) syncRecords.push(record);
+    }
 
     if (!syncRecords || syncRecords.length === 0) {
       return res.status(404).send({
         isSuccess: false,
-        message: "No matching sync records found",
+        message: "No pending or failed sync requests found",
       });
     }
 
-    // Set requestStatus to IN_PROGRESS
-    await synchronizeDetailsSchema.updateMany(
-      { _id: { $in: syncIds } },
-      { $set: { requestStatus: "IN_PROGRESS", updatedAt: new Date() } }
-    );
+    const syncOperationId = req.auditOperationId || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const operationIdFor = rec => `${syncOperationId}:${rec._id}`;
+    for (const rec of syncRecords) {
+      await writeAuditEvent({ req, event: "HISTORICAL_SYNC_ACCEPTED", message: "Historical sync accepted for execution",
+        configId: rec.configId, profileId: rec.profileId, resourceType: "SYNC_REQUEST", resourceId: rec._id,
+        operationId: operationIdFor(rec), metadata: { type: rec.type, groupId: rec.groupId, selectedSyncDays: rec.selectedSyncDays } });
+    }
 
-    // Trigger report crons in background based on profileId, selectedSyncDays, and mapped reports for each group
-    (async () => {
-      cron_logs({ message: `[ExecuteProfileSyncCron] Sync started for ${syncRecords.length} record(s) [body] ${JSON.stringify(req?.body)}`, log_type: "info" });
-      for (const rec of syncRecords) {
-        try {
-          if (rec.profileId) {
-            await profileSchema.updateOne(
-              { profileId: rec.profileId, ...(rec.configId && { configId: rec.configId }) },
-              { $set: { isActive: true } }
-            );
-            clearProfileCache(rec.configId?.toString(), rec.profileId);
-            clearActivePlanProfilesCache(rec.profileId);
-          }
-          const days = Number(rec.selectedSyncDays);
-          const startDate = moment().subtract(days, "days").format("YYYY-MM-DD");
-          const endDate = moment().format("YYYY-MM-DD");
-          const dates = getDatesBetween(startDate, endDate);
-
-          const pastSyncObj = {
-            configId: rec.configId,
-            profileId: rec.profileId,
-            startDate,
-            endDate,
-            dates,
-          };
-
-          cron_logs({ message: `[ExecuteProfileSyncCron] Processing Group: ${rec.groupId}, Profile: ${rec.profileId}, Days: ${days} (${startDate} to ${endDate}) [body] ${JSON.stringify(req?.body)}`, log_type: "info" });
-
-          const groupReports = await reportDetailsSchema
-            .find({ groupId: rec.groupId })
-            .lean();
-
-          if (groupReports && groupReports.length > 0) {
-            for (const r of groupReports) {
-              cron_logs({ message: `[ExecuteProfileSyncCron] Running report: ${r.name} for Profile: ${rec.profileId} [body] ${JSON.stringify(req?.body)}`, log_type: "info" });
-              await runReportCronByName(r.name, pastSyncObj);
-            }
-          }
-
-          const recType = rec.type || "ads";
-          const updateObj = { isActive: true };
-          if (recType === "seller") {
-            updateObj.isSpSyncEnabled = true;
-          } else {
-            updateObj.isAdsSyncEnabled = true;
-          }
-          await profileSchema.updateOne(
-            { profileId: Number(rec.profileId), ...(rec.configId && { configId: rec.configId }) },
-            { $set: updateObj }
-          );
-          clearProfileCache(rec.configId?.toString(), Number(rec.profileId));
-          clearActivePlanProfilesCache(Number(rec.profileId));
-
-          await synchronizeDetailsSchema.findByIdAndUpdate(rec._id, {
-            $set: { requestStatus: "COMPLETED", updatedAt: new Date() }
-          });
-        } catch (recErr) {
-          cron_logs({ message: `[ExecuteProfileSyncCron] Error for record ${rec._id}: ${recErr.message} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
-          await synchronizeDetailsSchema.findByIdAndUpdate(rec._id, {
-            $set: { requestStatus: "FAILED", updatedAt: new Date() }
-          });
-        }
-      }
-      cron_logs({ message: `[ExecuteProfileSyncCron] Sync batch completed for ${syncRecords.length} record(s) [body] ${JSON.stringify(req?.body)}`, log_type: "info" });
-    })().catch((err) => {
-      cron_logs({ message: `[ExecuteProfileSyncCron] Background sync execution error: ${err.message} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    void executeHistoricalSyncBatch(syncRecords, req, operationIdFor).catch(error => {
+      cron_logs({ message: `[ExecuteProfileSyncCron] Background sync execution error: ${error.message}`, log_type: "error" });
     });
 
     return res.status(200).send({
@@ -818,6 +853,11 @@ exports.updateOrganizationBySuperAdmin = async (req, res) => {
       // When Super Admin sets a future endDate, restore trial access by resetting flags
       ...(isFutureEndDate && { isTrialActive: true, hasUsedTrial: false }),
       ...(organizationName && { organizationName }),
+      ...(req.body.isDataDeletionStopped !== undefined && {
+        isDataDeletionStopped: Boolean(req.body.isDataDeletionStopped),
+        dataDeletionStoppedAt: Boolean(req.body.isDataDeletionStopped) ? new Date() : null,
+        dataDeletionStoppedBy: Boolean(req.body.isDataDeletionStopped) ? req.user?._id : null,
+      }),
     };
 
     const updatedOrg = await organizationSchema
@@ -834,8 +874,22 @@ exports.updateOrganizationBySuperAdmin = async (req, res) => {
       });
     }
 
+    req.auditChange = { organizationId: updatedOrg._id, resourceType: "ORGANIZATION", resourceId: String(updatedOrg._id), newValue: updateFields };
+
     if (organizationName && updatedOrg.userId) {
       await userSchema.updateOne({ _id: updatedOrg.userId._id }, { $set: { companyName: organizationName } });
+    }
+
+    if (req.body.isDataDeletionStopped !== undefined) {
+      const isStopped = Boolean(req.body.isDataDeletionStopped);
+      await configSchema.updateMany(
+        { organizationId },
+        { $set: { isDataDeletionStopped: isStopped, dataDeletionStoppedAt: isStopped ? new Date() : null, dataDeletionStoppedBy: req.user?._id || null } }
+      );
+      await sellerConfigSchema.updateMany(
+        { organizationId },
+        { $set: { isDataDeletionStopped: isStopped, dataDeletionStoppedAt: isStopped ? new Date() : null, dataDeletionStoppedBy: req.user?._id || null } }
+      );
     }
 
     return res.status(200).send({
@@ -873,7 +927,10 @@ exports.updateOrganization = async (req, res) => {
       });
     }
 
+    const previousOrganizationName = org.organizationName;
     await organizationSchema.updateOne({ _id: organizationId }, { $set: { organizationName: organizationName.trim() } });
+    req.auditChange = { organizationId: org._id, resourceType: "ORGANIZATION", resourceId: String(org._id),
+      previousValue: { organizationName: previousOrganizationName }, newValue: { organizationName: organizationName.trim() } };
     await userSchema.updateOne({ _id: userId }, { $set: { companyName: organizationName.trim() } });
 
     return res.status(200).send({
@@ -934,6 +991,395 @@ exports.resetStuckSyncRecords = async () => {
     cron_logs({
       message: `[resetStuckSyncRecords] Error resetting stuck sync records: ${err.message}`,
       log_type: "error",
+    });
+  }
+};
+
+
+exports.getDeletionQueueForSuperAdmin = async (req, res) => {
+  try {
+    const cutoffDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+
+    // Find all disconnected Ads configs (either in retention window or with deletion stopped)
+    const adsConfigs = await configSchema.find({
+      isActive: false,
+      disconnectedAt: { $ne: null },
+      $or: [
+        { disconnectedAt: { $gt: cutoffDate } },
+        { isDataDeletionStopped: true }
+      ]
+    }).populate("organizationId", "organizationName isDataDeletionStopped")
+      .populate("dataDeletionStoppedBy", "fullName email")
+      .lean();
+
+    // Find all disconnected SP seller configs
+    const sellerConfigs = await sellerConfigSchema.find({
+      isActive: false,
+      disconnectedAt: { $ne: null },
+      $or: [
+        { disconnectedAt: { $gt: cutoffDate } },
+        { isDataDeletionStopped: true }
+      ]
+    }).populate("organizationId", "organizationName isDataDeletionStopped")
+      .populate("userId", "fullName email")
+      .populate("dataDeletionStoppedBy", "fullName email")
+      .lean();
+
+    const queue = [];
+
+    for (const c of adsConfigs) {
+      const purgeDate = new Date(c.disconnectedAt.getTime() + 30 * 24 * 60 * 60 * 1000);
+      const daysLeft = Math.max(0, Math.ceil((purgeDate - Date.now()) / (1000 * 60 * 60 * 24)));
+
+      const userAccess = await profileBasedPermissionSchema.findOne({ configId: c._id }).populate("userId", "fullName email companyName").lean();
+      const user = userAccess?.userId;
+
+      queue.push({
+        _id: c._id,
+        type: "ads",
+        name: c.companyName || "Unnamed Ads Account",
+        organizationId: c.organizationId?._id || c.organizationId || null,
+        organizationName: c.organizationId?.organizationName || user?.companyName || "N/A",
+        ownerName: user?.fullName || "N/A",
+        ownerEmail: user?.email || "N/A",
+        disconnectedAt: c.disconnectedAt,
+        purgeDate,
+        daysLeft,
+        isDataDeletionStopped: Boolean(c.isDataDeletionStopped || c.organizationId?.isDataDeletionStopped),
+        dataDeletionStoppedAt: c.dataDeletionStoppedAt || null,
+        dataDeletionStoppedBy: c.dataDeletionStoppedBy?.fullName || null,
+        deletionReminder15SentAt: c.deletionReminder15SentAt || null,
+        deletionReminder1SentAt: c.deletionReminder1SentAt || null,
+      });
+    }
+
+    for (const sc of sellerConfigs) {
+      const purgeDate = new Date(sc.disconnectedAt.getTime() + 30 * 24 * 60 * 60 * 1000);
+      const daysLeft = Math.max(0, Math.ceil((purgeDate - Date.now()) / (1000 * 60 * 60 * 24)));
+
+      queue.push({
+        _id: sc._id,
+        type: "sp",
+        name: `Seller ${sc.sellerId || `#${sc.profileId || ""}`}`,
+        organizationId: sc.organizationId?._id || sc.organizationId || null,
+        organizationName: sc.organizationId?.organizationName || "N/A",
+        ownerName: sc.userId?.fullName || "N/A",
+        ownerEmail: sc.userId?.email || "N/A",
+        disconnectedAt: sc.disconnectedAt,
+        purgeDate,
+        daysLeft,
+        isDataDeletionStopped: Boolean(sc.isDataDeletionStopped || sc.organizationId?.isDataDeletionStopped),
+        dataDeletionStoppedAt: sc.dataDeletionStoppedAt || null,
+        dataDeletionStoppedBy: sc.dataDeletionStoppedBy?.fullName || null,
+        deletionReminder15SentAt: sc.deletionReminder15SentAt || null,
+        deletionReminder1SentAt: sc.deletionReminder1SentAt || null,
+      });
+    }
+
+    // Sort by daysLeft ascending (most urgent first)
+    queue.sort((a, b) => a.daysLeft - b.daysLeft);
+
+    return res.status(200).send({
+      isSuccess: true,
+      data: queue,
+      totalCount: queue.length,
+      stoppedCount: queue.filter(q => q.isDataDeletionStopped).length,
+      pendingCount: queue.filter(q => !q.isDataDeletionStopped).length,
+    });
+  } catch (error) {
+    write_logs({ message: `[getDeletionQueueForSuperAdmin Error] ${error?.message || error}`, log_type: "error" });
+    return res.status(500).send({
+      isSuccess: false,
+      message: "Failed to fetch account deletion queue",
+      error: error.message,
+    });
+  }
+};
+
+exports.toggleStopDataDeletionBySuperAdmin = async (req, res) => {
+  try {
+    const { organizationId, configId, sellerConfigId, isDataDeletionStopped } = req.body;
+    const shouldStop = Boolean(isDataDeletionStopped);
+    const stoppedAt = shouldStop ? new Date() : null;
+    const stoppedBy = shouldStop ? req.user?._id : null;
+
+    if (!organizationId && !configId && !sellerConfigId) {
+      return res.status(400).send({
+        isSuccess: false,
+        message: "organizationId, configId, or sellerConfigId is required.",
+      });
+    }
+
+    const mutationResults = [];
+    if (organizationId) {
+      mutationResults.push(await organizationSchema.updateOne(
+        { _id: organizationId },
+        { $set: { isDataDeletionStopped: shouldStop, dataDeletionStoppedAt: stoppedAt, dataDeletionStoppedBy: stoppedBy } }
+      ));
+      mutationResults.push(await configSchema.updateMany(
+        { organizationId },
+        { $set: { isDataDeletionStopped: shouldStop, dataDeletionStoppedAt: stoppedAt, dataDeletionStoppedBy: stoppedBy } }
+      ));
+      mutationResults.push(await sellerConfigSchema.updateMany(
+        { organizationId },
+        { $set: { isDataDeletionStopped: shouldStop, dataDeletionStoppedAt: stoppedAt, dataDeletionStoppedBy: stoppedBy } }
+      ));
+    }
+
+    if (configId) {
+      mutationResults.push(await configSchema.updateOne(
+        { _id: configId },
+        { $set: { isDataDeletionStopped: shouldStop, dataDeletionStoppedAt: stoppedAt, dataDeletionStoppedBy: stoppedBy } }
+      ));
+      mutationResults.push(await sellerConfigSchema.updateMany(
+        { configId },
+        { $set: { isDataDeletionStopped: shouldStop, dataDeletionStoppedAt: stoppedAt, dataDeletionStoppedBy: stoppedBy } }
+      ));
+    }
+
+    if (sellerConfigId) {
+      mutationResults.push(await sellerConfigSchema.updateOne(
+        { _id: sellerConfigId },
+        { $set: { isDataDeletionStopped: shouldStop, dataDeletionStoppedAt: stoppedAt, dataDeletionStoppedBy: stoppedBy } }
+      ));
+    }
+
+    await writeAuditEvent({ req,
+      userId: req.user?._id,
+      event: "DATA_DELETION_PROCESS_TOGGLE",
+      message: `Super Admin ${shouldStop ? "stopped" : "resumed"} account data deletion for target (org: ${organizationId || "N/A"}, config: ${configId || "N/A"}, sellerConfig: ${sellerConfigId || "N/A"})`,
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+      outcome: mutationResults.some(result => result.matchedCount > 0) ? "SUCCESS" : "DENIED",
+      organizationId, configId, sellerConfigId, newValue: { isDataDeletionStopped: shouldStop },
+      metadata: { organizationId, configId, sellerConfigId, isDataDeletionStopped: shouldStop, matchedCount: mutationResults.reduce((count, result) => count + (result.matchedCount || 0), 0) },
+    }).catch(() => {});
+
+    return res.status(200).send({
+      isSuccess: true,
+      message: shouldStop
+        ? "Account data deletion process has been stopped. Account data is now protected from 30-day cleanup."
+        : "Account data deletion process has been resumed. Normal 30-day cleanup policy will apply.",
+      isDataDeletionStopped: shouldStop,
+    });
+  } catch (error) {
+    write_logs({ message: `[toggleStopDataDeletionBySuperAdmin Error] ${error?.message || error}`, log_type: "error" });
+    return res.status(500).send({
+      isSuccess: false,
+      message: "Failed to update data deletion status",
+      error: error.message,
+    });
+  }
+};
+
+
+exports.getOrgDeletionProfilesForSuperAdmin = async (req, res) => {
+  try {
+    const organizationId = req.query.organizationId || req.body.organizationId;
+    if (!organizationId) {
+      return res.status(400).send({
+        isSuccess: false,
+        message: "organizationId is required.",
+      });
+    }
+
+    const org = await organizationSchema.findById(organizationId).lean();
+    if (!org) {
+      return res.status(404).send({
+        isSuccess: false,
+        message: "Organization not found.",
+      });
+    }
+
+    // 1. Find all configs belonging to this organization
+    const configs = await configSchema.find({ organizationId }).lean();
+    const configIds = configs.map((c) => c._id);
+    const configMap = new Map();
+    configs.forEach((c) => configMap.set(c._id.toString(), c));
+
+    // 2. Find all profiles belonging to these configs
+    const profiles = await profileSchema.find({ configId: { $in: configIds } }).lean();
+
+    // 3. Find all sellerConfigs belonging to this organization or configs
+    const sellerConfigs = await sellerConfigSchema.find({
+      $or: [
+        { organizationId },
+        { configId: { $in: configIds } },
+      ],
+    }).lean();
+
+    const resultProfiles = [];
+
+    // Map Ads profiles (Only those scheduled for deletion or stopped from deletion)
+    for (const p of profiles) {
+      const cfg = configMap.get(p.configId?.toString()) || {};
+      const isConfigDisconnected = !cfg.isActive && Boolean(cfg.disconnectedAt);
+      const isStopped = Boolean(p.isDataDeletionStopped || cfg.isDataDeletionStopped);
+
+      // Only display data that is going to be deleted (or is protected)
+      if (!isConfigDisconnected && !isStopped) continue;
+
+      const purgeDate = cfg.disconnectedAt ? new Date(new Date(cfg.disconnectedAt).getTime() + 30 * 24 * 60 * 60 * 1000) : null;
+      const daysLeft = purgeDate ? Math.max(0, Math.ceil((purgeDate.getTime() - Date.now()) / (1000 * 60 * 60 * 24))) : null;
+      const isExpired = purgeDate ? Date.now() > purgeDate.getTime() : false;
+
+      resultProfiles.push({
+        _id: p._id,
+        profileDbId: p._id,
+        profileId: p.profileId,
+        configId: p.configId,
+        type: "ads",
+        typeName: "Amazon Ads",
+        name: p.name || cfg.companyName || `Profile ${p.profileId}`,
+        companyName: cfg.companyName || "-",
+        countryCode: p.countryCode || "-",
+        currencyCode: p.currencyCode || "-",
+        marketplaceStringId: p.marketplaceStringId || "-",
+        timezone: p.timezone || "-",
+        amazonUrl: p.amazonUrl || "-",
+        isActive: Boolean(cfg.isActive && p.isActive),
+        disconnectedAt: cfg.disconnectedAt || null,
+        purgeDate,
+        daysLeft,
+        isExpired,
+        isScheduledForDeletion: isConfigDisconnected,
+        isDataDeletionStopped: isStopped,
+        dataDeletionStoppedAt: p.dataDeletionStoppedAt || cfg.dataDeletionStoppedAt || null,
+      });
+    }
+
+    // Map SP seller configs (Only those scheduled for deletion or stopped from deletion)
+    for (const sc of sellerConfigs) {
+      const isSellerDisconnected = !sc.isActive && Boolean(sc.disconnectedAt);
+      const isStopped = Boolean(sc.isDataDeletionStopped);
+
+      // Only display data that is going to be deleted (or is protected)
+      if (!isSellerDisconnected && !isStopped) continue;
+
+      const purgeDate = sc.disconnectedAt ? new Date(new Date(sc.disconnectedAt).getTime() + 30 * 24 * 60 * 60 * 1000) : null;
+      const daysLeft = purgeDate ? Math.max(0, Math.ceil((purgeDate.getTime() - Date.now()) / (1000 * 60 * 60 * 24))) : null;
+      const isExpired = purgeDate ? Date.now() > purgeDate.getTime() : false;
+
+      resultProfiles.push({
+        _id: sc._id,
+        profileDbId: sc._id,
+        sellerConfigId: sc._id,
+        profileId: sc.profileId,
+        sellerId: sc.sellerId,
+        configId: sc.configId,
+        type: "sp",
+        typeName: "Seller Central (SP-API)",
+        name: `Seller ${sc.sellerId || sc.profileId || sc._id}`,
+        companyName: org.organizationName,
+        countryCode: "-",
+        currencyCode: "-",
+        marketplaceStringId: "-",
+        timezone: "-",
+        amazonUrl: "-",
+        isActive: Boolean(sc.isActive),
+        disconnectedAt: sc.disconnectedAt || null,
+        purgeDate,
+        daysLeft,
+        isExpired,
+        isScheduledForDeletion: isSellerDisconnected,
+        isDataDeletionStopped: isStopped,
+        dataDeletionStoppedAt: sc.dataDeletionStoppedAt || null,
+      });
+    }
+
+    // Sort: scheduled for deletion first (or stopped from deletion), then active
+    resultProfiles.sort((a, b) => {
+      if (a.isScheduledForDeletion && !b.isScheduledForDeletion) return -1;
+      if (!a.isScheduledForDeletion && b.isScheduledForDeletion) return 1;
+      if (a.isDataDeletionStopped && !b.isDataDeletionStopped) return -1;
+      if (!a.isDataDeletionStopped && b.isDataDeletionStopped) return 1;
+      return (a.name || "").localeCompare(b.name || "");
+    });
+
+    return res.status(200).send({
+      isSuccess: true,
+      data: {
+        organization: {
+          _id: org._id,
+          organizationName: org.organizationName,
+          isDataDeletionStopped: Boolean(org.isDataDeletionStopped),
+        },
+        profiles: resultProfiles,
+        totalCount: resultProfiles.length,
+        scheduledCount: resultProfiles.filter((p) => p.isScheduledForDeletion && !p.isDataDeletionStopped).length,
+        stoppedCount: resultProfiles.filter((p) => p.isDataDeletionStopped).length,
+      },
+    });
+  } catch (error) {
+    write_logs({ message: `[getOrgDeletionProfilesForSuperAdmin Error] ${error?.message || error}`, log_type: "error" });
+    return res.status(500).send({
+      isSuccess: false,
+      message: "Failed to fetch organization profiles for deletion",
+      error: error.message,
+    });
+  }
+};
+
+exports.toggleProfileDataDeletionBySuperAdmin = async (req, res) => {
+  try {
+    const { organizationId, updates, profileDbId, profileId, configId, sellerConfigId, type, isDataDeletionStopped } = req.body;
+    const stoppedBy = req.user?._id || null;
+    const now = new Date();
+
+    const listToUpdate = Array.isArray(updates) && updates.length > 0
+      ? updates
+      : [{ profileDbId, profileId, configId, sellerConfigId, type, isDataDeletionStopped }];
+
+    const mutationResults = [];
+    for (const item of listToUpdate) {
+      const shouldStop = Boolean(item.isDataDeletionStopped);
+      const stoppedAt = shouldStop ? now : null;
+
+      if (item.type === "sp" || item.sellerConfigId) {
+        const scId = item.sellerConfigId || item.profileDbId || item._id;
+        if (scId) {
+          mutationResults.push(await sellerConfigSchema.updateOne(
+            { _id: scId },
+            { $set: { isDataDeletionStopped: shouldStop, dataDeletionStoppedAt: stoppedAt, dataDeletionStoppedBy: shouldStop ? stoppedBy : null } }
+          ));
+        }
+      } else {
+        // Ads profile
+        if (item.profileDbId || item._id) {
+          mutationResults.push(await profileSchema.updateOne(
+            { _id: item.profileDbId || item._id },
+            { $set: { isDataDeletionStopped: shouldStop, dataDeletionStoppedAt: stoppedAt, dataDeletionStoppedBy: shouldStop ? stoppedBy : null } }
+          ));
+        } else if (item.profileId && item.configId) {
+          mutationResults.push(await profileSchema.updateOne(
+            { profileId: item.profileId, configId: item.configId },
+            { $set: { isDataDeletionStopped: shouldStop, dataDeletionStoppedAt: stoppedAt, dataDeletionStoppedBy: shouldStop ? stoppedBy : null } }
+          ));
+        }
+      }
+    }
+
+    await writeAuditEvent({ req,
+      userId: req.user?._id,
+      event: "PROFILE_DATA_DELETION_TOGGLE",
+      message: `Super Admin updated data deletion protection for ${listToUpdate.length} profile(s) (orgId: ${organizationId || "N/A"})`,
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+      outcome: mutationResults.some(result => result.matchedCount > 0) ? "SUCCESS" : "DENIED",
+      organizationId,
+      metadata: { organizationId, updatesCount: listToUpdate.length, updates: listToUpdate.map(item => ({ profileId: item.profileId, configId: item.configId, sellerConfigId: item.sellerConfigId, profileDbId: item.profileDbId, isDataDeletionStopped: Boolean(item.isDataDeletionStopped) })) },
+    }).catch(() => {});
+
+    return res.status(200).send({
+      isSuccess: true,
+      message: "Profile data deletion settings saved successfully.",
+    });
+  } catch (error) {
+    write_logs({ message: `[toggleProfileDataDeletionBySuperAdmin Error] ${error?.message || error}`, log_type: "error" });
+    return res.status(500).send({
+      isSuccess: false,
+      message: "Failed to update profile data deletion status",
+      error: error.message,
     });
   }
 };

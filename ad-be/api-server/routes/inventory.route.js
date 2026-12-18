@@ -8,6 +8,7 @@ const { verifyToken } = require("../middleware/user.auth");
 const {
     listInventory,
     cronGenerateInvetoryReport,
+    cronGenerateVendorInventoryReport,
     cronGenerateSalesReport,
     getSalesDashboard,
     getSalesTrendGraph,
@@ -33,6 +34,9 @@ const {
     cronInventoryForecastAlerts,
     getWarehousePlanning,
     saveWarehousePlanning,
+    // Warehouse Inventory (Vendor)
+    getWarehouseInventorySummary,
+    getWarehouseInventoryLedger,
 } = require("../controllers/inventory.controller");
 const { AdTypeModels } = require("../middleware/adTypeModel.middleware");
 const { verifyCronAuth } = require("../middleware/cron.auth");
@@ -70,6 +74,13 @@ router.post("/save-warehouse-planning", verifyToken, validateRoutePermission(SYS
 router.post("/get-mfn-fba-recommendations", verifyToken, validateRoutePermission(SYSTEM_PAGES.FBA_PLANNING, PAGE_ACTIONS.VIEW_ONLY), require("../controllers/fcInventory.controller").getMfnToFbaRecommendations);
 
 router.get("/cronGenerateInvetoryReport", verifyToken, verifyCronAuth, cronGenerateInvetoryReport);
+router.get("/cronGenerateVendorInventoryReport", verifyToken, verifyCronAuth, cronGenerateVendorInventoryReport);
+router.post("/sync-vendor-inventory", verifyToken, validateRoutePermission(SYSTEM_PAGES.INVENTORY, PAGE_ACTIONS.UPDATE), cronGenerateVendorInventoryReport);
+
+// Warehouse Inventory routes (Vendor returns per-ASIN Vendor warehouse stock)
+router.post("/get-warehouse-inventory-summary", verifyToken, validateRoutePermission(SYSTEM_PAGES.INVENTORY, PAGE_ACTIONS.VIEW_ONLY), getWarehouseInventorySummary);
+router.post("/get-warehouse-inventory-ledger", verifyToken, validateRoutePermission(SYSTEM_PAGES.INVENTORY, PAGE_ACTIONS.VIEW_ONLY), getWarehouseInventoryLedger);
+router.post("/sync-warehouse-inventory", verifyToken, validateRoutePermission(SYSTEM_PAGES.INVENTORY, PAGE_ACTIONS.UPDATE), cronGenerateVendorInventoryReport);
 router.get("/cronGenerateSalesReport", verifyToken, verifyCronAuth, cronGenerateSalesReport);
 router.get("/cronInventoryForecastAlerts", verifyToken, verifyCronAuth, cronInventoryForecastAlerts);
 

@@ -10,6 +10,7 @@ import Spinner from "../../common/helper/loader/Loader";
 import { ProfileContext } from "../../helper/usecontext/useContext";
 import Logo from "../../common/logo/logo.png";
 import PackageCard from "./organizations/PackageCard";
+import { currencySymbol as currencySymbolFor } from "../../common/constants/countries";
 import CancelPlanModal from "../../helper/modal/CancelSubscriptionModal";
 import SwitchPlanModal from "../../helper/modal/SwitchPlanModal";
 import { ROLES } from "../../common/constants";
@@ -160,7 +161,7 @@ const SelectPlan = () => {
 
     setActionLoadingId(`buy-${pkgId}`);
     try {
-      const res = await ApiCreateSubscription({ packageName, billingCycle });
+      const res = await ApiCreateSubscription({ packageId: pkgId, packageName, billingCycle });
       if (res?.isSuccess && res.data) {
         Toast.success(t("Redirecting to checkout…"));
         window.location.href = res.data;
@@ -547,7 +548,7 @@ const SelectPlan = () => {
         currentPlan={checkPackages}
         targetPlan={pendingSwitchPlan?.pkg}
         effectiveDate={upcomingStartDate || effectiveEndDate}
-        currencySymbol="$"
+        currencySymbol={currencySymbolFor(pendingSwitchPlan?.pkg?.currency)}
         billingCycle={pendingSwitchPlan?.billingCycle || billingCycle}
       />
 

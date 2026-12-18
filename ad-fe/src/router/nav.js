@@ -1,4 +1,5 @@
 import {
+  Scales,
   House,
   Megaphone,
   Target,
@@ -27,6 +28,7 @@ import {
   Prohibit,
   FileText,
   Infinity as PhosphorInfinity,
+  Gauge,
 } from "@phosphor-icons/react";
 
 const nav = [
@@ -155,6 +157,12 @@ const nav = [
         id: "product-performance",
         icon: <ChartLineUp size={18} weight="regular" />,
         path: "/product-performance",
+      },
+      {
+        name: "Competitor Comparison",
+        id: "competitor-comparison",
+        icon: <Scales size={18} weight="regular" />,
+        path: "/competitor-comparison",
       },
     ],
   },
@@ -312,6 +320,12 @@ const nav = [
     path: "/cron-job",
   },
   {
+    name: "API Capacity & Usage",
+    id: "nav-api-capacity",
+    icon: <Gauge size={18} weight="regular" />,
+    path: "/api-capacity",
+  },
+  {
     name: "ASANA Users",
     id: "nav-asana-users",
     icon: <Users size={18} weight="regular" />,
@@ -342,5 +356,12 @@ const nav = [
     path: "/recommandation",
   },
 ];
+
+nav.push({
+  name: "Live Sync Monitor",
+  id: "nav-sync-diagnostic",
+  icon: <ShieldCheck size={18} weight="regular" />,
+  path: "/sync-diagnostic",
+});
 
 export default nav;

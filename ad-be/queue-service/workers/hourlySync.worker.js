@@ -9,6 +9,7 @@ const { createHourlySyncProcessor } = require("../processors/hourlySync.processo
 const { WorkerHeartbeat } = require("../observability/workerHeartbeat");
 const { registerGracefulShutdown } = require("../shutdown");
 const { closeMongoConnection } = require("../../shared/connection");
+const { cron_logs } = require("../../winston/cronAutomation/logger");
 
 let worker = null;
 let heartbeat = null;
@@ -40,27 +41,67 @@ async function startHourlySyncWorker() {
   });
 
   worker.on("active", (job) => {
-    console.log(`[HourlySyncWorker] Started job ${job.id} (${job.data?.task})`);
+    const task = job.data?.task || "UNKNOWN_TASK";
+    const profile = job.data?.profileId ? ` | Profile: ${job.data.profileId}` : "";
+    const config = job.data?.configId ? ` | Config: ${job.data.configId}` : "";
+    const block = job.data?.timeBlock ? ` | TimeBlock: ${job.data.timeBlock}` : "";
+    const attempt = `(Attempt ${job.attemptsMade + 1}/${job.opts?.attempts || 1})`;
+    cron_logs({
+      message: `[HourlySyncWorker] >>> STARTING Job ${job.id} | Task: ${task}${profile}${config}${block} ${attempt}`,
+      log_type: "info",
+    });
   });
 
-  worker.on("completed", (job) => {
-    console.log(`[HourlySyncWorker] Completed job ${job.id} (${job.data?.task})`);
+  worker.on("completed", (job, result) => {
+    const duration = job.processedOn ? `${Date.now() - job.processedOn}ms` : "N/A";
+    const task = job.data?.task || "UNKNOWN_TASK";
+    const profile = job.data?.profileId ? ` | Profile: ${job.data.profileId}` : "";
+    let detail = "";
+    if (result?.result?.totalBatchesProcessed !== undefined) {
+      detail = ` | Batches Written: ${result.result.totalBatchesProcessed}`;
+    } else if (result?.skipped) {
+      detail = ` | Skipped: ${result.reason || "SKIPPED"}`;
+    } else if (result?.dryRun) {
+      detail = ` | Mode: Shadow (dry-run)`;
+    } else if (result?.state) {
+      detail = ` | State: ${result.state}`;
+    }
+    cron_logs({
+      message: `[HourlySyncWorker] <<< COMPLETED Job ${job.id} | Task: ${task}${profile} | Duration: ${duration}${detail}`,
+      log_type: "info",
+    });
   });
 
   worker.on("failed", (job, err) => {
-    console.error(`[HourlySyncWorker] Failed job ${job?.id} (${job?.data?.task}): ${err.message}`);
+    const duration = job?.processedOn ? `${Date.now() - job.processedOn}ms` : "N/A";
+    const task = job?.data?.task || "UNKNOWN_TASK";
+    const profile = job?.data?.profileId ? ` | Profile: ${job.data.profileId}` : "";
+    const attempt = `(Attempt ${job?.attemptsMade || 1}/${job?.opts?.attempts || 1})`;
+    cron_logs({
+      message: `[HourlySyncWorker] !!! FAILED Job ${job?.id} | Task: ${task}${profile} | Duration: ${duration} ${attempt} | Error: ${err?.stack || err?.message || err}`,
+      log_type: "error",
+    });
   });
 
   worker.on("error", (err) => {
-    console.error(`[HourlySyncWorker] Worker error: ${err.message}`);
+    cron_logs({
+      message: `[HourlySyncWorker] Worker Error: ${err?.stack || err?.message || err}`,
+      log_type: "error",
+    });
   });
 
-  console.log(`[HourlySyncWorker] Running with concurrency ${concurrency} on PID ${process.pid}`);
+  cron_logs({
+    message: `[HourlySyncWorker] Running with concurrency ${concurrency} on PID ${process.pid}`,
+    log_type: "info",
+  });
 
   registerGracefulShutdown({
     serviceName: "sync-worker",
     onShutdown: async () => {
-      console.log("[HourlySyncWorker] Closing worker...");
+      cron_logs({
+        message: "[HourlySyncWorker] Closing worker...",
+        log_type: "info",
+      });
       if (heartbeat) await heartbeat.stop();
       if (worker) await worker.close();
       if (heartbeatRedis) await heartbeatRedis.quit().catch(() => {});
@@ -74,7 +115,10 @@ async function startHourlySyncWorker() {
 
 if (require.main === module) {
   startHourlySyncWorker().catch((err) => {
-    console.error("[HourlySyncWorker] Fatal startup error:", err);
+    cron_logs({
+      message: `[HourlySyncWorker] Fatal startup error: ${err?.stack || err?.message || err}`,
+      log_type: "error",
+    });
     process.exit(1);
   });
 }

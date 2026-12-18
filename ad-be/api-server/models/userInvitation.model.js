@@ -58,6 +58,5 @@ const userInvitationSchema = new mongoose.Schema(
 );
 
 userInvitationSchema.index({ organizationId: 1, email: 1, status: 1 });
-userInvitationSchema.index({ token: 1 });
 
 module.exports = mongoose.model("userInvitation", userInvitationSchema);

@@ -1,3 +1,15 @@
+/* Important rules in the first cascade layer outrank component !important
+   transitions, including the sidebar and AG Grid's more specific selectors. */
+@layer theme-switch {
+  :root.theme-switching,
+  :root.theme-switching *,
+  :root.theme-switching *::before,
+  :root.theme-switching *::after {
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+  }
+}
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -285,6 +297,10 @@
 
 :root,
 [data-theme="light"] {
+  --chart-grid-stroke: rgba(0, 0, 0, 0.05);
+  --chart-axis-text: #475569;
+  --chart-table-bg: rgba(255, 255, 255, 0.98);
+  --chart-canvas-bg: #F4F7FA;
   --theme-primary: #1A9FD4;
   /* Canvas — elegant radial gradient echoing the logo's cyan and blue shades */
   --canvas-bg: radial-gradient(at 0% 0%, rgba(35, 116, 242, 0.03) 0px, transparent 50%), radial-gradient(at 100% 100%, rgba(35, 116, 242, 0.03) 0px, transparent 50%), #F4F7FA;
@@ -389,6 +405,10 @@ h6,
 
 
 [data-theme="dark"] {
+  --chart-grid-stroke: rgba(255, 255, 255, 0.04);
+  --chart-axis-text: #9CA3AF;
+  --chart-table-bg: rgba(15, 23, 42, 0.98);
+  --chart-canvas-bg: #0A0E1A;
   /* Canvas — premium deep indigo-dark background with radial blue glow */
   --canvas-bg: radial-gradient(ellipse at 80% 20%, rgba(91, 156, 246, 0.08) 0%, transparent 60%), #0A0E1A;
   --glass-bg: rgba(20, 26, 46, 0.70);
@@ -1742,7 +1762,6 @@ html[data-theme="dark"] .rs-input:focus {
 .glass-grid-container .iq-ag-table .ag-row {
   background: var(--table-row-bg) !important;
   color: var(--text-primary) !important;
-  transition: all 0.2s ease !important;
 }
 
 .glass-grid-container .iq-ag-table .ag-cell {
@@ -1927,7 +1946,7 @@ html[data-theme="dark"] .rs-input:focus {
   background: transparent !important;
   border-radius: 12px !important;
   overflow: hidden !important;
-  --ag-header-foreground-color: #ffffff !important;
+  --ag-header-foreground-color: #1248A3 !important;
 }
 
 .glass-grid-container .iq-ag-table .ag-root-wrapper {
@@ -1974,10 +1993,32 @@ html[data-theme="dark"] .rs-input:focus {
 
 .glass-grid-container .iq-ag-table .ag-header-cell-menu-button {
   opacity: 1 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 22px !important;
+  height: 22px !important;
+  border-radius: 4px !important;
 }
 
-.glass-grid-container .iq-ag-table .ag-header-cell-menu-button .ag-icon {
-  color: rgba(35, 116, 242, 0.55) !important;
+.glass-grid-container .iq-ag-table .ag-header-cell-menu-button:hover {
+  background-color: rgba(35, 116, 242, 0.12) !important;
+}
+
+.glass-grid-container .iq-ag-table .ag-header-cell-menu-button .ag-icon,
+.glass-grid-container .iq-ag-table .ag-header-cell-menu-button i,
+.glass-grid-container .iq-ag-table .ag-header-cell-menu-button .custom-header-menu-icon {
+  color: #1248A3 !important;
+  opacity: 0.85 !important;
+  font-size: 13px !important;
+  line-height: 1 !important;
+}
+
+.glass-grid-container .iq-ag-table .ag-header-cell-menu-button:hover .ag-icon,
+.glass-grid-container .iq-ag-table .ag-header-cell-menu-button:hover i,
+.glass-grid-container .iq-ag-table .ag-header-cell-menu-button:hover .custom-header-menu-icon {
+  color: #1A9FD4 !important;
+  opacity: 1 !important;
 }
 
 [data-theme="dark"] .glass-grid-container .iq-ag-table .ag-header-cell,
@@ -1995,14 +2036,27 @@ html[data-theme="dark"] .rs-input:focus {
   text-transform: uppercase !important;
 }
 
-[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-header-cell-menu-button .ag-icon {
-  color: rgba(255, 255, 255, 0.40) !important;
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-header-cell-menu-button:hover {
+  background-color: rgba(255, 255, 255, 0.10) !important;
+}
+
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-header-cell-menu-button .ag-icon,
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-header-cell-menu-button i,
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-header-cell-menu-button .custom-header-menu-icon {
+  color: #94A3B8 !important;
+  opacity: 0.85 !important;
+}
+
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-header-cell-menu-button:hover .ag-icon,
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-header-cell-menu-button:hover i,
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-header-cell-menu-button:hover .custom-header-menu-icon {
+  color: #38bdf8 !important;
+  opacity: 1 !important;
 }
 
 .glass-grid-container .iq-ag-table .ag-row {
   background: transparent !important;
   color: var(--text-primary) !important;
-  transition: all 0.2s ease !important;
 }
 
 .glass-grid-container .iq-ag-table .ag-cell {
@@ -4151,6 +4205,25 @@ html[data-theme="dark"] .rs-picker-input-group {
   color: #ffffff !important;
 }
 
+/* ── Light Theme Row Selection & Pinned Column Highlight ── */
+.glass-grid-container .iq-ag-table .ag-row-selected,
+.ag-theme-alpine .ag-row-selected {
+  background-color: #E0F2FE !important;
+  background: #E0F2FE !important;
+}
+
+.glass-grid-container .iq-ag-table .ag-row-selected .ag-cell,
+.ag-theme-alpine .ag-row-selected .ag-cell {
+  color: #0369A1 !important;
+}
+
+.glass-grid-container .iq-ag-table .ag-row-selected .ag-pinned-left-cols-container .ag-cell,
+.ag-theme-alpine .ag-row-selected .ag-pinned-left-cols-container .ag-cell {
+  background-color: #DBEAFE !important;
+  background: #DBEAFE !important;
+  color: #0369A1 !important;
+}
+
 [data-theme="dark"] .glass-grid-container .iq-ag-table .ag-row-selected {
   background: rgba(59, 132, 223, 0.28) !important;
 }
@@ -4169,19 +4242,36 @@ html[data-theme="dark"] .rs-picker-input-group {
   color: #e0dfdf !important;
 }
 
-[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-pinned-left-cols-container .ag-cell {
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-pinned-left-cols-container .ag-cell,
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-pinned-right-cols-container .ag-cell {
   background-color: #0F172A !important;
   border-right: 2px solid rgba(255, 255, 255, 0.15) !important;
 }
 
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-pinned-right-cols-container .ag-cell {
+  border-left: 1px solid rgba(255, 255, 255, 0.15) !important;
+  border-right: none !important;
+}
+
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-pinned-left-header,
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-pinned-right-header,
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-pinned-left-header .ag-header-cell,
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-pinned-right-header .ag-header-cell {
+  background-color: #0F172A !important;
+  background: #0F172A !important;
+}
+
 [data-theme="dark"] .glass-grid-container .iq-ag-table .ag-row:hover .ag-pinned-left-cols-container .ag-cell,
-[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-row-hover .ag-pinned-left-cols-container .ag-cell {
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-row-hover .ag-pinned-left-cols-container .ag-cell,
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-row:hover .ag-pinned-right-cols-container .ag-cell,
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-row-hover .ag-pinned-right-cols-container .ag-cell {
   background-color: rgba(59, 130, 246, 0.15) !important;
   background: rgba(59, 130, 246, 0.15) !important;
   color: #FFFFFF !important;
 }
 
-[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-row-selected .ag-pinned-left-cols-container .ag-cell {
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-row-selected .ag-pinned-left-cols-container .ag-cell,
+[data-theme="dark"] .glass-grid-container .iq-ag-table .ag-row-selected .ag-pinned-right-cols-container .ag-cell {
   background-color: rgba(59, 130, 246, 0.25) !important;
   background: rgba(59, 130, 246, 0.25) !important;
   color: #FFFFFF !important;
@@ -4204,7 +4294,7 @@ html[data-theme="dark"] .rs-picker-input-group {
    ═══════════════════════════════════════════════════════════════ */
 
 /* ── Global Form Elements & Controls ── */
-[data-theme="dark"] input:not([type="checkbox"]):not([type="radio"]),
+[data-theme="dark"] input:not([type="checkbox"]):not([type="radio"]):not(.tag-selector-input),
 [data-theme="dark"] select,
 [data-theme="dark"] textarea,
 [data-theme="dark"] .form-control,
@@ -4220,7 +4310,7 @@ html[data-theme="dark"] .rs-picker-input-group {
   color: #6B7280 !important;
 }
 
-[data-theme="dark"] input:focus,
+[data-theme="dark"] input:not(.tag-selector-input):focus,
 [data-theme="dark"] select:focus,
 [data-theme="dark"] textarea:focus,
 [data-theme="dark"] .form-control:focus,
@@ -4337,18 +4427,233 @@ html[data-theme="dark"] .rs-picker-input-group {
   color: #E5E7EB !important;
 }
 
+/* ── AG Grid Context / Column Menu & Popups (Light Theme) ── */
+.ag-theme-alpine .ag-menu,
+.ag-popup .ag-menu,
+.ag-popup-child .ag-menu,
+.iq-ag-table .ag-menu,
+.ag-theme-alpine .ag-filter-wrapper,
+.ag-theme-alpine .ag-column-drop-wrapper,
+.ag-theme-alpine .ag-virtual-list-viewport {
+  background-color: #ffffff !important;
+  background: #ffffff !important;
+  border: 1px solid #e2e8f0 !important;
+  border-radius: 8px !important;
+  box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.12), 0 8px 10px -6px rgba(15, 23, 42, 0.08) !important;
+  color: #1e293b !important;
+  padding: 6px 0 !important;
+  overflow: hidden !important;
+}
+
+.ag-theme-alpine .ag-menu-list,
+.ag-popup .ag-menu-list,
+.ag-popup-child .ag-menu-list {
+  background-color: #ffffff !important;
+  background: #ffffff !important;
+}
+
+.ag-theme-alpine .ag-menu-option,
+.ag-popup .ag-menu-option,
+.ag-popup-child .ag-menu-option {
+  color: #334155 !important;
+  font-size: 13px !important;
+  font-weight: 500 !important;
+  padding: 8px 14px !important;
+  cursor: pointer !important;
+  transition: background-color 0.15s ease, color 0.15s ease !important;
+}
+
+.ag-theme-alpine .ag-menu-option:hover,
+.ag-theme-alpine .ag-menu-option-active,
+.ag-popup .ag-menu-option:hover,
+.ag-popup .ag-menu-option-active {
+  background-color: #f1f5f9 !important;
+  background: #f1f5f9 !important;
+  color: #0f172a !important;
+}
+
+.ag-theme-alpine .ag-menu-option-icon,
+.ag-popup .ag-menu-option-icon {
+  color: #64748b !important;
+}
+
+.ag-theme-alpine .ag-menu .ag-icon,
+.ag-theme-alpine .ag-menu .ag-icon::before {
+  font-family: var(--ag-icon-font-family) !important;
+}
+
+.ag-menu .ag-icon,
+.ag-menu .custom-sort-icon {
+  color: inherit !important;
+}
+
+/*
+ * Fix: ag-theme-alpine (legacy) menu icons — Pin Column & Choose Columns
+ *
+ * Root cause: ag-grid-community v35 JS bundle injects shared_default CSS globally:
+ *   :where(.ag-icon):before { background-color: currentcolor; mask-size: contain; content: ""; ... }
+ * This SVG-mask approach conflicts with the legacy font-glyph system.
+ * Without a mask-image, the background-color masks nothing → icon invisible.
+ * Also font-family: inherit on ::before resolves to the grid text font, not agGridAlpine.
+ *
+ * Fix: In menu/popup context, reset ::before to pure font-glyph rendering.
+ */
+.ag-menu .ag-icon::before,
+.ag-popup .ag-icon::before {
+  font-family: agGridAlpine !important;
+  background-color: transparent !important;
+  -webkit-mask-image: none !important;
+  mask-image: none !important;
+  -webkit-mask-size: unset !important;
+  mask-size: unset !important;
+  display: block !important;
+  width: auto !important;
+  height: auto !important;
+  align-items: unset !important;
+  justify-content: unset !important;
+}
+
+/*
+ * Fix: ag-theme-alpine header column menu icon (three dots)
+ * Fallback when FontAwesome <i> is not rendered via GRID_ICONS:
+ * Forces FontAwesome ellipsis-vertical icon glyph (\f142) on ::before pseudo
+ */
+.ag-header-cell-menu-button .ag-icon-menu::before,
+.ag-header-cell-menu-button .ag-icon-menu-alt::before,
+.ag-header-cell-menu-button .ag-icon::before {
+  font-family: "Font Awesome 6 Free" !important;
+  font-weight: 900 !important;
+  content: "\f142" !important;
+  background-color: transparent !important;
+  -webkit-mask-image: none !important;
+  mask-image: none !important;
+  -webkit-mask-size: unset !important;
+  mask-size: unset !important;
+  display: inline-block !important;
+  width: auto !important;
+  height: auto !important;
+  font-size: 13px !important;
+  line-height: 1 !important;
+}
+
+.ag-header-cell-menu-button .custom-header-menu-icon,
+.ag-header-cell-menu-button i.custom-header-menu-icon,
+.ag-header-cell-menu-button i.fa-ellipsis-vertical,
+.ag-header-cell-menu-button .ag-icon {
+  color: #1248A3 !important;
+  opacity: 0.85 !important;
+  font-size: 13px !important;
+}
+
+.ag-header-cell-menu-button:hover .custom-header-menu-icon,
+.ag-header-cell-menu-button:hover i.custom-header-menu-icon,
+.ag-header-cell-menu-button:hover i.fa-ellipsis-vertical,
+.ag-header-cell-menu-button:hover .ag-icon {
+  color: #1A9FD4 !important;
+  opacity: 1 !important;
+}
+
+[data-theme="dark"] .ag-header-cell-menu-button .custom-header-menu-icon,
+[data-theme="dark"] .ag-header-cell-menu-button i.custom-header-menu-icon,
+[data-theme="dark"] .ag-header-cell-menu-button i.fa-ellipsis-vertical,
+[data-theme="dark"] .ag-header-cell-menu-button .ag-icon {
+  color: #94A3B8 !important;
+  opacity: 0.85 !important;
+}
+
+[data-theme="dark"] .ag-header-cell-menu-button:hover .custom-header-menu-icon,
+[data-theme="dark"] .ag-header-cell-menu-button:hover i.custom-header-menu-icon,
+[data-theme="dark"] .ag-header-cell-menu-button:hover i.fa-ellipsis-vertical,
+[data-theme="dark"] .ag-header-cell-menu-button:hover .ag-icon {
+  color: #38bdf8 !important;
+  opacity: 1 !important;
+}
+
+.ag-theme-alpine .ag-menu-option:hover .ag-menu-option-icon,
+.ag-theme-alpine .ag-menu-option-active .ag-menu-option-icon,
+.ag-popup .ag-menu-option:hover .ag-menu-option-icon,
+.ag-popup .ag-menu-option-active .ag-menu-option-icon {
+  color: #0284c7 !important;
+}
+
+.ag-theme-alpine .ag-menu-separator,
+.ag-popup .ag-menu-separator {
+  border-top: 1px solid #e2e8f0 !important;
+  margin: 4px 0 !important;
+  padding: 0 !important;
+}
+
+.ag-theme-alpine .ag-menu-header,
+.ag-popup .ag-menu-header {
+  background-color: #ffffff !important;
+  border-bottom: 1px solid #e2e8f0 !important;
+}
+
+.ag-theme-alpine .ag-column-select,
+.ag-popup .ag-column-select {
+  background-color: #ffffff !important;
+  color: #1e293b !important;
+}
+
+/* ── AG Grid Context / Column Menu & Popups (Dark Theme) ── */
 [data-theme="dark"] .ag-theme-alpine .ag-menu,
+[data-theme="dark"] .ag-popup .ag-menu,
+[data-theme="dark"] .ag-popup-child .ag-menu,
+[data-theme="dark"] .iq-ag-table .ag-menu,
 [data-theme="dark"] .ag-theme-alpine .ag-filter-wrapper,
 [data-theme="dark"] .ag-theme-alpine .ag-column-drop-wrapper,
 [data-theme="dark"] .ag-theme-alpine .ag-popup,
 [data-theme="dark"] .ag-theme-alpine .ag-virtual-list-viewport {
   background-color: #111827 !important;
-  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  background: #111827 !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  border-radius: 8px !important;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5), 0 8px 10px -6px rgba(0, 0, 0, 0.4) !important;
   color: #F9FAFB !important;
 }
 
-[data-theme="dark"] .ag-theme-alpine .ag-menu-option:hover {
-  background-color: rgba(59, 130, 246, 0.15) !important;
+[data-theme="dark"] .ag-theme-alpine .ag-menu-list,
+[data-theme="dark"] .ag-popup .ag-menu-list,
+[data-theme="dark"] .ag-popup-child .ag-menu-list {
+  background-color: #111827 !important;
+  background: #111827 !important;
+}
+
+[data-theme="dark"] .ag-theme-alpine .ag-menu-option,
+[data-theme="dark"] .ag-popup .ag-menu-option,
+[data-theme="dark"] .ag-popup-child .ag-menu-option {
+  color: #E2E8F0 !important;
+}
+
+[data-theme="dark"] .ag-theme-alpine .ag-menu-option:hover,
+[data-theme="dark"] .ag-theme-alpine .ag-menu-option-active,
+[data-theme="dark"] .ag-popup .ag-menu-option:hover,
+[data-theme="dark"] .ag-popup .ag-menu-option-active {
+  background-color: rgba(59, 130, 246, 0.2) !important;
+  background: rgba(59, 130, 246, 0.2) !important;
+  color: #FFFFFF !important;
+}
+
+[data-theme="dark"] .ag-theme-alpine .ag-menu-option-icon,
+[data-theme="dark"] .ag-popup .ag-menu-option-icon {
+  color: #94A3B8 !important;
+}
+
+[data-theme="dark"] .ag-theme-alpine .ag-menu-separator,
+[data-theme="dark"] .ag-popup .ag-menu-separator {
+  border-top: 1px solid rgba(255, 255, 255, 0.08) !important;
+}
+
+[data-theme="dark"] .ag-theme-alpine .ag-menu-header,
+[data-theme="dark"] .ag-popup .ag-menu-header {
+  background-color: #111827 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+}
+
+[data-theme="dark"] .ag-theme-alpine .ag-column-select,
+[data-theme="dark"] .ag-popup .ag-column-select {
+  background-color: #111827 !important;
+  color: #F9FAFB !important;
 }
 
 [data-theme="dark"] .ag-theme-alpine .ag-paging-panel {
@@ -5414,7 +5719,10 @@ html[data-theme="dark"] .rs-picker-input-group {
 
 /* ── Table header AG Grid (dark mode) ── */
 [data-theme="dark"] .glass-grid-container .iq-ag-table .ag-row {
-  border-top: 1px solid rgba(255, 255, 255, 0.04) !important;
+  /* Keep the same row/cell geometry as light mode. A dark-only top border
+     moved every cell's contents by a pixel during a theme switch. */
+  border-top: 0 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04) !important;
 }
 
 [data-theme="dark"] .glass-grid-container .iq-ag-table .ag-cell {
@@ -7469,6 +7777,11 @@ html[data-theme="dark"] .select-menu::-webkit-scrollbar-track {
   transition: background-color 0.12s ease-in-out, color 0.12s ease-in-out !important;
 }
 
+/* Keep shared-grid hover in sync across pinned and scrollable columns. */
+.glass-grid-container .iq-ag-table :is(.ag-row, .ag-cell) {
+  transition: none !important;
+}
+
 /* ── Direct high-specificity AG Grid Row/Cell Dark Mode Overrides ── */
 [data-theme="dark"] .ag-theme-alpine .ag-row,
 [data-theme="dark"] .ag-theme-alpine .ag-row-even,
@@ -8185,6 +8498,11 @@ select:not(.ant-select-selector):not(.ag-theme-alpine select):not(.form-select) 
 .route-transition-wrapper {
   animation: iq-route-fade-in 0.22s ease-out forwards;
   width: 100%;
+  min-height: 100%;
+  height: auto;
+}
+
+.route-transition-wrapper:has(.ai-assistant-page) {
   height: 100%;
 }
 
@@ -8231,6 +8549,40 @@ select:not(.ant-select-selector):not(.ag-theme-alpine select):not(.form-select) 
   opacity: 0.9 !important;
   transform: translateY(-1px) !important;
   box-shadow: 0 6px 14px rgba(21, 98, 213, 0.35) !important;
+}
+
+.btn-campaign-secondary {
+  background: transparent !important;
+  border: 1px solid #cbd5e1 !important;
+  border-radius: 8px !important;
+  padding: 8px 20px !important;
+  font-weight: 600 !important;
+  font-size: 13px !important;
+  color: #475569 !important;
+  transition: all 0.2s ease !important;
+  height: 38px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  cursor: pointer !important;
+}
+
+.btn-campaign-secondary:hover {
+  background: #f1f5f9 !important;
+  border-color: #94a3b8 !important;
+  color: #1e293b !important;
+}
+
+[data-theme="dark"] .btn-campaign-secondary {
+  background: rgba(255, 255, 255, 0.05) !important;
+  border-color: rgba(255, 255, 255, 0.15) !important;
+  color: #cbd5e1 !important;
+}
+
+[data-theme="dark"] .btn-campaign-secondary:hover {
+  background: rgba(255, 255, 255, 0.10) !important;
+  border-color: rgba(255, 255, 255, 0.25) !important;
+  color: #ffffff !important;
 }
 
 /* Fix dark mode typography for all 'Add Rule' modals across the app */
@@ -9029,6 +9381,43 @@ html.dark .ag-center-cols-viewport::-webkit-scrollbar,
   -webkit-appearance: none !important;
 }
 
+/* ── Recommendation Tag Selector Input & Wrapper Styling ── */
+.tag-selector-input,
+[data-theme="dark"] .tag-selector-input,
+[data-theme="light"] .tag-selector-input,
+[data-theme="dark"] input.tag-selector-input,
+[data-theme="light"] input.tag-selector-input,
+[data-theme="dark"] input.tag-selector-input:focus,
+[data-theme="light"] input.tag-selector-input:focus,
+.tag-selector-wrapper input,
+[data-theme="dark"] .tag-selector-wrapper input,
+[data-theme="light"] .tag-selector-wrapper input,
+[data-theme="dark"] .tag-selector-wrapper input:focus,
+[data-theme="light"] .tag-selector-wrapper input:focus {
+  border: none !important;
+  border-width: 0 !important;
+  border-style: none !important;
+  border-color: transparent !important;
+  outline: none !important;
+  outline-offset: 0 !important;
+  box-shadow: none !important;
+  -webkit-box-shadow: none !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  appearance: none !important;
+  -webkit-appearance: none !important;
+}
+
+[data-theme="dark"] .tag-selector-wrapper {
+  background-color: #111827 !important;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+}
+
+[data-theme="dark"] .tag-selector-wrapper:focus-within {
+  border-color: #3B82F6 !important;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2) !important;
+}
+
 /* ── Multi-line wrapped header styles for AG Grid ── */
 .glass-grid-container .iq-ag-table .ag-header-cell.ag-header-cell-wrap,
 .glass-grid-container .iq-ag-table .ag-header-cell.ag-header-cell-wrap .ag-header-cell-label,
@@ -9348,4 +9737,34 @@ html.dark .ag-center-cols-viewport::-webkit-scrollbar,
   box-shadow: none !important;
   background: transparent !important;
   background-color: transparent !important;
+}
+
+/* Match warehouse group labels and pinned headers to the standard grid header. */
+#warehouse-main-grid .ag-header-group-text {
+  color: #1248A3 !important;
+}
+
+[data-theme="dark"] #warehouse-main-grid .ag-header-group-text {
+  color: #e0dfdf !important;
+}
+
+[data-theme="dark"] #warehouse-main-grid .ag-pinned-left-header,
+[data-theme="dark"] #warehouse-main-grid .ag-pinned-right-header,
+[data-theme="dark"] #warehouse-main-grid .ag-pinned-left-header .ag-header-cell,
+[data-theme="dark"] #warehouse-main-grid .ag-pinned-right-header .ag-header-cell {
+  background: var(--ag-header-background-color) !important;
+}
+
+#warehouse-main-grid .ag-header .ag-icon {
+  font-family: var(--ag-icon-font-family) !important;
+}
+
+/* Keep the drag target inside the header cell so its neighbor cannot cover it. */
+#warehouse-main-grid .ag-ltr .ag-header-cell-resize {
+  right: 0;
+}
+
+#warehouse-main-grid .ag-ltr .ag-pinned-right-header .ag-header-cell-resize {
+  left: 0;
+  right: auto;
 }

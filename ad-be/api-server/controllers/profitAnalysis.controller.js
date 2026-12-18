@@ -14,6 +14,10 @@ const moment = require("moment");
 const { getProfile } = require("../helper/common");
 const { getCacheWithLog, setCacheWithLog } = require("../services/redis.service");
 const sellerConfigSchema = require("../models/sellerConfig.model");
+const {
+    buildVendorSummaryAndMonthly,
+    getVendorProfitAnalysisProducts,
+} = require("../services/vendorProfitAnalysis.service");
 
 const getSearchRegex = (search) => {
     if (!search) return null;
@@ -44,6 +48,19 @@ exports.getProfitAnalysisSummary = async (req, res, next) => {
         }
 
         const profile = await getProfile(configId, Number(profileId));
+        if (String(profile?.type || "").toLowerCase() === "vendor") {
+            const responseData = await buildVendorSummaryAndMonthly({
+                profile,
+                configId,
+                profileId,
+                fromDate,
+                toDate,
+                search,
+                categories,
+            });
+            await setCacheWithLog(cacheKey, JSON.stringify(responseData));
+            return res.status(200).json(responseData);
+        }
 
         const sellerConfig = await sellerConfigSchema.findOne({
             configId: new mongoose.Types.ObjectId(configId),
@@ -560,6 +577,19 @@ exports.getProfitAnalysisMonthly = async (req, res, next) => {
         }
 
         const profile = await getProfile(configId, Number(profileId));
+        if (String(profile?.type || "").toLowerCase() === "vendor") {
+            const responseData = await buildVendorSummaryAndMonthly({
+                profile,
+                configId,
+                profileId,
+                fromDate,
+                toDate,
+                search,
+                categories,
+            });
+            await setCacheWithLog(cacheKey, JSON.stringify(responseData));
+            return res.status(200).json(responseData);
+        }
 
         // --- Fetch all listings to map basePrice ---
         const allListings = await ProductListing.find(
@@ -1072,6 +1102,23 @@ exports.getProfitAnalysisProducts = async (req, res, next) => {
         }
 
         const profile = await getProfile(configId, Number(profileId));
+        if (String(profile?.type || "").toLowerCase() === "vendor") {
+            const responseData = await getVendorProfitAnalysisProducts({
+                profile,
+                configId,
+                profileId,
+                fromDate,
+                toDate,
+                search,
+                categories,
+                pageNo,
+                perPage,
+                sortBy,
+                sortDir,
+            });
+            await setCacheWithLog(cacheKey, JSON.stringify(responseData));
+            return res.status(200).json(responseData);
+        }
 
         // --- 1. Fetch SKUs & ASINs from ProductListings ---
         let listingMatch = {

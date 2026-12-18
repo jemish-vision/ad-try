@@ -11,6 +11,7 @@ import AgTable from "../../../../common/grid/AgTable";
 
 import { ApiGetReimbursement } from "../../../../api-wrapper/reconciliation-reimbursement/ApiReconciliationReimbursement";
 import { ProfileContext } from "../../../../helper/usecontext/useContext";
+import { getCurrentProfileType } from "../../../../helper/permission/PermissionCheck";
 import useSpConnection from "../../../../helper/hooks/useSpConnection";
 import SpAccountNotConnected from "../../../../common/components/SpAccountNotConnected";
 
@@ -42,12 +43,24 @@ const getStatusCfg = (status, isDark) => {
         PENDING: { label: "Pending", color: "#fbbf24", bg: "rgba(245, 158, 11, 0.15)", dot: "#f59e0b" },
         PROCESSING: { label: "Processing", color: "#60a5fa", bg: "rgba(59, 130, 246, 0.15)", dot: "#3b82f6" },
         REJECTED: { label: "Rejected", color: "#f87171", bg: "rgba(239, 68, 68, 0.15)", dot: "#ef4444" },
+        CHARGEBACK: { label: "Chargeback", color: "#f87171", bg: "rgba(239, 68, 68, 0.15)", dot: "#ef4444" },
+        SHORTAGE_DEDUCTION: { label: "Shortage Deduction", color: "#fbbf24", bg: "rgba(245, 158, 11, 0.15)", dot: "#f59e0b" },
+        COOP_DEDUCTION: { label: "Co-Op Deduction", color: "#60a5fa", bg: "rgba(59, 130, 246, 0.15)", dot: "#3b82f6" },
+        DEDUCTION: { label: "Deduction", color: "#f87171", bg: "rgba(239, 68, 68, 0.15)", dot: "#ef4444" },
+        INVOICE: { label: "Invoice", color: "#34d399", bg: "rgba(16, 185, 129, 0.15)", dot: "#22c55e" },
+        PAID: { label: "Paid", color: "#34d399", bg: "rgba(16, 185, 129, 0.15)", dot: "#22c55e" },
     } : {
         REIMBURSED: { label: "Reimbursed", color: "#14532d", bg: "#dcfce7", dot: "#22c55e" },
         APPROVED: { label: "Approved", color: "#14532d", bg: "#dcfce7", dot: "#22c55e" },
         PENDING: { label: "Pending", color: "#92400e", bg: "#fef3c7", dot: "#f59e0b" },
         PROCESSING: { label: "Processing", color: "#1d4ed8", bg: "#dbeafe", dot: "#3b82f6" },
         REJECTED: { label: "Rejected", color: "#991b1b", bg: "#fee2e2", dot: "#ef4444" },
+        CHARGEBACK: { label: "Chargeback", color: "#991b1b", bg: "#fee2e2", dot: "#ef4444" },
+        SHORTAGE_DEDUCTION: { label: "Shortage Deduction", color: "#92400e", bg: "#fef3c7", dot: "#f59e0b" },
+        COOP_DEDUCTION: { label: "Co-Op Deduction", color: "#1d4ed8", bg: "#dbeafe", dot: "#3b82f6" },
+        DEDUCTION: { label: "Deduction", color: "#991b1b", bg: "#fee2e2", dot: "#ef4444" },
+        INVOICE: { label: "Invoice", color: "#14532d", bg: "#dcfce7", dot: "#22c55e" },
+        PAID: { label: "Paid", color: "#14532d", bg: "#dcfce7", dot: "#22c55e" },
     };
     return variants[status] || defaultCfg;
 };
@@ -218,7 +231,7 @@ function Reimbursement({ isDark }) {
 
     const columns = [
         {
-            headerName: t("Reimbursement ID"),
+            headerName: getCurrentProfileType() === "vendor" ? t("Invoice / Ref #") : t("Reimbursement ID"),
             field: "reimbursementId",
             minWidth: 180,
             sortable: true,
@@ -232,7 +245,7 @@ function Reimbursement({ isDark }) {
             ),
         },
         {
-            headerName: t("Product"),
+            headerName: getCurrentProfileType() === "vendor" ? t("Description / Type") : t("Product"),
             field: "productName",
             minWidth: 350,
             sortable: true,

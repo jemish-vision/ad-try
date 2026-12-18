@@ -46,6 +46,8 @@ import { Badge } from "../../../components/ui/badge";
 import { buildMongoQuery, formatCondition } from "../../../utility/common";
 import { CustomModal } from "../../../helper/modal/CustomModal";
 import usePageFilter from "../../../helper/filter/usePageFilter";
+import { AdTypeScopeNote, AdTypeBadge } from "../../../helper/filter/AdTypeScopeNote";
+import { isShowingAllAdTypes } from "../../../helper/filter/adTypeAll";
 import "./SearchTerm.css";
 import { AppTooltip } from "../../../components/ui/AppTooltip";
 
@@ -84,7 +86,7 @@ function SearchTerm() {
   const [productPage, setProductPage] = useState(1);
   const [productPerPage, setProductPerPage] = useState(10);
   const [tableData, setTableData] = useState([]);
-  const [searchTermData, setSearchTermData] = useState([]);
+  const [searchTermData, setSearchTermData] = useState({});
   const [date, setDate] = useState([]);
   const [viewMode, setViewMode] = useState("campaign");
   const [hoveredTab, setHoveredTab] = useState(null);
@@ -148,8 +150,38 @@ function SearchTerm() {
     return productSearchTerms.slice(start, start + stPerPage);
   }, [productSearchTerms, stPage, stPerPage, viewMode]);
 
+  useEffect(() => {
+    if (viewMode === "product") {
+      const maxPage = Math.ceil(productSearchTerms.length / stPerPage) || 1;
+      if (stPage > maxPage) {
+        setStPage(1);
+      }
+    }
+  }, [productSearchTerms.length, stPerPage, stPage, viewMode]);
+
+  const totalCampaignRecords = searchTermData?.totalSearchTerm ?? searchTermData?.totalRecords ?? 0;
+  const totalProductRecords = searchTermData?.totalRecords ?? searchTermData?.totalProducts ?? searchTermData?.totalSearchTerm ?? 0;
+
+  const pinnedBottomRowData = useMemo(() => {
+    if (viewMode !== "campaign") return [];
+    if (tableData?.some(r => r?.isTotalRow)) {
+      return [tableData.find(r => r?.isTotalRow)];
+    }
+    if (searchTermData?.totalRow) {
+      return [{ ...searchTermData.totalRow, searchTerm: t("Total", "Total"), isTotalRow: true }];
+    }
+    return [];
+  }, [viewMode, tableData, searchTermData, t]);
+
   // Context for profile and global date range
-  let { profileId, selectedAdType, selectedDate, setSelectedDate } = useContext(ProfileContext);
+  let { profileId, selectedAdType, selectedDate, setSelectedDate, loginUser } = useContext(ProfileContext);
+  const isMockUser = Boolean(loginUser?.isMockUser || localStorage.getItem("isMockUser") === "true");
+  // Combined SP+SB (+SD) view active on this screen? (Campaign View is
+  // All-ready; Product View is single-type only for now — see guard below.)
+  const showAllTypes = isShowingAllAdTypes(
+    typeof window !== "undefined" ? window.location.pathname : "",
+    selectedAdType
+  );
   const dispatch = useDispatch();
   const navigate = useNavigate();
   const [searchName, setSearchName] = useState("");
@@ -161,6 +193,16 @@ function SearchTerm() {
     }, 350);
     return () => clearTimeout(handler);
   }, [searchName]);
+
+  // Product View is single-type only for now; under the combined "All" view keep
+  // the user on Campaign View so the product endpoint is never called with
+  // "All" (which would silently fall back to SP-only data).
+  useEffect(() => {
+    if (showAllTypes && viewMode === "product") {
+      setViewMode("campaign");
+      setTableData([]);
+    }
+  }, [showAllTypes, viewMode]);
 
   const [filterModal, setfilterModal] = useState();
 
@@ -247,6 +289,9 @@ function SearchTerm() {
   const [filterToDelete, setFilterToDelete] = useState(null);
   const [pendingCampaignSelections, setPendingCampaignSelections] = useState(null);
   const [campaignsLoading, setCampaignsLoading] = useState(true);
+  // Dedicated loading flag for the search terms grid — independent of the campaigns dropdown loading,
+  // so the grid overlay stays visible until getAllSearchTerms / getSearchTermsProductView resolves.
+  const [isTableLoading, setIsTableLoading] = useState(true);
   const [selectedFilterOption, setSelectedFilterOption] = useState(null);
   const [showFilterModal, setShowFilterModal] = useState(false);
   const [selectedCondition, setSelectedCondition] = useState("");
@@ -309,7 +354,7 @@ function SearchTerm() {
   }, []);
 
   const checkOrderColumns = useCallback((title) => {
-    const matched = visibleColumns?.find(col => col?.title === title);
+    const matched = visibleColumns?.find(col => col?.title === title || (title === "Purchases" && col?.title === "Orders"));
     return {
       width: matched?.width ?? 200,
       hide: Boolean(visibleColumns?.length && !matched),
@@ -378,6 +423,24 @@ function SearchTerm() {
       sortable: true,
       resizable: true,
     },
+    // Ad-type column: only meaningful (and only present) under the combined
+    // "All" view, where rows come from different ad types.
+    ...(showAllTypes && viewMode === "campaign" ? [{
+      headerName: t("Type"),
+      field: "adType",
+      title: "Type",
+      maxWidth: 90,
+      sortable: true,
+      resizable: true,
+      suppressMovable: true,
+      exportFormatter: (val) => String(val || "").toUpperCase(),
+      cellStyle: { display: "flex", alignItems: "center", justifyContent: "center" },
+      cellRenderer: (params) => {
+        const row = params.data;
+        if (!row || row?.isTotalRow) return null;
+        return <AdTypeBadge type={params.value} />;
+      },
+    }] : []),
     {
       headerName: t("Status"),
       field: "existTargeting",
@@ -484,8 +547,9 @@ function SearchTerm() {
     },
     ...(viewMode !== "product" ? [{
       headerName: t("adGroupName"),
-      field: "adGroupname",
+      field: "adGroupName",
       title: "AD Group Name",
+      valueGetter: (params) => params.data?.adGroupName || params.data?.adGroupname || "-",
       ...(checkOrderColumns("AD Group Name")),
       sortable: true,
       resizable: true,
@@ -527,11 +591,11 @@ function SearchTerm() {
       headerComponentParams: { ...sharedFilterParams, field: "spend", hasFilter: true },
     },
     {
-      headerName: t("Orders"),
+      headerName: t("Purchases"),
       field: "orders",
-      title: "Orders",
+      title: "Purchases",
       exportFormatter: (val) => val !== "" && val != null ? val : 0,
-      ...(checkOrderColumns("Orders")),
+      ...(checkOrderColumns("Purchases")),
       sortable: true,
       resizable: true,
       cellRenderer: (params) => CurrencyFormat(params.value ?? 0),
@@ -597,7 +661,7 @@ function SearchTerm() {
       headerComponent: AgCustomHeader,
       headerComponentParams: { ...sharedFilterParams, field: "ctr", hasFilter: true },
     },
-  ], [isMobile, t, selectAll, viewMode, tableData, displayedSearchTerms, selectedRows, visibleColumns, sharedFilterParams]);
+  ], [isMobile, t, selectAll, viewMode, tableData, displayedSearchTerms, selectedRows, visibleColumns, sharedFilterParams, selectedAdType]);
 
 
 
@@ -729,7 +793,10 @@ function SearchTerm() {
       data.query = addSearchTermQuery(data);
       delete data.appliedFilters;
 
-      setCampaignsLoading(true);
+      if (!isReload) {
+        setTableData([]);
+      }
+      setIsTableLoading(true);
       const apiCall = viewMode === "campaign" ? ApiGetAllSearchTerms : ApiGetSearchTermsProductView;
       let isActive = true;
       try {
@@ -744,7 +811,8 @@ function SearchTerm() {
           } else {
             setTableData(e?.products || []);
           }
-          setSearchTermData(e);
+          setSearchTermData(e || {});
+          setCustomFilterFlag(false);
         } else {
           Toast.error(e?.message);
         }
@@ -757,7 +825,7 @@ function SearchTerm() {
         Toast.error(t("Something went wrong"));
       } finally {
         if (isActive) {
-          setCampaignsLoading(false);
+          setIsTableLoading(false);
         }
       }
     }
@@ -838,7 +906,6 @@ function SearchTerm() {
   useEffect(() => {
     if (!isFilterReady) return;
     if (profileId?.value && selectedAdType) {
-      setTableData([]);
       setSelectedRows([]);
       setSelectAll(false);
       setSelectedSubRows({});
@@ -847,10 +914,11 @@ function SearchTerm() {
         ApiListing({ pageNo: 1, perPage: campaignPerPage });
       } else {
         setProductPage(1);
+        setStPage(1);
         ApiListing({ pageNo: 1, perPage: productPerPage });
       }
     }
-  }, [isFilterReady, profileId?.value, selectedAdType, date, gridFilter, appliedFilters, debouncedSearchName]);
+  }, [isFilterReady, profileId?.value, selectedAdType, date, gridFilter, appliedFilters, debouncedSearchName, viewMode]);
 
   useEffect(() => {
     const fetchCustomColumns = async () => {
@@ -914,7 +982,7 @@ function SearchTerm() {
 
 
   const handlePageChange = (page) => {
-    setCampaignsLoading(true);
+    setIsTableLoading(true);
     if (viewMode === "campaign") {
       setCampaignPage(page);
       ApiListing({ pageNo: page, perPage: campaignPerPage });
@@ -925,7 +993,7 @@ function SearchTerm() {
   };
 
   const handlePerRowsChange = async (newPerPage) => {
-    setCampaignsLoading(true);
+    setIsTableLoading(true);
     if (viewMode === "campaign") {
       setCampaignPage(1);
       setCampaignPerPage(newPerPage);
@@ -946,7 +1014,10 @@ function SearchTerm() {
     const sortModel = e.columns;
     if (!sortModel || sortModel.length === 0) return;
     const { colId, sortDef: { direction: sort } } = sortModel?.reverse()?.[0];
-    ApiListing({ fieldName: colId, ...(sort && { sortType: sort === "asc" ? "ASC" : "DESC" }) });
+    const newSortType = sort === "asc" ? "ASC" : "DESC";
+    setfieldName(colId);
+    setConditionObj(prev => ({ ...prev, sortType: newSortType }));
+    ApiListing({ fieldName: colId, sortType: newSortType, pageNo: viewMode === "campaign" ? campaignPage : productPage });
   };
 
   useEffect(() => {
@@ -1402,7 +1473,7 @@ function SearchTerm() {
             const reverseFieldMap = {
               "impressions": "Impressions",
               "clicks": "Clicks",
-              "orders": "Orders",
+              "orders": "Purchases",
               "sales": "Sales",
               "roas": "ROAS",
               "acos": "ACOS",
@@ -1693,9 +1764,12 @@ function SearchTerm() {
                       <ExpandMoreIcon className="text-gray-500" fontSize="small" />
                     </ShadcnButton>
                   </PopoverTrigger>
-                  <PopoverContent align="start" className="w-72 bg-white dark:bg-[#0e1626] dark:border-white/10 p-2 shadow-xl rounded-xl z-[9999]">
-                    <div className="text-xs font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider px-3 py-2">
-                      {t("Selected")}: {selectedRows?.length} {selectedRows?.length === 1 ? t("row") : t("rows")}
+                  <PopoverContent align="start" className="w-72 bg-white dark:bg-[#0e1626] border border-slate-200/80 dark:border-white/10 p-2 shadow-xl rounded-xl z-[9999]">
+                    <div className="flex items-center justify-between px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800/60 rounded-lg mb-1 border border-slate-100 dark:border-slate-800/80">
+                      <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">{t("Selected")}</span>
+                      <span className="text-[11px] font-bold text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 px-2 py-0.5 rounded-full border border-blue-100 dark:border-blue-900/40">
+                        {selectedRows?.length || 0} {selectedRows?.length === 1 ? t("row") : t("rows")}
+                      </span>
                     </div>
                     <hr className="my-1 border-slate-100 dark:border-white/5" />
 
@@ -1835,6 +1909,17 @@ function SearchTerm() {
           </div>
         </div>
 
+        {showAllTypes && (
+          <div style={{ padding: "0 14px 10px 14px" }}>
+            <AdTypeScopeNote selectedAdType={selectedAdType} excludedAdTypes={searchTermData?.excludedAdTypes} />
+            {viewMode === "product" && (
+              <div className="mt-2 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-lg">
+                {t("Product View shows one ad type at a time. Switch to Campaign View for the combined All view, or pick a single ad type.")}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Folder-style Tab Selector matching LifetimeTracker */}
         <div className="glass-grid-container overflow-hidden">
           <div
@@ -1866,17 +1951,25 @@ function SearchTerm() {
             ].map((tab) => {
               const isActive = viewMode === tab.key;
               const isHovered = hoveredTab === tab.key;
+              // Product View is not part of the combined "All" view yet.
+              const isDisabled = showAllTypes && tab.key === "product";
 
               return (
                 <ShadcnButton
                   id={`search-term-tab-${tab.key}`}
                   key={tab.key}
                   variant="ghost"
+                  disabled={isDisabled}
+                  title={isDisabled ? t("Available per single ad type (SP/SB/SD)") : undefined}
                   className="shadow-none border-0 hover:bg-transparent"
                   onClick={() => {
+                    if (isDisabled) return;
                     if (viewMode !== tab.key) {
                       setTableData([]);
-                      setCampaignsLoading(true);
+                      setIsTableLoading(true);
+                      setCampaignPage(1);
+                      setProductPage(1);
+                      setStPage(1);
                       setViewMode(tab.key);
                       setSearchName("");
                       setSearchTermSearch("");
@@ -1889,13 +1982,14 @@ function SearchTerm() {
                     padding: "10px 42px 10px 22px",
                     background: "transparent",
                     border: "none",
-                    cursor: "pointer",
+                    cursor: isDisabled ? "not-allowed" : "pointer",
                     outline: "none",
                     display: "inline-flex",
                     alignItems: "center",
                     justifyContent: "center",
                     transition: "all 0.2s ease",
                     minHeight: "42px",
+                    opacity: isDisabled ? 0.45 : 1,
                   }}
                 >
                   <svg
@@ -1972,7 +2066,7 @@ function SearchTerm() {
                   {viewMode === "product" && (
                     <div id="search-term-product-view-sidebar" className="product-sidebar-container border-end">
                       <div className="text-gray-500 font-bold mb-3 mt-2 px-1 flex-shrink-0" style={{ fontSize: "11px", textTransform: "uppercase", letterSpacing: "0.5px" }}>
-                        {t("Products")} ({searchTermData?.totalRecords ?? 0})
+                        {t("Products")} ({totalProductRecords})
                       </div>
                       <div className="product-sidebar-list flex-grow-1" style={{ paddingRight: "10px" }}>
                         {tableData.map((prod) => {
@@ -2046,9 +2140,9 @@ function SearchTerm() {
 
                           <div className="flex items-center justify-between mt-1">
                             <span style={{ fontSize: "10.5px", color: "#94a3b8" }}>
-                              {searchTermData?.totalRecords > 0 ? (
+                              {totalProductRecords > 0 ? (
                                 <>
-                                  {(productPage - 1) * productPerPage + 1}–{Math.min(productPage * productPerPage, searchTermData.totalRecords)} of <strong>{searchTermData.totalRecords}</strong>
+                                  {(productPage - 1) * productPerPage + 1}–{Math.min(productPage * productPerPage, totalProductRecords)} of <strong>{totalProductRecords}</strong>
                                 </>
                               ) : "0 of 0"}
                             </span>
@@ -2072,11 +2166,11 @@ function SearchTerm() {
                               >
                                 <i className="fa-solid fa-angle-left" style={{ fontSize: "9px" }} />
                               </ShadcnButton>
-                              <span className="px-1 font-bold text-dark" style={{ fontSize: "10.5px" }}>{productPage} / {Math.ceil((searchTermData?.totalRecords ?? 0) / productPerPage) || 1}</span>
+                              <span className="px-1 font-bold text-dark" style={{ fontSize: "10.5px" }}>{productPage} / {Math.ceil(totalProductRecords / productPerPage) || 1}</span>
                               <ShadcnButton
                                 className="btn btn-sm btn-outline-secondary p-1 flex items-center justify-center"
                                 style={{ width: "24px", height: "24px" }}
-                                disabled={productPage >= (Math.ceil((searchTermData?.totalRecords ?? 0) / productPerPage) || 1)}
+                                disabled={productPage >= (Math.ceil(totalProductRecords / productPerPage) || 1)}
                                 onClick={() => handlePageChange(productPage + 1)}
                                 title={t("Next page")}
                               >
@@ -2085,8 +2179,8 @@ function SearchTerm() {
                               <ShadcnButton
                                 className="btn btn-sm btn-outline-secondary p-1 flex items-center justify-center"
                                 style={{ width: "24px", height: "24px" }}
-                                disabled={productPage >= (Math.ceil((searchTermData?.totalRecords ?? 0) / productPerPage) || 1)}
-                                onClick={() => handlePageChange(Math.ceil((searchTermData?.totalRecords ?? 0) / productPerPage) || 1)}
+                                disabled={productPage >= (Math.ceil(totalProductRecords / productPerPage) || 1)}
+                                onClick={() => handlePageChange(Math.ceil(totalProductRecords / productPerPage) || 1)}
                                 title={t("Last page")}
                               >
                                 <i className="fa-solid fa-angles-right" style={{ fontSize: "9px" }} />
@@ -2140,16 +2234,16 @@ function SearchTerm() {
                         ref={gridRef}
                         tableId="searchTerm-main-table"
                         height={viewMode === "campaign" ? "calc(100vh - 380px)" : "calc(100vh - 440px)"}
-                        loading={!profileId?.value || !selectedAdType || !isFilterReady || campaignsLoading}
+                        loading={!profileId?.value || !selectedAdType || !isFilterReady || isTableLoading}
                         onRefresh={refreshGrid}
-                        pinnedBottomRowData={viewMode === "campaign" && tableData?.some(r => r?.isTotalRow) ? [tableData.find(r => r?.isTotalRow)] : []}
-                        rowData={viewMode === "campaign" ? tableData : displayedSearchTerms}
+                        pinnedBottomRowData={pinnedBottomRowData}
+                        rowData={viewMode === "campaign" ? tableData?.filter(r => !r?.isTotalRow) : displayedSearchTerms}
                         columnDefs={columns}
                         customSaveColumnName="SearchTerm"
                         isCustomSaveColumns={true}
-                        totalRecords={viewMode === "campaign" ? (searchTermData?.totalRecords ?? 0) : productSearchTerms.length}
+                        totalRecords={viewMode === "campaign" ? totalCampaignRecords : productSearchTerms.length}
                         perPage={viewMode === "campaign" ? campaignPerPage : stPerPage}
-                        currentPage={viewMode === "campaign" ? (customFilterFlag ? 1 : campaignPage) : stPage}
+                        currentPage={viewMode === "campaign" ? campaignPage : stPage}
                         onPageChange={viewMode === "campaign" ? handlePageChange : (page) => setStPage(page)}
                         onPerPageChange={viewMode === "campaign" ? handlePerRowsChange : (size) => { setStPerPage(size); setStPage(1); }}
                         onSortChanged={handleSortChanged}
@@ -2228,7 +2322,15 @@ function SearchTerm() {
               {t("Cancel")}
             </ShadcnButton>
             <ShadcnButton
-              onClick={addNegative}
+              onClick={() => {
+                if (isMockUser) {
+                  Toast.error(t("Adding negative keywords is disabled in Demo Mode"));
+                  return;
+                }
+                addNegative();
+              }}
+              disabled={isMockUser}
+              title={isMockUser ? t("Adding negative keywords is disabled in Demo Mode") : undefined}
               className="h-[36px] px-4 rounded-lg font-bold text-xs uppercase tracking-wider transition-all duration-200 bg-gradient-to-r from-[#1A9FD4] to-[#2374F2] text-white border-transparent hover:opacity-90 active:scale-[0.98]"
             >
               {t("Add Negative")}
@@ -2297,7 +2399,15 @@ function SearchTerm() {
               {t("Cancel")}
             </ShadcnButton>
             <ShadcnButton
-              onClick={addNegativeProduct}
+              onClick={() => {
+                if (isMockUser) {
+                  Toast.error(t("Adding negative products is disabled in Demo Mode"));
+                  return;
+                }
+                addNegativeProduct();
+              }}
+              disabled={isMockUser}
+              title={isMockUser ? t("Adding negative products is disabled in Demo Mode") : undefined}
               className="h-[36px] px-4 rounded-lg font-bold text-xs uppercase tracking-wider transition-all duration-200 bg-gradient-to-r from-[#1A9FD4] to-[#2374F2] text-white border-transparent hover:opacity-90 active:scale-[0.98]"
             >
               {t("Add Negative")}
@@ -2390,9 +2500,16 @@ function SearchTerm() {
           },
           {
             label: bulkConfirm?.action === "add-negative" ? `${t("Add Negative")} (${negativeKeyword?.length})` : bulkConfirm?.action === "add-negative-product" ? `${t("Add Negative")} (${negativeProduct?.length})` : bulkConfirm?.action === "add-negative-campaign" ? t("Add Campaign Negative") : bulkConfirm?.action === "add-negative-adgroup" ? t("Add Ad Group Negative") : t("Confirm"),
+            disabled: isMockUser,
             variant: "danger",
             icon: bulkConfirm?.action === "add-negative" ? "block" : bulkConfirm?.action === "add-negative-product" ? "remove_shopping_cart" : bulkConfirm?.action === "add-negative-campaign" ? "block" : bulkConfirm?.action === "add-negative-adgroup" ? "block" : "check",
-            onClick: executeAction,
+            onClick: () => {
+              if (isMockUser) {
+                Toast.error(t("Adding negative keywords is disabled in Demo Mode"));
+                return;
+              }
+              executeAction();
+            },
           },
         ]}
       />

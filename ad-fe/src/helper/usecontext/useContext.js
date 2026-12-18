@@ -15,7 +15,7 @@ export function UseContext({ children }) {
     }
   });
   const [profileData, setProfileData] = useState();
-  const [selectedAdType, setSelectedAdType] = useState(localStorage.getItem("adType"));
+  const [selectedAdType, setSelectedAdType] = useState(() => localStorage.getItem("adType") || "SP");
   const [selectedConfig, setSelectedConfig] = useState();
   const [selectedDate, setSelectedDate] = useState(() => {
     try {
@@ -32,6 +32,7 @@ export function UseContext({ children }) {
   const [profileList, setProfileList] = useState([]);
 
   const [refreshSideBar, setRefreshSideBar] = useState(1);
+  const [recommendationBadge, setRecommendationBadge] = useState(null);
 
   const [remainingDays, setRemainingDays] = useState(0);
   const [amazonConnectLimit, setAmazonConnectLimit] = useState(0);
@@ -116,6 +117,21 @@ export function UseContext({ children }) {
   }, [localStorage.getItem("profile")]);
 
   useEffect(() => {
+    const handleProfileChange = (e) => {
+      if (e?.detail?.profile) {
+        setcurrencyCode(e.detail.profile.currencyCode);
+      }
+      try {
+        const profileObj = JSON.parse(localStorage.getItem("profile"));
+        setstoreDara(profileObj);
+        if (!profileObj) setcurrencyCode(undefined);
+      } catch (err) {}
+    };
+    window.addEventListener("profileChanged", handleProfileChange);
+    return () => window.removeEventListener("profileChanged", handleProfileChange);
+  }, []);
+
+  useEffect(() => {
     if (selectedAdType) localStorage.setItem("adType", selectedAdType)
   }, [selectedAdType]);
 
@@ -171,6 +187,8 @@ export function UseContext({ children }) {
     setSelectedAdType,
     refreshSideBar,
     setRefreshSideBar,
+    recommendationBadge,
+    setRecommendationBadge,
     tour,
     setTour,
   };

@@ -13,6 +13,7 @@ import ReturnTrackingCharts from "./ReturnTrackingCharts";
 import ReturnTrackingGrid from "./ReturnTrackingGrid";
 import ReturnTrackingFilterModal from "./ReturnTrackingFilterModal";
 import ReturnTrackingAppliedFilters from "./ReturnTrackingAppliedFilters";
+import VendorReturns from "./vendor/VendorReturns";
 import usePageFilter from "../../../helper/filter/usePageFilter";
 import moment from "moment";
 import { ShadcnDateRangePicker as DateRangePicker } from "../../../components/ui/date-range-picker";
@@ -85,8 +86,8 @@ const buildDisplayText = (type, state, dropdownOptions) => {
 // ─── Main Component ───────────────────────────────────────────────────────────
 const ReturnTracking = () => {
   const { t } = useTranslation();
-  const { profileId, selectedAdType, selectedDate, setSelectedDate } = useContext(ProfileContext);
-  const { isConnected: isSpConnected, isLoaded: isSpLoaded } = useSpConnection();
+  const { profileId, selectedAdType, selectedDate, setSelectedDate, selectedConfig } = useContext(ProfileContext);
+  const { isConnected: isSpConnected, isLoaded: isSpLoaded, isVendor } = useSpConnection();
 
   const [isDark, setIsDark] = useState(document.documentElement.getAttribute("data-theme") === "dark");
 
@@ -122,7 +123,7 @@ const ReturnTracking = () => {
   // removed isExactSearchMatch
   const [orderDateRange, setOrderDateRange] = useState([
     moment().subtract(30, "days").toDate(),
-    new Date(),
+    moment().subtract(1, "days").toDate(),
   ]);
 
   useEffect(() => {
@@ -487,8 +488,42 @@ const ReturnTracking = () => {
   const handleClearAll = () => {
     setAppliedFilters([]);
     setSearch("");
-    setOrderDateRange([moment().subtract(30, "days").toDate(), new Date()]);
+    setOrderDateRange([moment().subtract(30, "days").toDate(), moment().subtract(1, "days").toDate()]);
   };
+
+  // ── Vendor config id (context first, localStorage as fallback) ────────────
+  const configId = (() => {
+    const fromContext = selectedConfig?.configId || selectedConfig?.profile?.configId;
+    if (fromContext) return fromContext;
+    try {
+      const stored = JSON.parse(localStorage.getItem("profile"));
+      return stored?.config?.configId || stored?.configId || stored?.profile?.configId || undefined;
+    } catch (e) {
+      return undefined;
+    }
+  })();
+
+  if (isVendor) {
+    return (
+      <div className="return-tracking-container">
+        <Filter nameShow={false} dateShow={false} profileShow={true} />
+        {isSpLoaded && !isSpConnected ? (
+          <div className="middle_container">
+            <SpAccountNotConnected feature={t("Returns & Refunds")} isDark={isDark} />
+          </div>
+        ) : (
+          <VendorReturns
+            profileId={profileId?.value}
+            configId={configId}
+            isDark={isDark}
+            isMobile={isMobile}
+            isSpConnected={isSpConnected}
+            isSpLoaded={isSpLoaded}
+          />
+        )}
+      </div>
+    );
+  }
 
   // ─────────────────────────────────────────────────────────────────────────
   return (

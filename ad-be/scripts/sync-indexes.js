@@ -7,12 +7,14 @@ async function syncAllIndexes() {
   try {
     console.log("Connecting to MongoDB...");
     const conn = await mongoose.connect(process.env.MONGO_URI, {
+      autoIndex: false,
       serverSelectionTimeoutMS: 30000,
       socketTimeoutMS: 120000,
     });
     console.log(`Connected to database: ${conn.connection.name}`);
 
     const modelsDir = path.join(__dirname, "../api-server/models");
+    let totalLoadFailures = 0;
 
     function loadModelsRecursively(dir) {
       const files = fs.readdirSync(dir);
@@ -24,8 +26,9 @@ async function syncAllIndexes() {
         } else if (file.endsWith(".js")) {
           try {
             require(fullPath);
-          } catch (e) {
-            // Ignore non-model JS files if any
+          } catch (error) {
+            console.error(`[ERROR] Failed to load ${path.relative(modelsDir, fullPath)}:`, error.message);
+            totalLoadFailures++;
           }
         }
       }
@@ -55,14 +58,29 @@ async function syncAllIndexes() {
     console.log(`Index synchronization complete!`);
     console.log(`Successfully synced: ${totalSynced} models`);
     console.log(`Failed / Skipped:    ${totalFailed} models`);
+    console.log(`Model load failures: ${totalLoadFailures} files`);
     console.log(`========================================\n`);
 
-    await mongoose.connection.close();
-    process.exit(0);
+    process.exitCode = totalFailed || totalLoadFailures || !modelNames.length ? 1 : 0;
   } catch (error) {
     console.error("Critical error during index sync:", error);
-    process.exit(1);
+    process.exitCode = 1;
+  } finally {
+    await mongoose.disconnect();
   }
 }
 
-syncAllIndexes();
+async function main() {
+  try {
+    await syncAllIndexes();
+  } catch (error) {
+    console.error("Failed to close MongoDB connection:", error.message);
+    process.exitCode = 1;
+  }
+
+  // Loaded models can keep background handles open after MongoDB disconnects.
+  await Promise.all([process.stdout, process.stderr].map(stream => new Promise(resolve => stream.write("", resolve))));
+  process.exit(process.exitCode);
+}
+
+main();

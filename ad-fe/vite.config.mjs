@@ -74,6 +74,10 @@ export default defineConfig(({ mode }) => {
       port: 3000,
       open: false,
     },
+    preview: {
+      port: 4173,
+      open: false,
+    },
     build: {
       outDir: 'build',
       sourcemap: false,
@@ -83,7 +87,7 @@ export default defineConfig(({ mode }) => {
           manualChunks(id) {
             const cleanId = id.replace(/\\/g, '/');
             if (cleanId.includes('/node_modules/')) {
-              // React Core, State Management & Time
+              // React Core, State Management, Time & Localization
               if (
                 cleanId.includes('/node_modules/react/') ||
                 cleanId.includes('/node_modules/react-dom/') ||
@@ -94,7 +98,9 @@ export default defineConfig(({ mode }) => {
                 cleanId.includes('/node_modules/@reduxjs/') ||
                 cleanId.includes('/node_modules/@tanstack/react-query/') ||
                 cleanId.includes('/node_modules/moment') ||
-                cleanId.includes('/node_modules/date-fns')
+                cleanId.includes('/node_modules/date-fns') ||
+                cleanId.includes('/node_modules/i18next') ||
+                cleanId.includes('/node_modules/react-i18next')
               ) {
                 return 'vendor-react-core';
               }
@@ -162,15 +168,6 @@ export default defineConfig(({ mode }) => {
                 cleanId.includes('/node_modules/html2canvas/')
               ) {
                 return 'vendor-pdf-excel';
-              }
-
-              // Internationalization
-              if (
-                cleanId.includes('/node_modules/i18next/') ||
-                cleanId.includes('/node_modules/react-i18next/') ||
-                cleanId.includes('/node_modules/i18next-browser-languagedetector/')
-              ) {
-                return 'vendor-i18n';
               }
 
               // Forms and validations

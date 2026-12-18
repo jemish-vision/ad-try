@@ -3,6 +3,8 @@ import React, { useContext, useState, useEffect, useRef, useCallback } from "rea
 import ReactDOM from "react-dom";
 import Filter from "../../../helper/filter/Filter";
 import { ProfileContext } from "../../../helper/usecontext/useContext";
+import { AdTypeScopeNote } from "../../../helper/filter/AdTypeScopeNote";
+import { isShowingAllAdTypes } from "../../../helper/filter/adTypeAll";
 import moment from "moment-timezone";
 import { PermissionCheck } from "../../../helper/permission/PermissionCheck";
 import { useTranslation } from "react-i18next";
@@ -10,6 +12,7 @@ import { t } from "i18next";
 import { saveAs } from "file-saver";
 import Toast from "../../../common/helper/toast/Toast";
 import { ApiHourlyCampaignTracking } from "../../../api-wrapper/campaign/ApiCampaign";
+import { useHourlyChartSettings } from "../../../helper/hooks/useHourlyChartSettings";
 import { ShadcnDateRangePicker as DateRangePicker } from "../../../components/ui/date-range-picker";
 import { predefinedRanges } from "../../../common/helper/calendarValues/calendarValues";
 import {
@@ -21,16 +24,19 @@ import {
 
 // ─── Hourly Tracking Constants ────────────────────────────────────────────────
 const hours = [...Array(24).keys()].map((h) => h.toString().padStart(2, "0"));
-const METRICS = ["Impressions", "Clicks", "Spend", "Total Orders", "Ads Orders", "Organic Orders", "Total Sales", "Ads Sales", "Organic Sales", "CTR", "CPC", "ACOS", "ROAS"];
-const INT_METRICS = ["Total Orders", "Clicks", "Impressions"];
+const METRICS = ["Impressions", "Clicks", "Spend", "Total Purchases", "Ads Purchases", "Organic Purchases", "Total Sales", "Ads Sales", "Organic Sales", "CTR", "CPC", "ACOS", "ROAS"];
+const INT_METRICS = ["Total Purchases", "Clicks", "Impressions"];
 
 const METRIC_FIELDS = {
   Impressions: "impressions",
   Clicks: "clicks",
   Spend: "spends",
-  "Total Orders": "orders",
-  "Ads Orders": "adsOrders",
-  "Organic Orders": "organicOrders",
+  "Total Purchases": "orders",
+
+  "Ads Purchases": "adsOrders",
+
+  "Organic Purchases": "organicOrders",
+
   "Total Sales": "sales",
   "Ads Sales": "adsSales",
   "Organic Sales": "organicSales",
@@ -44,9 +50,12 @@ const LINE_COLORS = {
   "Total Sales": "#16a34a",
   "Ads Sales": "#15803d",
   "Organic Sales": "#4ade80",
-  "Total Orders": "#2563eb",
-  "Ads Orders": "#1d4ed8",
-  "Organic Orders": "#60a5fa",
+  "Total Purchases": "#2563eb",
+
+  "Ads Purchases": "#1d4ed8",
+
+  "Organic Purchases": "#60a5fa",
+
   Clicks: "#d97706",
   Impressions: "#7c3aed",
   Spend: "#dc2626",
@@ -535,9 +544,12 @@ const DateHourHeatmap = ({ hourlyData, metric, currencyCode, isDark = false }) =
                   case "Impressions": return (c.impressions || 0) > 0;
                   case "Clicks": return (c.clicks || 0) > 0;
                   case "Spend": return (c.spends || 0) > 0;
-                  case "Total Orders": return (c.orders || 0) > 0;
-                  case "Ads Orders": return (c.orders || 0) > 0;
-                  case "Organic Orders": return (c.organicOrders || 0) > 0;
+                  case "Total Purchases": return (c.orders || 0) > 0;
+
+                  case "Ads Purchases": return (c.adsOrders || c.orders || 0) > 0;
+
+                  case "Organic Purchases": return (c.organicOrders || 0) > 0;
+
                   case "Total Sales": return (c.sales || 0) > 0;
                   case "Ads Sales": return (c.adsSales || 0) > 0;
                   case "Organic Sales": return (c.organicSales || 0) > 0;
@@ -703,7 +715,11 @@ const DaypartingInsights = ({ hourlyData, isDark = false }) => {
 
 // ─── Inline Hourly Tracking Section ──────────────────────────────────────────
 const HourlyTrackingSection = ({ profileId }) => {
-  const { currencyCode, selectedDate, setSelectedDate } = useContext(ProfileContext);
+  const { currencyCode, selectedDate, setSelectedDate, selectedAdType } = useContext(ProfileContext);
+  const showAllTypes = isShowingAllAdTypes(
+    typeof window !== "undefined" ? window.location.pathname : "",
+    selectedAdType
+  );
 
   const [isMobile, setIsMobile] = useState(window.innerWidth <= 1440);
   const [isDark, setIsDark] = useState(document.documentElement.getAttribute("data-theme") === "dark");
@@ -744,8 +760,9 @@ const HourlyTrackingSection = ({ profileId }) => {
       });
     }
   }, [selectedDate]);
-  const [heatMetric, setHeatMetric] = useState("Total Sales");
-  const [lineMetrics, setLineMetrics] = useState(["Total Sales", "Total Orders"]);
+  const { heatMetric, setHeatMetric, lineMetrics, setLineMetrics } = useHourlyChartSettings(
+    "DaypartingStrategy", METRICS, "Total Sales", ["Total Sales", "Total Purchases"]
+  );
   const [chartLoading, setChartLoading] = useState(false);
   const [hourlyData, setHourlyData] = useState([]);
 
@@ -758,9 +775,12 @@ const HourlyTrackingSection = ({ profileId }) => {
     Impressions: hourlyData.reduce((s, r) => s + (r.impressions || 0), 0),
     Clicks: hourlyData.reduce((s, r) => s + (r.clicks || 0), 0),
     Spend: hourlyData.reduce((s, r) => s + (r.spends || 0), 0),
-    "Total Orders": hourlyData.reduce((s, r) => s + (r.orders || 0), 0),
-    "Ads Orders": hourlyData.reduce((s, r) => s + (r.adsOrders || 0), 0),
-    "Organic Orders": hourlyData.reduce((s, r) => s + (r.organicOrders || 0), 0),
+    "Total Purchases": hourlyData.reduce((s, r) => s + (r.orders || 0), 0),
+
+    "Ads Purchases": hourlyData.reduce((s, r) => s + (r.adsOrders || 0), 0),
+
+    "Organic Purchases": hourlyData.reduce((s, r) => s + (r.organicOrders || 0), 0),
+
     "Total Sales": hourlyData.reduce((s, r) => s + (r.sales || 0), 0),
     "Ads Sales": hourlyData.reduce((s, r) => s + (r.adsSales || 0), 0),
     "Organic Sales": hourlyData.reduce((s, r) => s + (r.organicSales || 0), 0),
@@ -789,6 +809,7 @@ const HourlyTrackingSection = ({ profileId }) => {
   };
 
   const lastFetchParamsRef = useRef("");
+  const fetchIdRef = useRef(0);
 
   const fetchHourlyData = async (selectedDateArg) => {
     const d = selectedDateArg || date;
@@ -797,8 +818,12 @@ const HourlyTrackingSection = ({ profileId }) => {
     const startDateStr = moment(d[0]).format("YYYY-MM-DD");
     const endDateStr = moment(d[1]).format("YYYY-MM-DD");
 
+    // The ad type travels as an HTTP header, not in the payload, so it must be
+    // part of the dedup signature — otherwise switching SP/SB/SD/All looks like
+    // an identical request and the fetch short-circuits (UI stuck on loading).
     const requestSignature = JSON.stringify({
       profileId,
+      adType: selectedAdType,
       startDate: startDateStr,
       endDate: endDateStr,
     });
@@ -808,6 +833,7 @@ const HourlyTrackingSection = ({ profileId }) => {
     }
 
     lastFetchParamsRef.current = requestSignature;
+    const currentFetchId = ++fetchIdRef.current;
 
     try {
       setChartLoading(true);
@@ -818,16 +844,20 @@ const HourlyTrackingSection = ({ profileId }) => {
         endDate: endDateStr,
       };
       const response = await ApiHourlyCampaignTracking(payload);
+      // A newer request started (ad-type / date change) — discard this stale
+      // response so a slow earlier call can't overwrite fresh data.
+      if (currentFetchId !== fetchIdRef.current) return;
       if (response?.isSuccess) {
         setHourlyData(response?.result?.hourlyData);
       } else {
         Toast.error(response?.message);
       }
     } catch {
+      if (currentFetchId !== fetchIdRef.current) return;
       lastFetchParamsRef.current = "";
       Toast.error(t("Something went wrong"));
     } finally {
-      setChartLoading(false);
+      if (currentFetchId === fetchIdRef.current) setChartLoading(false);
     }
   };
 
@@ -839,7 +869,8 @@ const HourlyTrackingSection = ({ profileId }) => {
     if (profileId && date?.length) {
       fetchHourlyData(date);
     }
-  }, [profileId, date]);
+    // selectedAdType is included so switching SP/SB/SD/All refetches the hourly data.
+  }, [profileId, date, selectedAdType]);
 
   const handleDateChange = (newDate) => {
     setDate(newDate);
@@ -872,6 +903,11 @@ const HourlyTrackingSection = ({ profileId }) => {
 
   return (
     <div style={{ marginTop: 20 }}>
+      {showAllTypes && (
+        <div style={{ marginBottom: 12 }}>
+          <AdTypeScopeNote selectedAdType={selectedAdType} />
+        </div>
+      )}
       {/* ── Section Header ─────────────────────────────────────────────────── */}
       <div style={{
         display: "flex",
@@ -986,7 +1022,7 @@ const HourlyTrackingSection = ({ profileId }) => {
                 { label: "Impressions", accent: "#6366f1" },
                 { label: "Clicks", accent: "#0ea5e9" },
                 { label: "Spend", accent: "#dc2626" },
-                { label: "Total Orders", accent: "#2563eb" },
+                { label: "Total Purchases", accent: "#2563eb" },
                 { label: "Total Sales", accent: "#16a34a" },
                 { label: "CTR", accent: "#0891b2" },
                 { label: "CPC", accent: "#c2410c" },

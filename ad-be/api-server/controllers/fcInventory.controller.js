@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { withReportWorkspace } = require("../helper/reportFile.helper");
 const moment = require("moment-timezone");
 const fs = require("fs");
 const path = require("path");
@@ -13,7 +14,6 @@ const {
   getActivePlanProfiles,
   parallelBulkWrite,
   downloadFile,
-  unzipReport,
   getAllowedSyncProfiles,
 } = require("../helper/common");
 const amazonAxios = require("../helper/amazonAxios");
@@ -22,6 +22,7 @@ const { cron_logs } = require("../../winston/cronAutomation/logger");
 const reportsSchema = require("../models/report.model");
 const marketPlaceConfigSchema = require("../models/marketPlaceConfig.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
+const { reportRequestFailureReason, syncNotCompletedReason } = require("../helpers/cronHistoryError.helper");
 const fulfillmentCenterSchema = require("../models/fulfillmentCenter.model");
 const fulfillmentCenterMasterSchema = require("../models/fulfillmentCenterMaster.model");
 const profilesSchema = require("../models/profiles.model");
@@ -38,13 +39,6 @@ const {
   registerDiscoveredWarehouses,
 } = require("../helper/fcLocationHelper");
 
-// Helper: Ensure directory exists
-const ensureDirExists = (dirPath) => {
-  if (!fs.existsSync(dirPath)) {
-    fs.mkdirSync(dirPath, { recursive: true });
-  }
-};
-
 /**
  * Universal helper to decompress any Amazon SP-API report file.
  * Handles GZIP (.gz), PKZIP (.zip), and plain text.
@@ -55,39 +49,29 @@ async function decompressReportFile(inputFilePath, outputFilePath) {
 
   // 1. If GZIP compressed (magic bytes 0x1f 0x8b), gunzip it
   if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
-    try {
-      buf = zlib.gunzipSync(buf);
-    } catch (e) {
-      console.warn("[Decompress] GZIP unpack warning:", e.message);
-    }
+    buf = zlib.gunzipSync(buf);
   }
 
   // 2. If PKZIP compressed (magic bytes 0x50 0x4b), extract inner file
   if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b) {
-    try {
-      const eocdSig = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
-      const eocdIndex = buf.lastIndexOf(eocdSig);
-      if (eocdIndex !== -1) {
-        const cdOffset = buf.readUInt32LE(eocdIndex + 16);
-        const cdSig = Buffer.from([0x50, 0x4b, 0x01, 0x02]);
-        if (buf.slice(cdOffset, cdOffset + 4).equals(cdSig)) {
-          const compSize = buf.readUInt32LE(cdOffset + 20);
-          const compMethod = buf.readUInt16LE(cdOffset + 10);
-          const locOffset = buf.readUInt32LE(cdOffset + 42);
-          const locFnLen = buf.readUInt16LE(locOffset + 26);
-          const locExLen = buf.readUInt16LE(locOffset + 28);
-          const dataStart = locOffset + 30 + locFnLen + locExLen;
-          const compData = buf.slice(dataStart, dataStart + compSize);
-          if (compMethod === 8) {
-            buf = zlib.inflateRawSync(compData);
-          } else if (compMethod === 0) {
-            buf = compData;
-          }
-        }
-      }
-    } catch (e) {
-      console.warn("[Decompress] PKZIP unpack warning:", e.message);
+    const eocdIndex = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+    if (eocdIndex < 0 || eocdIndex + 22 > buf.length) throw new Error("Invalid ZIP report directory");
+    const cdOffset = buf.readUInt32LE(eocdIndex + 16);
+    if (cdOffset + 46 > eocdIndex || buf.readUInt32LE(cdOffset) !== 0x02014b50) {
+      throw new Error("Invalid ZIP report entry");
     }
+    const compSize = buf.readUInt32LE(cdOffset + 20);
+    const compMethod = buf.readUInt16LE(cdOffset + 10);
+    const locOffset = buf.readUInt32LE(cdOffset + 42);
+    if (locOffset + 30 > cdOffset || buf.readUInt32LE(locOffset) !== 0x04034b50) {
+      throw new Error("Invalid ZIP report file header");
+    }
+    const dataStart = locOffset + 30 + buf.readUInt16LE(locOffset + 26) + buf.readUInt16LE(locOffset + 28);
+    if (dataStart + compSize > cdOffset) throw new Error("Truncated ZIP report file");
+    const compData = buf.subarray(dataStart, dataStart + compSize);
+    if (compMethod === 8) buf = zlib.inflateRawSync(compData);
+    else if (compMethod === 0) buf = compData;
+    else throw new Error(`Unsupported ZIP report compression method ${compMethod}`);
   }
 
   fs.writeFileSync(outputFilePath, buf);
@@ -108,7 +92,7 @@ exports.cronGenerateFcInventoryLedgerReport = async (customParam1 = null) => {
       profiles = profiles.filter((p) => allowedProfiles.some((item) => item.profileId === Number(p.profileId) && item.configId === String(p.configId)));
     }
     if (!profiles || profiles.length === 0) {
-      if (cronjobid) await cronJobHistorySchema.findByIdAndUpdate(cronjobid, { status: "FAILED" });
+      if (cronjobid) await cronJobHistorySchema.findByIdAndUpdate(cronjobid, { status: "FAILED", error: syncNotCompletedReason("SELLER_CATALOG", "seller") });
       cron_logs({ message: "[FC Ledger] No active profiles found.", log_type: "warn" });
       return;
     }
@@ -128,14 +112,16 @@ exports.cronGenerateFcInventoryLedgerReport = async (customParam1 = null) => {
         if (recurring) {
           cronData = await cronJobHistorySchema.findOneAndUpdate(
             { configId: profile.configId, profileId: profile.profileId, cronName: "FC Inventory Ledger", historyDate: todayStr },
-            { $set: { status: "PENDING" } },
+            { $setOnInsert: { status: "PENDING" } },
             { upsert: true, new: true }
           );
         }
         const result = await generateFcLedgerReportForDate(profile, startDate, endDate, checkSPConfig, recurring);
         cron_logs({ message: `[FC Ledger] Profile=${profile.profileId}, result=${result}`, log_type: result === "FAILED" ? "error" : "info" });
         if (recurring && cronData?._id) {
-          await cronJobHistorySchema.findByIdAndUpdate(cronData._id, { status: result === "COMPLETED" ? "COMPLETED" : result });
+          if (result === "COMPLETED" || result === "FAILED") {
+            await cronJobHistorySchema.findByIdAndUpdate(cronData._id, { status: result });
+          }
         }
         if (!recurring && cronjobid && result === "COMPLETED") {
           await cronJobHistorySchema.findByIdAndUpdate(cronjobid, { status: "COMPLETED" });
@@ -152,8 +138,20 @@ exports.cronGenerateFcInventoryLedgerReport = async (customParam1 = null) => {
   }
 };
 
-async function generateFcLedgerReportForDate(profile, startDate, endDate, token, recurring = true) {
+exports.runFcLedgerBackfillDay = async (profile, date) => {
+  if (!profile?.isActive || !profile.isSpSyncEnabled || typeof date !== "string" ||
+      !moment(date, "YYYY-MM-DD", true).isValid() ||
+      date >= moment().tz(profile.timezone || "Asia/Kolkata").format("YYYY-MM-DD")) {
+    return "FAILED";
+  }
+  const token = await getSPAccessToken(profile.configId, profile.profileId);
+  if (!token) return "FAILED";
+  return generateFcLedgerReportForDate(profile, date, date, token, false, true);
+};
+
+async function generateFcLedgerReportForDate(profile, startDate, endDate, token, recurring = true, backfill = false) {
   const reportTypeId = "GET_LEDGER_SUMMARY_VIEW_DATA";
+  const reportName = backfill ? "FC_INVENTORY_LEDGER_BACKFILL" : "FC_INVENTORY_LEDGER";
   const todayStr = moment().tz(profile.timezone || "Asia/Kolkata").format("YYYY-MM-DD");
   if (!endDate) endDate = startDate;
   if (moment(endDate).isAfter(todayStr)) endDate = todayStr;
@@ -164,23 +162,41 @@ async function generateFcLedgerReportForDate(profile, startDate, endDate, token,
   }
   let existing = null;
   if (recurring) {
-    const twelveHoursAgo = new Date(Date.now() - 12 * 60 * 60 * 1000);
+    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
     existing = await reportsSchema.findOne({
       profileId: profile.profileId,
       configId: profile.configId,
-      startDate,
-      endDate,
       reportTypeId,
+      reportName: { $ne: "FC_INVENTORY_LEDGER_BACKFILL" },
       status: { $in: ["PENDING", "PROCESSING", "IN_QUEUE", "IN_PROGRESS"] },
-      createdAt: { $gte: twelveHoursAgo },
+      createdAt: { $gte: twentyFourHoursAgo },
     }).sort({ createdAt: -1 }).lean();
+
+    if (!existing) {
+      const alreadyCompleted = await reportsSchema.findOne({
+        profileId: profile.profileId,
+        configId: profile.configId,
+        startDate,
+        endDate,
+        reportTypeId,
+        reportName: { $ne: "FC_INVENTORY_LEDGER_BACKFILL" },
+        status: "COMPLETED",
+        createdAt: { $gte: twentyFourHoursAgo },
+      }).sort({ createdAt: -1 }).lean();
+
+      if (alreadyCompleted) {
+        cron_logs({ message: `[FC Ledger] Profile ${profile.profileId} report already completed (${startDate} to ${endDate})`, log_type: "info" });
+        return "COMPLETED";
+      }
+    }
   } else {
     existing = await reportsSchema.findOne({
       profileId: profile.profileId,
       configId: profile.configId,
       startDate,
       endDate,
-      reportTypeId
+      reportTypeId,
+      ...(backfill && { reportName }),
     }).sort({ createdAt: -1 }).lean();
     if (existing?.status === "COMPLETED") return "COMPLETED";
     if (existing && !["PENDING", "PROCESSING", "IN_QUEUE", "IN_PROGRESS"].includes(existing.status)) {
@@ -214,45 +230,61 @@ async function generateFcLedgerReportForDate(profile, startDate, endDate, token,
           cron_logs({ message: `[FC Ledger] Download URL missing for ${existing.reportId}`, log_type: "error" });
           return "FAILED";
         }
-        const uploadDir = path.resolve(__dirname, "../../uploads/inventoryLedger");
-        ensureDirExists(uploadDir);
-        const rawFilePath = path.join(uploadDir, `fc_ledger_${existing.reportId}.raw`);
-        const extractedFilePath = path.join(uploadDir, `fc_ledger_${existing.reportId}.txt`);
-        await downloadFile(downloadUrl, rawFilePath);
-        await decompressReportFile(rawFilePath, extractedFilePath);
+        return await withReportWorkspace(async directory => {
+          const rawFilePath = path.join(directory, "report.raw");
+          const extractedFilePath = path.join(directory, "report.txt");
+          await downloadFile(downloadUrl, rawFilePath);
+          await decompressReportFile(rawFilePath, extractedFilePath);
 
-        if (!fs.existsSync(extractedFilePath)) {
-          cron_logs({ message: `[FC Ledger] Extracted file not found: ${extractedFilePath}`, log_type: "error" });
-          return "FAILED";
-        }
-        console.log("[FC Ledger] Extracted file")
-        const stats = fs.statSync(extractedFilePath);
-        console.log("stats", stats.size)
-        if (stats.size === 0) {
-          cron_logs({ message: `[FC Ledger] Extracted file is empty`, log_type: "error" });
-          return "FAILED";
-        }
-        console.log("Start processFcLedgerFile")
-        const affectedRecords = await processFcLedgerFile(extractedFilePath, {
-          profileId: profile.profileId,
-          configId: profile.configId,
-          sellerId: token?.sellerId,
-          defaultDate: startDate
+          if (!fs.existsSync(extractedFilePath)) {
+            cron_logs({ message: `[FC Ledger] Extracted file not found: ${extractedFilePath}`, log_type: "error" });
+            return "FAILED";
+          }
+          console.log("[FC Ledger] Extracted file")
+          const stats = fs.statSync(extractedFilePath);
+          console.log("stats", stats.size)
+          if (stats.size === 0) {
+            cron_logs({ message: `[FC Ledger] Extracted file is empty`, log_type: "error" });
+            return "FAILED";
+          }
+          console.log("Start processFcLedgerFile")
+          const affectedRecords = await processFcLedgerFile(extractedFilePath, {
+            profileId: profile.profileId,
+            configId: profile.configId,
+            sellerId: token?.sellerId,
+            defaultDate: startDate,
+            exactDate: backfill ? startDate : undefined,
+          });
+          const completed = backfill
+            ? {
+                completedAt: new Date(),
+                verifiedRows: await fcInventoryLedgerSchema.countDocuments({
+                  profileId: profile.profileId, configId: profile.configId, reportDate: startDate,
+                }),
+              }
+            : { processedAt: new Date(), recordCount: affectedRecords };
+          await reportsSchema.updateOne(
+            { _id: existing._id },
+            { $set: { status: "COMPLETED", ...completed } }
+          );
+          return "COMPLETED";
         });
-        await reportsSchema.updateOne(
-          { _id: existing._id },
-          { $set: { status: "COMPLETED", processedAt: new Date(), recordCount: affectedRecords } }
-        );
-        return "COMPLETED";
       }
       if (["CANCELLED", "FATAL", "FAILED"].includes(processingStatus)) {
         await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "FAILED", failedAt: new Date() } });
+        if (backfill) return "FAILED";
         existing = null;
       } else {
         return "PENDING";
       }
     } catch (error) {
       cron_logs({ message: `[FC Ledger] Poll error: ${error.stack || error.message}`, log_type: "error" });
+      if (backfill && error.code === "LEDGER_DATE_MISMATCH") {
+        await reportsSchema.updateOne({ _id: existing._id }, {
+          $set: { status: "FAILED", failedAt: new Date(), errorMessage: error.message },
+        });
+        return "FAILED";
+      }
       return "PENDING";
     }
   }
@@ -288,7 +320,7 @@ async function generateFcLedgerReportForDate(profile, startDate, endDate, token,
         endDate,
         adProduct: "INVENTORY",
         reportTypeId,
-        reportName: "FC_INVENTORY_LEDGER",
+        reportName,
         status: "PENDING"
       });
       cron_logs({ message: `[FC Ledger] Report created: ${reportId}`, log_type: "info" });
@@ -301,8 +333,13 @@ async function generateFcLedgerReportForDate(profile, startDate, endDate, token,
   return existing?.status || "PENDING";
 }
 
-async function processFcLedgerFile(filePath, { profileId, configId, sellerId, defaultDate }) {
-  console.log("-------------Starte to insert the data")
+function parseFcLedgerDate(value) {
+  if (!value) return null;
+  const parsed = moment(String(value).trim(), ["MM/DD/YYYY", "YYYY-MM-DD", "YYYY/MM/DD", "DD/MM/YYYY", "MM-DD-YYYY", "DD-MM-YYYY"], true);
+  return parsed.isValid() ? parsed.format("YYYY-MM-DD") : null;
+}
+
+async function* readFcLedgerRows(filePath) {
   if (!fs.existsSync(filePath)) throw new Error(`[FC Ledger] File not found: ${filePath}`);
   const stats = fs.statSync(filePath);
   if (!stats.size) throw new Error(`[FC Ledger] File is empty: ${filePath}`);
@@ -310,31 +347,8 @@ async function processFcLedgerFile(filePath, { profileId, configId, sellerId, de
   const rl = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
   let headers = null;
   let delimiter = "\t";
-  let bulkOps = [];
-  const discoveredFcs = new Map();
-  const BATCH_SIZE = 500;
-  let totalRows = 0;
-  let validRows = 0;
-  let skippedRows = 0;
-  let insertedCount = 0;
-  let modifiedCount = 0;
-  let upsertedCount = 0;
-
   const clean = (value) => value === undefined || value === null ? "" : String(value).replace(/^\uFEFF/, "").trim().replace(/^"(.*)"$/, "$1").trim();
   const normalizeHeader = (value) => clean(value).toLowerCase().replace(/\s+/g, " ").trim();
-  const number = (value) => {
-    if (value === undefined || value === null || value === "") return 0;
-    const n = Number(String(value).replace(/,/g, "").trim());
-    return Number.isFinite(n) ? n : 0;
-  };
-  console.log("defaultDate", defaultDate);
-  const parseDate = (value) => {
-    if (!value) return defaultDate;
-    const parsed = moment(String(value).trim(), ["MM/DD/YYYY", "YYYY-MM-DD", "YYYY/MM/DD", "DD/MM/YYYY", "MM-DD-YYYY", "DD-MM-YYYY"], true);
-    return parsed.isValid() ? parsed.format("YYYY-MM-DD") : defaultDate;
-  };
-
-
   const parseLine = (line, delimiter) => {
     const result = [];
     let current = "";
@@ -358,7 +372,46 @@ async function processFcLedgerFile(filePath, { profileId, configId, sellerId, de
     result.push(clean(current));
     return result;
   };
-  console.log("defaultDate", defaultDate);
+  for await (const line of rl) {
+    if (!line || !line.trim()) continue;
+    if (!headers) {
+      delimiter = line.includes("\t") ? "\t" : ",";
+      headers = parseLine(line, delimiter).map(normalizeHeader);
+      const required = ["date", "fnsku", "asin", "msku", "disposition", "ending warehouse balance", "location"];
+      const missing = required.filter((field) => !headers.includes(field));
+      if (missing.length) throw Object.assign(new Error(`[FC Ledger] Missing headers: ${missing.join(", ")}`), { code: "LEDGER_DATE_MISMATCH" });
+      continue;
+    }
+
+    const columns = parseLine(line, delimiter);
+    yield Object.fromEntries(headers.map((header, index) => [header, columns[index] || ""]));
+  }
+}
+
+async function processFcLedgerFile(filePath, { profileId, configId, sellerId, defaultDate, exactDate }) {
+  if (exactDate) {
+    // Validate the entire report before writing any chunks. Never relabel dates during a backfill.
+    for await (const row of readFcLedgerRows(filePath)) {
+      if (parseFcLedgerDate(row.date) !== exactDate) {
+        throw Object.assign(new Error(`[FC Ledger] Report contains rows outside the requested day ${exactDate}`), { code: "LEDGER_DATE_MISMATCH" });
+      }
+    }
+  }
+
+  const bulkOps = [];
+  const discoveredFcs = new Map();
+  const BATCH_SIZE = 500;
+  let totalRows = 0;
+  let validRows = 0;
+  let skippedRows = 0;
+  let insertedCount = 0;
+  let modifiedCount = 0;
+  let upsertedCount = 0;
+  const clean = (value) => String(value ?? "").trim();
+  const number = (value) => {
+    const n = Number(String(value ?? "").replace(/,/g, "").trim());
+    return Number.isFinite(n) ? n : 0;
+  };
   const flush = async () => {
     if (!bulkOps.length) return;
     const operations = bulkOps.splice(0);
@@ -378,24 +431,9 @@ async function processFcLedgerFile(filePath, { profileId, configId, sellerId, de
     }
   };
 
-  for await (const line of rl) {
-    if (!line || !line.trim()) continue;
-    if (!headers) {
-      delimiter = line.includes("\t") ? "\t" : ",";
-      headers = parseLine(line, delimiter).map(normalizeHeader);
-      cron_logs({ message: `[FC Ledger] Headers: ${JSON.stringify(headers)}`, log_type: "info" });
-      const required = ["date", "fnsku", "asin", "msku", "disposition", "ending warehouse balance", "location"];
-      const missing = required.filter((field) => !headers.includes(field));
-      if (missing.length) throw new Error(`[FC Ledger] Missing headers: ${missing.join(", ")}`);
-      continue;
-    }
-
+  for await (const row of readFcLedgerRows(filePath)) {
     totalRows++;
-    const columns = parseLine(line, delimiter);
-    const row = {};
-    headers.forEach((header, index) => { row[header] = columns[index] || ""; });
-
-    const reportDate = parseDate(row["date"]);
+    const reportDate = parseFcLedgerDate(row.date) || defaultDate;
     const fnsku = clean(row["fnsku"]);
     const asin = clean(row["asin"]);
     const sku = clean(row["msku"] || row["merchant-sku"] || row["seller-sku"] || row["sku"]);
@@ -434,6 +472,13 @@ async function processFcLedgerFile(filePath, { profileId, configId, sellerId, de
 
     discoveredFcs.set(fcCode, { fcCode, countryCode, source: "REPORT_LEDGER" });
 
+    const values = {
+      sellerId, profileId, configId, reportDate, fcCode, countryCode, asin, sku, fnsku, title, disposition,
+      startingWarehouseBalance, inTransitBetweenWarehouses, receipts, customerShipments, customerReturns,
+      vendorReturns, warehouseTransfers, foundInventory, lostInventory, damagedInventory, disposedInventory,
+      otherEvents, endingWarehouseBalance, unknownEvents, unfulfillableBalance,
+      source: "GET_LEDGER_SUMMARY_VIEW_DATA", updatedAt: new Date(),
+    };
     bulkOps.push({
       updateOne: {
         filter: {
@@ -444,42 +489,11 @@ async function processFcLedgerFile(filePath, { profileId, configId, sellerId, de
           sku,
           disposition
         },
-        update: {
-          $set: {
-            sellerId,
-            profileId,
-            configId,
-            reportDate,
-            fcCode,
-            countryCode,
-            asin,
-            sku,
-            fnsku,
-            title,
-            disposition,
-            startingWarehouseBalance,
-            inTransitBetweenWarehouses,
-            receipts,
-            customerShipments,
-            customerReturns,
-            vendorReturns,
-            warehouseTransfers,
-            foundInventory,
-            lostInventory,
-            damagedInventory,
-            disposedInventory,
-            otherEvents,
-            endingWarehouseBalance,
-            unknownEvents,
-            unfulfillableBalance,
-            source: "GET_LEDGER_SUMMARY_VIEW_DATA",
-            updatedAt: new Date()
-          },
-          $setOnInsert: {
-            createdAt: new Date()
-          }
-        },
-        upsert: true
+        update: exactDate
+          ? { $setOnInsert: { ...values, createdAt: new Date() } }
+          : { $set: values, $setOnInsert: { createdAt: new Date() } },
+        upsert: true,
+        ...(exactDate && { timestamps: false }),
       }
     });
 
@@ -488,7 +502,7 @@ async function processFcLedgerFile(filePath, { profileId, configId, sellerId, de
 
   if (bulkOps.length) await flush();
 
-  if (discoveredFcs.size) {
+  if (!exactDate && discoveredFcs.size) {
     try {
       await registerDiscoveredWarehouses(Array.from(discoveredFcs.values()));
 
@@ -531,7 +545,7 @@ exports.cronGenerateFcStorageFeeReport = async (customParam1 = null) => {
       );
     }
     if (!profiles || profiles.length === 0) {
-      if (cronjobid) await cronJobHistorySchema.findByIdAndUpdate(cronjobid, { status: "FAILED" });
+      if (cronjobid) await cronJobHistorySchema.findByIdAndUpdate(cronjobid, { status: "FAILED", error: syncNotCompletedReason("SELLER_CATALOG", "seller") });
       cron_logs({ message: "[FC Storage] No active profiles found.", log_type: "warn" });
       return;
     }
@@ -556,16 +570,17 @@ exports.cronGenerateFcStorageFeeReport = async (customParam1 = null) => {
 
           let cronData = null;
           if (recurring) {
-            cronData = await cronJobHistorySchema.findOneAndUpdate(
-              {
+            try {
+              cronData = new cronJobHistorySchema({
                 configId: profile.configId,
                 profileId: profile.profileId,
                 cronName: "FC Storage Fee",
                 historyDate: todayStr,
-              },
-              { $set: { status: "PENDING" } },
-              { upsert: true, new: true }
-            );
+                status: "PENDING",
+                details: { startedAt: new Date().toISOString() },
+              });
+              await cronData.save();
+            } catch (_e) {}
           }
 
           const result = await generateFcStorageFeeReportForMonth(profile, targetMonth, startDate, endDate, checkSPConfig, recurring);
@@ -579,6 +594,13 @@ exports.cronGenerateFcStorageFeeReport = async (customParam1 = null) => {
           }
         } catch (error) {
           cron_logs({ message: `[FC Storage] Profile ${profile.profileId} error: ${error.stack || error.message}`, log_type: "error" });
+          if (recurring && cronData?._id) {
+            await cronJobHistorySchema.findByIdAndUpdate(cronData._id, {
+              status: "FAILED",
+              error: error.message,
+              $set: { "details.failedAt": new Date().toISOString() },
+            });
+          }
           if (!recurring && cronjobid) await cronJobHistorySchema.findByIdAndUpdate(cronjobid, { status: "FAILED" });
         }
       })
@@ -708,44 +730,43 @@ async function generateFcStorageFeeReportForMonth(profile, targetMonth, startDat
           })
         );
 
-        const uploadDir = path.resolve(__dirname, "../../uploads/storageFee");
-        ensureDirExists(uploadDir);
+        return await withReportWorkspace(async directory => {
+          const rawFilePath = path.join(directory, "report.raw");
+          const extractedFilePath = path.join(directory, "report.txt");
 
-        const rawFilePath = path.join(uploadDir, `storage_fee_${existing.reportId}.raw`);
-        const extractedFilePath = path.join(uploadDir, `storage_fee_${existing.reportId}.txt`);
+          await downloadFile(docRes?.data?.url, rawFilePath);
+          await decompressReportFile(rawFilePath, extractedFilePath);
 
-        await downloadFile(docRes?.data?.url, rawFilePath);
-        await decompressReportFile(rawFilePath, extractedFilePath);
+          if (!fs.existsSync(extractedFilePath)) {
+            cron_logs({ message: `[FC Storage] Extracted report file not found: ${extractedFilePath}`, log_type: "error" });
+            return "FAILED";
+          }
 
-        if (!fs.existsSync(extractedFilePath)) {
-          cron_logs({ message: `[FC Storage] Extracted report file not found: ${extractedFilePath}`, log_type: "error" });
-          return "FAILED";
-        }
+          const stats = fs.statSync(extractedFilePath);
+          if (stats.size === 0) {
+            cron_logs({ message: `[FC Storage] Extracted file is empty for report ${existing.reportId}`, log_type: "warn" });
+            await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "COMPLETED", processedAt: new Date(), recordCount: 0 } });
+            return "COMPLETED";
+          }
 
-        const stats = fs.statSync(extractedFilePath);
-        if (stats.size === 0) {
-          cron_logs({ message: `[FC Storage] Extracted file is empty for report ${existing.reportId}`, log_type: "warn" });
-          await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: "COMPLETED", processedAt: new Date(), recordCount: 0 } });
+          const { totalRows, validRows, upsertedCount } = await processStorageFeeFile(extractedFilePath, {
+            profileId: profile.profileId,
+            configId: profile.configId,
+            sellerId: token?.sellerId,
+            monthYear: targetMonth,
+          });
+
+          cron_logs({
+            message: `[FC Storage] Completed processing: totalRows=${totalRows}, validRows=${validRows}, upserted=${upsertedCount}`,
+            log_type: "info",
+          });
+
+          await reportsSchema.updateOne(
+            { _id: existing._id },
+            { $set: { status: "COMPLETED", processedAt: new Date(), recordCount: validRows } }
+          );
           return "COMPLETED";
-        }
-
-        const { totalRows, validRows, upsertedCount } = await processStorageFeeFile(extractedFilePath, {
-          profileId: profile.profileId,
-          configId: profile.configId,
-          sellerId: token?.sellerId,
-          monthYear: targetMonth,
         });
-
-        cron_logs({
-          message: `[FC Storage] Completed processing: totalRows=${totalRows}, validRows=${validRows}, upserted=${upsertedCount}`,
-          log_type: "info",
-        });
-
-        await reportsSchema.updateOne(
-          { _id: existing._id },
-          { $set: { status: "COMPLETED", processedAt: new Date(), recordCount: validRows } }
-        );
-        return "COMPLETED";
       }
 
       if (["CANCELLED", "FATAL", "FAILED"].includes(processingStatus)) {
@@ -1344,7 +1365,11 @@ exports.getFcStorageFees = async (req, res) => {
 
     const summary = summaryAgg[0] || { totalFee: 0, totalUnits: 0, totalVolume: 0 };
     await enrichProductsWithListing(items, cleanProfileId, cleanConfigId);
-    const availableMonths = await fcStorageFeeSchema.distinct("monthYear", { profileId: cleanProfileId });
+    const distinctMonthMatch = { profileId: cleanProfileId };
+    if (cleanConfigId && mongoose.Types.ObjectId.isValid(cleanConfigId)) {
+      distinctMonthMatch.configId = new mongoose.Types.ObjectId(cleanConfigId);
+    }
+    const availableMonths = await fcStorageFeeSchema.distinct("monthYear", distinctMonthMatch);
     availableMonths.sort().reverse();
 
     return res.status(200).json({
@@ -1737,7 +1762,12 @@ async function resolveMonthYear(profileId, configId, requestedMonth) {
     return defaultMonth;
   }
 
-  let latest = await fcStorageFeeSchema.findOne({ profileId: Number(profileId) })
+  const latestMatch = { profileId: Number(profileId) };
+  if (configId && mongoose.Types.ObjectId.isValid(configId)) {
+    latestMatch.configId = new mongoose.Types.ObjectId(configId);
+  }
+
+  let latest = await fcStorageFeeSchema.findOne(latestMatch)
     .sort({ monthYear: -1 })
     .select("monthYear")
     .lean();
@@ -2162,12 +2192,17 @@ exports.getFcSkuMatrix = async (req, res) => {
       baseMatch.configId = new mongoose.Types.ObjectId(cleanConfigId);
     }
 
+    const profile = await profilesSchema.findOne(baseMatch).select("timezone").lean();
+    const timezone = profile?.timezone || "Asia/Kolkata";
+    const yesterday = moment().tz(timezone).subtract(1, "day").format("YYYY-MM-DD");
+    const completedSnapshotDate = targetDate < yesterday ? targetDate : yesterday;
+
     const ledgerStartDate = hasCustomRange
       ? moment(fromDate).format("YYYY-MM-DD")
-      : moment(targetDate).subtract(periodDays - 1, "days").format("YYYY-MM-DD");
+      : moment(completedSnapshotDate).subtract(periodDays - 1, "days").format("YYYY-MM-DD");
     const ledgerEndDate = hasCustomRange
       ? moment(toDate).format("YYYY-MM-DD")
-      : targetDate;
+      : completedSnapshotDate;
 
     // 1. Fetch FC-wise Stock on snapshot date + active FCs & SKUs from ledger
     const [stockRows, ledgerOrderRows, dbWarehouses, masterWarehouses] = await Promise.all([
@@ -2256,12 +2291,13 @@ exports.getFcSkuMatrix = async (req, res) => {
           .select("orderCreatedTime")
           .lean();
         if (latestOrderDoc?.orderCreatedTime) {
-          const latestOrderStr = moment(latestOrderDoc.orderCreatedTime).format("YYYY-MM-DD");
+          const latestOrderStr = moment(latestOrderDoc.orderCreatedTime).tz(timezone).format("YYYY-MM-DD");
           if (latestOrderStr > orderEndDateStr) {
             orderEndDateStr = latestOrderStr;
           }
         }
       }
+      orderEndDateStr = orderEndDateStr < yesterday ? orderEndDateStr : yesterday;
       orderStartDateStr = moment(orderEndDateStr)
         .subtract(periodDays - 1, "days")
         .format("YYYY-MM-DD");
@@ -2270,8 +2306,8 @@ exports.getFcSkuMatrix = async (req, res) => {
     const orderQuery = {
       ...baseMatch,
       orderCreatedTime: {
-        $gte: moment(orderStartDateStr).startOf("day").toDate(),
-        $lte: moment(orderEndDateStr).endOf("day").toDate(),
+        $gte: moment.tz(orderStartDateStr, timezone).startOf("day").toDate(),
+        $lte: moment.tz(orderEndDateStr, timezone).endOf("day").toDate(),
       },
       $or: [
         {
@@ -2576,24 +2612,21 @@ exports.getMfnToFbaRecommendations = async (req, res) => {
       };
     }
 
+    const profile = await profilesSchema.findOne({ profileId: cleanProfileId }).select("timezone").lean();
+    const timezone = profile?.timezone || "Asia/Kolkata";
+
     // Resolve date window
     let resolvedStart = null;
     let resolvedEnd = null;
 
     if (fromDate && toDate) {
-      resolvedStart = moment(fromDate).startOf("day").toDate();
-      resolvedEnd = moment(toDate).endOf("day").toDate();
+      resolvedStart = moment.tz(fromDate, timezone).startOf("day").toDate();
+      resolvedEnd = moment.tz(toDate, timezone).endOf("day").toDate();
     } else if (String(days).toUpperCase() !== "ALL") {
       const periodDays = Math.min(Math.max(parseInt(days, 10) || 30, 1), 365);
-      // Anchor to latest order date for this profile so historical/synced profiles always show results
-      const latestOrder = await orderDetailsModel
-        .findOne(baseMatch)
-        .sort({ orderCreatedTime: -1 })
-        .select("orderCreatedTime")
-        .lean();
-      const anchorMoment = latestOrder?.orderCreatedTime ? moment(latestOrder.orderCreatedTime) : moment();
-      resolvedEnd = anchorMoment.clone().endOf("day").toDate();
-      resolvedStart = anchorMoment.clone().subtract(periodDays - 1, "days").startOf("day").toDate();
+      const end = moment().tz(timezone).subtract(1, "day");
+      resolvedEnd = end.clone().endOf("day").toDate();
+      resolvedStart = end.clone().subtract(periodDays - 1, "days").startOf("day").toDate();
     }
 
     const queryMatch = { ...baseMatch };
@@ -2607,16 +2640,6 @@ exports.getMfnToFbaRecommendations = async (req, res) => {
         "orderId orderCreatedTime fulfillment.fulfilledBy recipient.deliveryAddress.stateOrRegion recipient.deliveryAddress.postalCode recipient.deliveryAddress.city orderItems"
       )
       .lean();
-
-    // If 0 MFN orders found in the narrow date range and no explicit custom fromDate was forced, fallback to all available MFN orders for this profile
-    if (orders.length === 0 && !fromDate && resolvedStart) {
-      orders = await orderDetailsModel
-        .find(baseMatch)
-        .select(
-          "orderId orderCreatedTime fulfillment.fulfilledBy recipient.deliveryAddress.stateOrRegion recipient.deliveryAddress.postalCode recipient.deliveryAddress.city orderItems"
-        )
-        .lean();
-    }
 
     // Collect pincodes where stateOrRegion is missing/unknown to batch lookup from postalCodeStateModel
     const missingStatePincodes = new Set();
@@ -2894,8 +2917,8 @@ exports.getMfnToFbaRecommendations = async (req, res) => {
         totalRecords,
         currentPage: Number(page),
         totalPages: Math.ceil(totalRecords / effectiveLimit),
-        periodStart: resolvedStart ? moment(resolvedStart).format("YYYY-MM-DD") : null,
-        periodEnd: resolvedEnd ? moment(resolvedEnd).format("YYYY-MM-DD") : null,
+        periodStart: resolvedStart ? moment(resolvedStart).tz(timezone).format("YYYY-MM-DD") : null,
+        periodEnd: resolvedEnd ? moment(resolvedEnd).tz(timezone).format("YYYY-MM-DD") : null,
         sendPercentage: Number(sendPercentage) || 70,
         minUnits: minUnitsThreshold,
         summary: {

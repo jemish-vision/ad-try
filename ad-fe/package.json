@@ -68,6 +68,7 @@
     "js-cookie": "^3.0.5",
     "jsonwebtoken": "^9.0.3",
     "jspdf": "^4.2.1",
+    "libphonenumber-js": "^1.13.18",
     "lodash": "^4.17.21",
     "lucide-react": "^0.460.0",
     "moment": "^2.29.4",

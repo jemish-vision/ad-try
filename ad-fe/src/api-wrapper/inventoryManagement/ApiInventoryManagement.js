@@ -187,6 +187,16 @@ const ApiSaveWarehousePlanning = (data) => {
     }).then(res => res.data).catch(res => res.data);
 };
 
+const ApiSyncVendorInventory = (data) => {
+    return axios.post(`${api}sync-vendor-inventory`, data, {
+        headers: {
+            ...headers,
+            'x-skip-loader': true
+        },
+        skipLoader: true
+    }).then(res => res.data).catch(res => res.data);
+};
+
 export {
     ApiGetAllInventory,
     ApiGetDashboardCards,
@@ -197,6 +207,7 @@ export {
     ApiGetInventoryCards,
     ApiGetInventoryGraph,
     ApiGetInventoryGrid,
+    ApiSyncVendorInventory,
     //  Aging Tracker
     ApiGetAgingCards,
     ApiGetAgingGrid,

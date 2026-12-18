@@ -74,6 +74,7 @@ const CampaignStatusBadge = ({ value }) => {
     const { t } = useTranslation();
     const isEnabled = String(value).toUpperCase() === "ENABLED";
     const isPaused = String(value).toUpperCase() === "PAUSED";
+    const isArchived = String(value).toUpperCase() === "ARCHIVED";
 
     if (isEnabled) {
         return (
@@ -89,8 +90,15 @@ const CampaignStatusBadge = ({ value }) => {
             </span>
         );
     }
+    if (isArchived) {
+        return (
+            <span className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[9px] font-bold tracking-wider uppercase bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
+                {t(value)}
+            </span>
+        );
+    }
     return (
-        <span className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[9px] font-bold tracking-wider uppercase bg-slate-100 dark:bg-slate-850 text-slate-500 dark:text-slate-500 border border-slate-200 dark:border-slate-800">
+        <span className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[9px] font-bold tracking-wider uppercase bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
             {value ? t(value) : t("UNKNOWN")}
         </span>
     );
@@ -133,7 +141,7 @@ const CampaignSelector = ({ campaigns = [], selected, onChange }) => {
             <select
                 value={selected}
                 onChange={(e) => onChange?.(e.target.value)}
-                className="w-full h-8 pl-2.5 pr-8 rounded-lg text-[11px] font-bold bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-850 text-slate-800 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-950 hover:border-slate-300 dark:hover:border-slate-750 focus:outline-none focus:ring-2 focus:ring-[#2374F2]/30 shadow-sm transition-all duration-200 cursor-pointer appearance-none"
+                className="w-full h-8 pl-2.5 pr-8 rounded-lg text-[11px] font-bold bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-950 hover:border-slate-300 dark:hover:border-slate-700 focus:outline-none focus:ring-2 focus:ring-[#2374F2]/30 shadow-sm transition-all duration-200 cursor-pointer appearance-none"
             >
                 <option value="ALL">{t("All Campaigns")} ({campaigns.length})</option>
                 {campaigns.map((c) => (
@@ -152,7 +160,7 @@ const CampaignSelector = ({ campaigns = [], selected, onChange }) => {
 };
 
 // ─── Campaign Column Cell ─────────────────────────────────────────────────────
-const CampaignCell = ({ campaigns = [], selectedCampaignId, onSelect, onStatusClick, targeting }) => {
+const CampaignCell = ({ campaigns = [], selectedCampaignId, onSelect, onStatusClick, targeting, fromDate, toDate }) => {
     const { t } = useTranslation();
     const selected = selectedCampaignId === "ALL"
         ? null
@@ -172,6 +180,8 @@ const CampaignCell = ({ campaigns = [], selectedCampaignId, onSelect, onStatusCl
                         row={selected}
                         name={selected.campaignName}
                         campaignId={selected.campaignId}
+                        fromDate={fromDate}
+                        toDate={toDate}
                     />
                     <div className="flex flex-wrap items-center justify-between" style={{ gap: 4 }}>
                         <div className="flex items-center" style={{ gap: 4 }}>
@@ -257,6 +267,8 @@ const CheckboxCellRenderer = (cellParams) => {
 // ─── Keyword Analysis Grid ────────────────────────────────────────────────────
 export const KeywordAnalysisGrid = ({
     rowData,
+    fromDate,
+    toDate,
     totalRecords,
     loading,
     currentPage,
@@ -322,9 +334,9 @@ export const KeywordAnalysisGrid = ({
     };
 
     const checkOrderColumns = useCallback((title) => ({
-        width: visibleColumns?.find(col => col?.title === title)?.width ?? 200,
-        hide: Boolean(visibleColumns?.length && !visibleColumns?.find(col => col?.title === title)),
-        order: visibleColumns?.find(col => col?.title === title)?.order,
+        width: visibleColumns?.find(col => col?.title === title || (title === "Purchases" && col?.title === "Orders"))?.width ?? 200,
+        hide: Boolean(visibleColumns?.length && !visibleColumns?.find(col => col?.title === title || (title === "Purchases" && col?.title === "Orders"))),
+        order: visibleColumns?.find(col => col?.title === title || (title === "Purchases" && col?.title === "Orders"))?.order,
     }), [visibleColumns]);
 
     const columns = useMemo(() => [
@@ -366,7 +378,7 @@ export const KeywordAnalysisGrid = ({
                             fontSize: 12, fontWeight: 700, color: "var(--text-primary, #1E293B)",
                             whiteSpace: "normal", wordBreak: "break-word", lineHeight: 1.4,
                         }}>
-                            {row.targeting}
+                            {row.targeting || row.keywordText || row.searchTerm || row.word || "Search Term"}
                         </span>
                         <div className="flex flex-wrap" style={{ gap: 4 }}>
                             {exactCount > 0 && <MatchTypeBadge value="EXACT" />}
@@ -401,6 +413,8 @@ export const KeywordAnalysisGrid = ({
                         onSelect={(val) => handleCampaignSelect(row.targeting, val)}
                         onStatusClick={onStatusClick}
                         targeting={row.targeting}
+                        fromDate={fromDate}
+                        toDate={toDate}
                     />
                 );
             },
@@ -476,13 +490,13 @@ export const KeywordAnalysisGrid = ({
 
         // 7. Orders
         {
-            headerName: t("Orders"),
+            headerName: t("Purchases"),
             field: "orders",
-            title: "Orders",
+            title: "Purchases",
             width: 100,
-            ...(checkOrderColumns("Orders")),
+            ...(checkOrderColumns("Purchases")),
             headerComponent: CustomHeader,
-            headerComponentParams: { tooltipText: t("Total orders attributed to this keyword.") },
+            headerComponentParams: { tooltipText: t("Total purchases attributed to this keyword.") },
             cellRenderer: (params) => {
                 const row = params.data;
                 if (!row) return null;
@@ -588,7 +602,7 @@ export const KeywordAnalysisGrid = ({
             },
         },
 
-    ], [t, selectedCampaigns, onStatusClick, checkOrderColumns]);
+    ], [t, selectedCampaigns, onStatusClick, checkOrderColumns, fromDate, toDate]);
 
     return (
         <div className="glass-grid-container overflow-hidden">

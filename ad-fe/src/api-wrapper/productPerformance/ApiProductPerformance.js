@@ -19,3 +19,13 @@ export const ApiGetProductTrend = (data) => {
     .then((res) => res.data)
     .catch((res) => res.data);
 };
+
+export const ApiSyncVendorSales = (data) => {
+  return axios
+    .post(`${api}sync-vendor-sales`, data, {
+      headers: { ...getHeaders(), "x-skip-loader": true },
+      skipLoader: true,
+    })
+    .then((res) => res.data)
+    .catch((res) => res.data);
+};

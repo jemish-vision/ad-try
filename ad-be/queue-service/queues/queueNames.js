@@ -2,6 +2,9 @@ const QUEUES = Object.freeze({
   RULES: "rules-queue",
   HOURLY_SYNC: "hourly-sync-queue",
   SP_API: "sp-api-queue",
+  ASIN_SNAPSHOT: "asin-snapshot-queue",
+  OUT_OF_STOCK_ADS: "out-of-stock-ads-queue",
+  FC_INVENTORY_LEDGER: "fc-inventory-ledger-queue",
 });
 
 const RULE_TASKS = Object.freeze({
@@ -26,6 +29,7 @@ const SYNC_TASKS = Object.freeze({
   WEEKLY_REPORT: "weekly-report",
   REPORT_BATCH_WRITER: "report-batch-writer",
   HOURLY_DATA_CONSOLIDATION: "hourly-data-consolidation",
+  AD_BLACKOUT_MONITOR: "ad-blackout-monitor",
 });
 
 const SP_API_TASKS = Object.freeze({
@@ -37,7 +41,9 @@ const SP_API_TASKS = Object.freeze({
   INVENTORY_FORECAST_ALERTS: "inventory-forecast-alerts",
   BRAND_ANALYTICS_REPORT: "brand-analytics-report",
   COMPETITOR_ANALYSIS: "competitor-analysis",
+  VENDOR_COMPETITOR_ANALYSIS: "vendor-competitor-analysis",
   APLUS_CONTENT_SYNC: "aplus-content-sync",
+  APLUS_BATCH_POLL: "aplus-batch-poll",
   ACCOUNT_DATA_CLEANUP: "account-data-cleanup",
   REPORT_FILE_CLEANUP: "report-file-cleanup",
   TRANSACTIONS_RECONCILIATION: "transactions-reconciliation",
@@ -53,6 +59,18 @@ const SP_API_TASKS = Object.freeze({
   PRODUCTS_LISTING: "products-listing",
   PRODUCTS_META_LISTING: "products-meta-listing",
   SYNC_PAST_DATA: "sync-past-data",
+  ASIN_SNAPSHOT: "asin-snapshot",
+  OUT_OF_STOCK_ADS: "out-of-stock-ads",
+  FC_INVENTORY_LEDGER: "fc-inventory-ledger",
+  FC_STORAGE_FEE: "fc-storage-fee",
+  AI_CREDIT_MAINTENANCE: "ai-credit-maintenance",
+  AI_USAGE_LOG_RETENTION: "ai-usage-log-retention",
+  VENDOR_CATALOG_SYNC: "vendor-catalog-sync",
+  VENDOR_ORDER_SYNC: "vendor-order-sync",
+  VENDOR_SALES_SYNC: "vendor-sales-sync",
+  VENDOR_REMITTANCE_SYNC: "vendor-remittance-sync",
+  SYNC_VENDOR_INVENTORY: "sync-vendor-inventory",
+  SYNC_VENDOR_COUPONS: "sync-vendor-coupons",
 });
 
 module.exports = {

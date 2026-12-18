@@ -64,6 +64,7 @@ const placementRulesSchema = new mongoose.Schema(
     ruleType: { type: String, trim: true, default: null },
     startDate: { type: String, trim: true, default: null },
     endDate: { type: String, trim: true, default: null },
+    autoRevertOnEnd: { type: Boolean, default: false },
     allowMultiTimeChanges: { type: Boolean, trim: true, default: true },
 
     pausedBy: { type: String, trim: true },

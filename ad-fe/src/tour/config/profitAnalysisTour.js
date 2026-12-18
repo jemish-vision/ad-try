@@ -13,6 +13,7 @@ export const profitAnalysisTourConfig = {
             icon: Funnel,
             title: "Global Filters",
             content: "Filter and slice your profit data by SKU, product category, and custom date range.",
+            vendorContent: "Filter and slice your profit data by ASIN, product category, and custom date range.",
             blockTargetInteraction: true
         },
         {
@@ -48,6 +49,7 @@ export const profitAnalysisTourConfig = {
             icon: TrendUp,
             title: "Sales Summary",
             content: "Review total sales revenue, order volumes, and average order values.",
+            vendorContent: "Review total Vendor sales revenue, gross vs. returned units, and net unit volumes.",
             blockTargetInteraction: true
         },
         {
@@ -69,6 +71,7 @@ export const profitAnalysisTourConfig = {
             icon: Tag,
             title: "Analysis Views",
             content: "Toggle between monthly aggregate breakdowns and detailed SKU-level product profitability.",
+            vendorContent: "Toggle between monthly aggregate breakdowns and detailed ASIN-level product profitability.",
             blockTargetInteraction: true
         },
         {
@@ -76,6 +79,7 @@ export const profitAnalysisTourConfig = {
             icon: Table,
             title: "Profit & Loss Ledger",
             content: "Deep dive into itemized revenue, Amazon fees, COGS, shipping costs, and margins.",
+            vendorContent: "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins.",
             blockTargetInteraction: true
         }
     ]

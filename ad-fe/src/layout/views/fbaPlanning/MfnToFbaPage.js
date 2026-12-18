@@ -64,7 +64,7 @@ const MfnToFbaPage = () => {
         const p = parsed?.profile?.profileId || parsed?.profileId;
         if (p && !isNaN(Number(p)) && Number(p) > 0) return Number(p);
       }
-    } catch (e) {}
+    } catch (e) { }
     return null;
   }, [profileId, selectedConfig, profileData, storeDara]);
 
@@ -101,7 +101,7 @@ const MfnToFbaPage = () => {
           parsed?._id;
         if (c) return String(c).trim();
       }
-    } catch (e) {}
+    } catch (e) { }
     return null;
   }, [selectedConfig, storeDara, profileData]);
 
@@ -117,7 +117,7 @@ const MfnToFbaPage = () => {
         profileShow={true}
       />
 
-      <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 space-y-6 pt-4 pb-6">
+      <div className="mx-auto space-y-6">
         {isSpLoaded && !isSpConnected ? (
           <div className="w-full h-full flex flex-col items-center justify-center p-8">
             <SpAccountNotConnected

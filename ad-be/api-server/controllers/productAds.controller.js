@@ -1,10 +1,9 @@
+const { runHistoricalAdsReportPhase } = require("../services/historicalAdsReportPhase.service");
 
 const moment = require("moment-timezone");
 const { retryWithBackoff } = require("../helper/retryHelper");
 
 const fs = require("fs");
-const zlib = require("node:zlib");
-const path = require("path");
 const axios = require("axios");
 const mongoose = require("mongoose");
 const { ObjectId } = mongoose.Types;
@@ -20,20 +19,25 @@ const campaignsSchema = require("../models/campaign.model");
 const adGroupsSchema = require("../models/adGroups.model");
 const reportsSchema = require("../models/report.model");
 const cronJobHistorySchema = require("../models/cronJobHistory.model");
+const { reportRequestFailureReason, syncNotCompletedReason } = require("../helpers/cronHistoryError.helper");
+const { linkReportHistory, finalizeReportHistory } = require("../services/reportHistoryCompletion.service");
 const cronJobSchema = require("../models/cronJob.model");
 const productSchema = require("../models/product.model");
 const adNotificationSchema = require("../models/adNotification.model");
 
 const sbProductSchema = require("../models/sbProduct.model");
+const sbProductAdsSchema = require("../models/sbProductAds.model");
 
 const sdProductAdsSchema = require("../models/sdProductAds.model");
 const sdProductSchema = require("../models/sdProduct.model");
+const marketPlaceConfigSchema = require("../models/marketPlaceConfig.model");
+const productListingSchema = require("../models/productListing.model");
 
 const {
   getAccessToken,
+  getSPAccessToken,
   getProfile,
   buildFieldFilter,
-  unzipReport,
   calcMetrics,
   parseStrictMetric,
   getActivePlanProfiles,
@@ -41,7 +45,8 @@ const {
   downloadFile,
   getAllowedSyncProfiles
 } = require("../helper/common");
-const { stageReportFileInRedis } = require("../services/reportFileStager.service");
+const { stageDownloadedAdsReport } = require("../services/adsReportImport.service");
+const { withDownloadedReportFile } = require("../helper/reportFile.helper");
 const { processStagedReportBatches } = require("../services/reportBatchWriter.service");
 
 const { sendNotificationToUser } = require("../helper/sendNotification");
@@ -52,6 +57,215 @@ const { cron_logs } = require("../../winston/cronAutomation/logger");
 
 const amazonAxios = require("../helper/amazonAxios");
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
+const sellerConfigSchema = require("../models/sellerConfig.model");
+const catalogRankLimit = pLimit(2);
+const notFoundSalesRankAsins = new Set();
+
+function extractSalesRankFields(salesRanks, marketplaceId) {
+  if (!Array.isArray(salesRanks) || !salesRanks.length) return null;
+  const rankSet =
+    (marketplaceId && salesRanks.find((s) => s.marketplaceId === marketplaceId)) ||
+    salesRanks[0];
+  if (!rankSet) return null;
+  const classificationList = Array.isArray(rankSet.classificationRanks)
+    ? rankSet.classificationRanks.map((c) => ({
+        classificationId: c.classificationId ?? null,
+        title: c.title ?? null,
+        link: c.link ?? null,
+        rank: c.rank ?? null,
+      }))
+    : [];
+  const displayGroupList = Array.isArray(rankSet.displayGroupRanks)
+    ? rankSet.displayGroupRanks.map((d) => ({
+        websiteDisplayGroup: d.websiteDisplayGroup ?? null,
+        title: d.title ?? null,
+        link: d.link ?? null,
+        rank: d.rank ?? null,
+      }))
+    : [];
+  const classification = classificationList[0] || null;
+  const displayGroup = displayGroupList[0] || null;
+  return {
+    classificationRank: classification?.rank ?? null,
+    classificationTitle: classification?.title ?? null,
+    classificationLink: classification?.link ?? null,
+    displayGroupRank: displayGroup?.rank ?? null,
+    displayGroupTitle: displayGroup?.title ?? null,
+    displayGroupLink: displayGroup?.link ?? null,
+    classificationRanks: classificationList,
+    displayGroupRanksList: displayGroupList,
+  };
+}
+
+async function resolveSPAccessTokenForCatalog(configId, profileId) {
+  const directExists = await sellerConfigSchema
+    .findOne({
+      configId,
+      profileId,
+      isActive: true,
+      spRefreshToken: { $exists: true, $nin: [null, ""] },
+    })
+    .select("configId profileId")
+    .lean();
+
+  if (directExists) {
+    try {
+      const checkConfigSP = await getSPAccessToken(configId, profileId);
+      if (checkConfigSP?.spAccessToken) return checkConfigSP;
+    } catch (_) {}
+  }
+
+  // Fallback for Vendor profiles or profiles without their own sellerConfig row:
+  // Catalog Items API salesRanks is public per ASIN + marketplaceId, so use any active sellerConfig with a refresh token.
+  const fallbackConfigs = await sellerConfigSchema
+    .find({
+      isActive: true,
+      spRefreshToken: { $exists: true, $nin: [null, ""] },
+      configId: { $ne: null },
+      profileId: { $ne: null },
+    })
+    .select("configId profileId")
+    .limit(5)
+    .lean();
+
+  for (const fb of fallbackConfigs) {
+    try {
+      const checkConfigSP = await getSPAccessToken(fb.configId, fb.profileId);
+      if (checkConfigSP?.spAccessToken) return checkConfigSP;
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function fetchSalesRanksForAsins({ configId, profileId, asins }) {
+  const rankMap = new Map();
+  try {
+    const profile = await getProfile(configId, profileId);
+    if (!profile) return rankMap;
+
+    const marketPlaceSettings = await marketPlaceConfigSchema
+      .findOne(
+        profile.marketplaceStringId
+          ? { marketPlaceId: profile.marketplaceStringId }
+          : { countryCode: profile.countryCode }
+      )
+      .lean();
+    if (!marketPlaceSettings?.endPoint || !marketPlaceSettings?.marketPlaceId) {
+      return rankMap;
+    }
+
+    const uniqueAsins = [
+      ...new Set(
+        (asins || [])
+          .map((a) => (a ? String(a).trim() : ""))
+          .filter((a) => a && !notFoundSalesRankAsins.has(`${marketPlaceSettings.marketPlaceId}:${a}`))
+      ),
+    ];
+    if (!uniqueAsins.length) return rankMap;
+
+    const checkConfigSP = await resolveSPAccessTokenForCatalog(configId, profileId);
+    if (!checkConfigSP?.spAccessToken) return rankMap;
+
+    const chunks = [];
+    for (let i = 0; i < uniqueAsins.length; i += 20) {
+      chunks.push(uniqueAsins.slice(i, i + 20));
+    }
+
+    await Promise.all(
+      chunks.map((chunk) =>
+        catalogRankLimit(async () => {
+          try {
+            if (chunk.length === 1) {
+              const asin = chunk[0];
+              const url = `${marketPlaceSettings.endPoint}/catalog/2022-04-01/items/${encodeURIComponent(
+                asin
+              )}?marketplaceIds=${marketPlaceSettings.marketPlaceId}&includedData=salesRanks`;
+              const response = await amazonAxios({
+                method: "GET",
+                url,
+                timeout: 15000,
+                headers: {
+                  "x-amz-access-token": checkConfigSP.spAccessToken,
+                  "Content-Type": "application/json",
+                },
+                meta: {
+                  configId: checkConfigSP.configId || configId,
+                  tokenKey: "spAccessToken",
+                  sp: true,
+                  profileId: checkConfigSP.profileId || profileId,
+                },
+              });
+              if (response?.status === 200 && response?.data?.salesRanks) {
+                const extracted = extractSalesRankFields(
+                  response.data.salesRanks,
+                  marketPlaceSettings.marketPlaceId
+                );
+                if (extracted) {
+                  rankMap.set(asin, extracted);
+                }
+              }
+              return;
+            }
+
+            const identifiers = chunk.map((a) => encodeURIComponent(a)).join(",");
+            const url = `${marketPlaceSettings.endPoint}/catalog/2022-04-01/items?identifiers=${identifiers}&identifiersType=ASIN&marketplaceIds=${marketPlaceSettings.marketPlaceId}&includedData=salesRanks&pageSize=20`;
+            const response = await amazonAxios({
+              method: "GET",
+              url,
+              timeout: 15000,
+              headers: {
+                "x-amz-access-token": checkConfigSP.spAccessToken,
+                "Content-Type": "application/json",
+              },
+              meta: {
+                configId: checkConfigSP.configId || configId,
+                tokenKey: "spAccessToken",
+                sp: true,
+                profileId: checkConfigSP.profileId || profileId,
+              },
+            });
+
+            const returnedAsins = new Set();
+            for (const item of response?.data?.items || []) {
+              if (!item?.asin) continue;
+              returnedAsins.add(item.asin);
+              if (item.salesRanks) {
+                const extracted = extractSalesRankFields(
+                  item.salesRanks,
+                  marketPlaceSettings.marketPlaceId
+                );
+                if (extracted) {
+                  rankMap.set(item.asin, extracted);
+                }
+              }
+            }
+            for (const asin of chunk) {
+              if (!returnedAsins.has(asin)) {
+                notFoundSalesRankAsins.add(`${marketPlaceSettings.marketPlaceId}:${asin}`);
+              }
+            }
+          } catch (err) {
+            if (err?.response?.status === 404 && chunk.length === 1) {
+              notFoundSalesRankAsins.add(`${marketPlaceSettings.marketPlaceId}:${chunk[0]}`);
+            } else {
+              write_logs({
+                message: `[fetchSalesRanksForAsins] profile ${profileId}: ${err?.message || err}`,
+                log_type: "warn",
+              });
+            }
+          }
+        })
+      )
+    );
+  } catch (err) {
+    write_logs({
+      message: `[fetchSalesRanksForAsins Error] profile ${profileId}: ${err?.message || err}`,
+      log_type: "warn",
+    });
+  }
+  return rankMap;
+}
+exports.fetchSalesRanksForAsins = fetchSalesRanksForAsins;
 
 exports.listProductAdsFromAmazon = async (req, res) => {
   try {
@@ -139,7 +353,7 @@ exports.cronListProductAdsFromAmazon = async (pastSyncObj) => {
       if (cronjobid) {
         await cronJobHistorySchema.findByIdAndUpdate(
           cronjobid,
-          { status: "FAILED" },
+          { status: "FAILED", error: syncNotCompletedReason("CAMPAIGNS", "ads") },
           { new: true }
         );
       }
@@ -262,6 +476,7 @@ async function processSPProductAds({
 
   let nextToken = null;
   let page = 1;
+  const asinRankCache = new Map();
 
   do {
     let productAds = [];
@@ -283,9 +498,28 @@ async function processSPProductAds({
 
     if (!productAds.length) continue;
 
+    const uncachedAsins = [
+      ...new Set(
+        productAds
+          .map((item) => item.asins)
+          .filter((a) => a && !asinRankCache.has(a))
+      ),
+    ];
+    if (uncachedAsins.length) {
+      const fetchedRanks = await fetchSalesRanksForAsins({
+        configId: profile.configId,
+        profileId: profile.profileId,
+        asins: uncachedAsins,
+      });
+      for (const asin of uncachedAsins) {
+        asinRankCache.set(asin, fetchedRanks.get(asin) || null);
+      }
+    }
+
     const bulkOps = [];
 
     productAds.map((item) => {
+      const rankInfo = (item.asins && asinRankCache.get(item.asins)) || {};
       dates.map((reportDate) => {
         bulkOps.push({
           updateOne: {
@@ -298,6 +532,7 @@ async function processSPProductAds({
             update: {
               $set: {
                 ...item,
+                ...rankInfo,
                 reportDate,
                 campaignName: campaignMap[item.campaignId] || null,
               },
@@ -352,6 +587,7 @@ async function processSDProductAds({
   }
 
   let page = 0;
+  const asinRankCache = new Map();
 
   do {
     let productAds = [];
@@ -369,9 +605,28 @@ async function processSDProductAds({
 
     if (!productAds.length) break;
 
+    const uncachedAsins = [
+      ...new Set(
+        productAds
+          .map((item) => item.asins)
+          .filter((a) => a && !asinRankCache.has(a))
+      ),
+    ];
+    if (uncachedAsins.length) {
+      const fetchedRanks = await fetchSalesRanksForAsins({
+        configId: profile.configId,
+        profileId: profile.profileId,
+        asins: uncachedAsins,
+      });
+      for (const asin of uncachedAsins) {
+        asinRankCache.set(asin, fetchedRanks.get(asin) || null);
+      }
+    }
+
     const bulkOps = [];
 
     productAds.map((item) => {
+      const rankInfo = (item.asins && asinRankCache.get(item.asins)) || {};
       dates.map((reportDate) => {
         bulkOps.push({
           updateOne: {
@@ -384,6 +639,7 @@ async function processSDProductAds({
             update: {
               $set: {
                 ...item,
+                ...rankInfo,
                 reportDate,
                 campaignName: campaignMap[item.campaignId] || null,
               },
@@ -431,7 +687,7 @@ async function fetchSPProductAdsPage({
         "Content-Type": "application/vnd.spProductAd.v3+json",
       },
       data: bodyData,
-      meta: { configId: configId, tokenKey: "adsAccessToken" }
+      meta: { configId: configId, tokenKey: "adsAccessToken", profileId: profileId }
     }));
 
     if (response.status !== 200) return { productAds: [], nextToken: null };
@@ -478,7 +734,7 @@ async function fetchSDProductAdsPage({
         Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
         "Content-Type": "application/json",
       },
-      meta: { configId: configId, tokenKey: "adsAccessToken" }
+      meta: { configId: configId, tokenKey: "adsAccessToken", profileId: profileId }
     }));
 
     if (response.status !== 200) return { productAds: [] };
@@ -655,7 +911,7 @@ async function getSpProductAds(
         Accept: "application/vnd.spProductAd.v3+json",
         "Content-Type": "application/vnd.spProductAd.v3+json",
       },
-      meta: { configId: configId, tokenKey: "adsAccessToken" }
+      meta: { configId: configId, tokenKey: "adsAccessToken", profileId: profileId }
     };
     const productAds = [];
     let nextToken = "";
@@ -751,6 +1007,17 @@ exports.generateReport = async (req, res) => {
 
 // Generate Report
 exports.cronGenerateAdProductReport = async (generateWeeklyReport = false, generateBiWeeklyReport = false, pastSyncObj = null) => {
+  const historicalScope = pastSyncObj || (typeof generateBiWeeklyReport === "object" ? generateBiWeeklyReport : null);
+  if (historicalScope?.reportPhase) {
+    return runHistoricalAdsReportPhase(historicalScope, {
+      group: "CAMPAIGNS", reportName: "PRODUCT_ADS", getAllowedSyncProfiles, getAccessToken,
+      types: [
+        { reportTypeId: "spAdvertisedProduct", entity: "productAd", run: (profile, credentials, phase) => spGenerateReport(profile.profileId, profile.timezone, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, false, false, phase) },
+        { reportTypeId: "sdAdvertisedProduct", entity: "sdProductAd", run: (profile, credentials, phase) => sdGenerateReport(profile.profileId, profile.timezone, historicalScope.startDate, historicalScope.endDate, credentials, profile.configId, false, phase) }
+      ],
+    });
+  }
+
   try {
     if (typeof generateBiWeeklyReport === "object" && generateBiWeeklyReport !== null) {
       pastSyncObj = generateBiWeeklyReport;
@@ -760,7 +1027,7 @@ exports.cronGenerateAdProductReport = async (generateWeeklyReport = false, gener
     const { profileId, configId, cronjobid, recurring = true } = pastSyncObj ?? {};
     const cronName = generateBiWeeklyReport
       ? "BiWeekly Report"
-      : generateWeeklyReport || pastSyncObj != null
+      : generateWeeklyReport || pastSyncObj?.isWeekly
       ? "Weekly Report"
       : "Product Ads Report";
 
@@ -774,7 +1041,7 @@ exports.cronGenerateAdProductReport = async (generateWeeklyReport = false, gener
       if (cronjobid) {
         await cronJobHistorySchema.findByIdAndUpdate(
           cronjobid,
-          { status: "FAILED" },
+          { status: "FAILED", error: syncNotCompletedReason("CAMPAIGNS", "ads") },
           { new: true }
         );
       }
@@ -814,23 +1081,29 @@ exports.cronGenerateAdProductReport = async (generateWeeklyReport = false, gener
             if (pastSyncObj.endDate) endDate = pastSyncObj.endDate;
           }
 
-          let getCronData;
-          if (recurring) {
-            getCronData = await cronJobHistorySchema.findOneAndUpdate(
-              {
-                configId: profile.configId,
-                profileId: profile.profileId,
-                cronName: cronName,
-                historyDate: currentDate,
-              },
-              {
-                $set: {
-                  status: "PENDING",
+          let getCronData = null;
+              if (recurring) {
+                try {
+                  getCronData = new cronJobHistorySchema({
+                    configId: profile.configId,
+                    profileId: profile.profileId,
+                    cronName: cronName,
+                    historyDate: currentDate,
+                    status: "PENDING",
+                    details: {
+                      startedAt: new Date().toISOString(),
+                      startDate,
+                      endDate,
+                    },
+                  });
+                  await getCronData.save();
+                } catch (saveErr) {
+                  cron_logs({
+                    message: `[${cronName}] Failed to create cron history for profile ${profile.profileId}: ${saveErr.message}`,
+                    log_type: "warn",
+                  });
                 }
-              },
-              { new: true, upsert: true }
-            ).lean();
-          }
+              }
 
           const reportSpResponse = await spGenerateReport(
             profile.profileId,
@@ -862,12 +1135,21 @@ exports.cronGenerateAdProductReport = async (generateWeeklyReport = false, gener
             log_type: "info"
           });
 
+          await linkReportHistory({
+            historyId: getCronData?._id || cronjobid,
+            configId: profile.configId,
+            profileId: profile.profileId,
+            reportName: "PRODUCT_ADS",
+            startDate,
+            endDate,
+          });
+
           // Update cron history based on report response
           if (reportSpResponse === "ERROR" || reportSdResponse === "ERROR") {
             if (recurring && getCronData?._id) {
               await cronJobHistorySchema.findByIdAndUpdate(
                 getCronData._id,
-                { status: "FAILED" },
+                { status: "FAILED", error: reportRequestFailureReason({ SP: reportSpResponse, SD: reportSdResponse }) },
                 { new: true }
               );
             }
@@ -998,23 +1280,16 @@ exports.manualGenerateReport = async (req, res) => {
     const endDate = moment().tz(profile.timezone).format("YYYY-MM-DD");
     const checkConfigAds = await getAccessToken(profile.configId);
     if (checkConfigAds && checkConfigAds.adsAccessToken) {
-      const getCronData = await cronJobHistorySchema.findOne({
+      const createCronHistory = new cronJobHistorySchema({
         configId: profile.configId,
         profileId: profile.profileId,
         cronName: "ProductAds Report",
         status: "PENDING",
         historyDate: startDate,
-      }).lean();
-      if (!getCronData) {
-        const createCronHistory = new cronJobHistorySchema({
-          configId: profile.configId,
-          profileId: profile.profileId,
-          cronName: "ProductAds Report",
-          status: "PENDING",
-          historyDate: startDate,
-        });
-        await createCronHistory.save();
-      }
+        details: { mode: "manual", triggeredAt: new Date() },
+      });
+      await createCronHistory.save();
+      const cronHistoryId = createCronHistory._id;
       let responseSPStatus = "PENDING";
       let responseSDStatus = "IN_PROGRESS";
       while (responseSPStatus != "COMPLETED" || responseSDStatus != "SUCCESS") {
@@ -1036,16 +1311,9 @@ exports.manualGenerateReport = async (req, res) => {
           }
         }
       }
-      const getUpdateCronData = await cronJobHistorySchema.findOne({
-        configId: configId,
-        profileId: profileId,
-        cronName: "ProductAds Report",
-        status: "PENDING",
-        historyDate: startDate,
-      }).lean();
-      if (getUpdateCronData) {
+      if (cronHistoryId) {
         await cronJobHistorySchema.findByIdAndUpdate(
-          { _id: getUpdateCronData._id },
+          { _id: cronHistoryId },
           {
             status: "COMPLETED",
           },
@@ -1073,12 +1341,20 @@ async function spGenerateReport(
   checkConfigAds,
   configId,
   recurring = false,
-  forceRefresh = false
+  forceRefresh = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
   const getAccount = await getProfile(configId, profileId);
 
   let existing;
-  if (!recurring && !forceRefresh) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring && !forceRefresh) {
     existing = await reportsSchema.findOne({
       startDate,
       endDate,
@@ -1089,6 +1365,17 @@ async function spGenerateReport(
     }).lean();
 
     if (existing && existing.status == "COMPLETED") return "COMPLETED";
+    if (existing && existing.status == "STAGED") {
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      const lastActivity = new Date(existing.updatedAt || existing.createdAt);
+      if (lastActivity < twoHoursAgo) {
+        await reportsSchema.updateOne({ _id: existing._id }, { $set: { status: historicalPhase ? "PENDING" : "FAILED" } });
+        existing = null;
+      } else {
+        processStagedReportBatches(["productAd"]).catch(() => {});
+        return "STAGED";
+      }
+    }
   } else if (!forceRefresh) {
     // 1️⃣ Check recent pending report (created within last 24 hours)
     const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -1102,6 +1389,10 @@ async function spGenerateReport(
     }).sort({ createdAt: -1 }).lean();
   }
 
+  if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+
   if (!existing) {
     let createResp;
     try {
@@ -1109,7 +1400,7 @@ async function spGenerateReport(
       const purchasesCol = isVendor ? "purchases14d" : "purchases7d";
       const salesCol = isVendor ? "sales14d" : "sales7d";
 
-      createResp = await retryWithBackoff(() => amazonAxios({
+      createResp = await phaseRetry(() => amazonAxios({
         method: "POST",
         url: `${getAccount.amazonUrl}/reporting/reports`,
         headers: {
@@ -1156,15 +1447,17 @@ async function spGenerateReport(
       return "ERROR";
     }
 
+    if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
+
     await reportsSchema.create({
       profileId,
       configId,
       reportId: createResp?.data?.reportId,
-      startDate: createResp?.data?.startDate,
-      endDate: createResp?.data?.endDate,
+      startDate: historicalPhase ? startDate : createResp?.data?.startDate,
+      endDate: historicalPhase ? endDate : createResp?.data?.endDate,
       status: createResp?.data?.status,
       adProduct: createResp?.data?.configuration?.adProduct,
-      reportTypeId: createResp?.data?.configuration?.reportTypeId,
+      reportTypeId: historicalPhase ? "spAdvertisedProduct" : createResp?.data?.configuration?.reportTypeId,
       reportName: "PRODUCT_ADS",
     });
 
@@ -1172,7 +1465,7 @@ async function spGenerateReport(
   }
 
   // 2️⃣ Poll status
-  const statusResp = await retryWithBackoff(() => amazonAxios({
+  const statusResp = await phaseRetry(() => amazonAxios({
     method: "GET",
     url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
     headers: {
@@ -1180,27 +1473,23 @@ async function spGenerateReport(
       "Amazon-Advertising-API-Scope": profileId,
       Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
     },
-    meta: { configId: configId, tokenKey: "adsAccessToken" }
+    meta: { configId: configId, tokenKey: "adsAccessToken", profileId: profileId }
   }));
+
+  if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
 
   if (statusResp.data.status !== "COMPLETED") {
     return statusResp.data.status;
   }
 
-  // 3️⃣ Download file
-  const zipPath = path.resolve(__dirname, "../../uploads/productAds/sp-report", `${existing.reportId}.gz.json`);
-  const extractionPath = zipPath.replace(".gz.json", ".json");
-
-  await downloadFile(statusResp.data.url, zipPath);
-  await unzipReport(zipPath, extractionPath);
-
-  // 4️⃣ Stage report into Redis Streams for durable scheduled bulk writing
-  const importRunId = `run_productad_${existing.reportId}_${Date.now()}`;
   try {
-    await stageReportFileInRedis({
-      importRunId,
+    const status = await stageDownloadedAdsReport({
+      report: existing,
+      url: statusResp.data.url,
       entity: "productAd",
-      filePath: extractionPath,
+      runPrefix: "run_productad",
+      downloadFile,
+      retryOnFailure: Boolean(historicalPhase),
       meta: {
         profileId,
         configId,
@@ -1212,29 +1501,20 @@ async function spGenerateReport(
         reportCreatedAt: existing.createdAt || statusResp.data?.createdAt || new Date().toISOString(),
       },
     });
+    if (status !== "STAGED") return status;
 
-    await reportsSchema.updateOne(
-      { _id: existing._id },
-      { $set: { status: "STAGED", importRunId } }
-    );
-
-    // Trigger an immediate processing pass of staged batches
     processStagedReportBatches(["productAd"]).catch((err) => {
       cron_logs({
         message: `[Product Ads Report SP] Background batch writer invocation error: ${err.message}`,
         log_type: "error",
       });
     });
-  } catch (parseErr) {
+  } catch (error) {
     cron_logs({
-      message: `[Product Ads Report SP] Staging failed for report ${existing.reportId}: ${parseErr.message}`,
+      message: `[Product Ads Report SP] Staging failed for report ${existing.reportId}: ${error.message}`,
       log_type: "error",
     });
-    await reportsSchema.updateOne(
-      { _id: existing._id },
-      { $set: { status: "FAILED" } }
-    );
-    throw parseErr;
+    throw error;
   }
 
   // ♻️ RECURRING POLL — SAFE RECURSION
@@ -1258,7 +1538,7 @@ async function spGenerateReport(
     }
   }
 
-  return "COMPLETED";
+  return "STAGED";
 }
 
 async function sdGenerateReport(
@@ -1268,12 +1548,20 @@ async function sdGenerateReport(
   endDate,
   checkConfigAds,
   configId,
-  recurring = false
+  recurring = false,
+  historicalPhase = null
 ) {
+  const phaseRetry = task => historicalPhase ? task() : retryWithBackoff(task);
+  if (historicalPhase?.phase === "poll" && !historicalPhase.report) return "ERROR";
+
   const getAccount = await getProfile(configId, profileId);
 
   let existing;
-  if (!recurring) {
+  if (historicalPhase?.phase === "submit") {
+    existing = null;
+  } else if (historicalPhase?.report) {
+    existing = historicalPhase.report;
+  } else if (!recurring) {
     existing = await reportsSchema.findOne({
       startDate,
       endDate,
@@ -1297,10 +1585,14 @@ async function sdGenerateReport(
     }).sort({ createdAt: -1 }).lean();
   }
 
+  if (historicalPhase?.phase === "poll" && !existing) return "ERROR";
+  if (historicalPhase && existing?.status === "COMPLETED") return "COMPLETED";
+  if (historicalPhase && existing && ["STAGED", "IMPORTING", "VERIFYING", "WRITE_FAILED"].includes(existing.status)) return existing.status;
+
   if (!existing) {
     let createResp;
     try {
-      createResp = await retryWithBackoff(() => amazonAxios({
+      const submitPost = (reqStartDate) => phaseRetry(() => amazonAxios({
         method: "POST",
         url: `${getAccount.amazonUrl}/reporting/reports`,
         headers: {
@@ -1311,7 +1603,7 @@ async function sdGenerateReport(
         },
         data: {
           name: "",
-          startDate,
+          startDate: reqStartDate,
           endDate,
           configuration: {
             adProduct: "SPONSORED_DISPLAY",
@@ -1336,6 +1628,10 @@ async function sdGenerateReport(
         },
         meta: { configId, tokenKey: "adsAccessToken" },
       }));
+      createResp = historicalPhase?.postWithRetention
+        ? await historicalPhase.postWithRetention(submitPost, startDate, endDate)
+        : await submitPost(startDate);
+      if (createResp?.skippedRetention) return "SKIPPED_RETENTION";
     } catch (err) {
       cron_logs({
         message: `[Product Ads Report SD] Report creation failed for profile ${profileId}: ${err?.response?.data?.message || err.message}`,
@@ -1344,15 +1640,17 @@ async function sdGenerateReport(
       return "ERROR";
     }
 
+    if (historicalPhase && !createResp?.data?.reportId) return "ERROR";
+
     await reportsSchema.create({
       profileId,
       configId,
       reportId: createResp?.data?.reportId,
-      startDate: createResp?.data?.startDate,
-      endDate: createResp?.data?.endDate,
+      startDate: historicalPhase ? startDate : createResp?.data?.startDate,
+      endDate: historicalPhase ? endDate : createResp?.data?.endDate,
       status: createResp?.data?.status,
       adProduct: createResp?.data?.configuration?.adProduct,
-      reportTypeId: createResp?.data?.configuration?.reportTypeId,
+      reportTypeId: historicalPhase ? "sdAdvertisedProduct" : createResp?.data?.configuration?.reportTypeId,
       reportName: "PRODUCT_ADS",
     });
 
@@ -1360,7 +1658,7 @@ async function sdGenerateReport(
   }
 
   // 2️⃣ Poll status
-  const statusResp = await retryWithBackoff(() => amazonAxios({
+  const statusResp = await phaseRetry(() => amazonAxios({
     method: "GET",
     url: `${getAccount.amazonUrl}/reporting/reports/${existing.reportId}`,
     headers: {
@@ -1368,25 +1666,17 @@ async function sdGenerateReport(
       "Amazon-Advertising-API-Scope": profileId,
       Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
     },
-    meta: { configId: configId, tokenKey: "adsAccessToken" }
+    meta: { configId: configId, tokenKey: "adsAccessToken", profileId: profileId }
   }));
+
+  if (historicalPhase) historicalPhase.onProviderStatus?.(statusResp.data.status);
 
   if (statusResp.data.status !== "COMPLETED") {
     return statusResp.data.status;
   }
 
-  // 3️⃣ Download file
-  const zipPath = path.resolve(__dirname, "../../uploads/productAds/sd-report", `${existing.reportId}.gz.json`);
-  const extractionPath = zipPath.replace(".gz.json", ".json");
-
-  await downloadFile(statusResp.data.url, zipPath);
-  await unzipReport(zipPath, extractionPath);
-
-  // 4️⃣ Stream parse + write
-  await processReportFileStream(sdProductAdsSchema, extractionPath, {
-    profileId,
-    configId
-  });
+  await withDownloadedReportFile(statusResp.data.url, downloadFile,
+    filePath => processReportFileStream(sdProductAdsSchema, filePath, { profileId, configId }));
 
   await reportsSchema.updateOne(
     { _id: existing._id },
@@ -1821,7 +2111,7 @@ async function createSbProductCollection(req, res) {
     } = req.body;
     const escapedName = name.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const nameRegex = new RegExp("^" + escapedName + "$", "i");
-    const getAdGroup = await adGroupsSchema.findOne({ adGroupId }).lean();
+    const getAdGroup = await adGroupsSchema.findOne({ configId, profileId, adGroupId }).lean();
     if (!getAdGroup) {
       return res.status(203).send({
         message: "Adgroup not found!",
@@ -1948,7 +2238,7 @@ async function createSbVideo(req, res) {
     let { profileId, name, asins, state, adGroupId, videoAssetIds } = req.body;
     const escapedName = name.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const nameRegex = new RegExp("^" + escapedName + "$", "i");
-    const getAdGroup = await adGroupsSchema.findOne({ adGroupId }).lean();
+    const getAdGroup = await adGroupsSchema.findOne({ configId, profileId, adGroupId }).lean();
     if (!getAdGroup) {
       return res.status(203).send({
         message: "Adgroup not found!",
@@ -2571,6 +2861,7 @@ async function updateSdProductAds(req, res) {
 }
 
 exports.listProductAds = async (req, res) => {
+  if (req.user?.isMockUser) return require("../services/mockTestingData.service").listProductAds(req, res);
   const configId = req?.config?.configId;
   const adType = req.adType;
   const { adTypeProductAdsSchema } = req.models;
@@ -2606,11 +2897,37 @@ exports.listProductAds = async (req, res) => {
 
     const campaignReportDate = { $eq: moment().tz(profile.timezone).format("YYYY-MM-DD") };
 
+    // Multi-profile Vendor brand/vendorId isolation on Product Ads
+    let vendorAllowedAsins = null;
+    try {
+      const { resolveVendorInventoryContext } = require("./inventory.controller");
+      const vendorCtx = await resolveVendorInventoryContext(configId, profileId);
+      if (vendorCtx?.isVendor) {
+        if (Array.isArray(vendorCtx.allowedAsins) && vendorCtx.allowedAsins.length > 0) {
+          vendorAllowedAsins = vendorCtx.allowedAsins;
+        } else if (vendorCtx.vendorId) {
+          const inventoryModel = require("../models/inventory.model");
+          const vAsins = await inventoryModel.distinct("asin", {
+            profileId: Number(profileId),
+            accountType: "VENDOR",
+            vendorId: vendorCtx.vendorId,
+            asin: { $ne: null },
+          });
+          if (vAsins.length > 0) {
+            vendorAllowedAsins = vAsins;
+          }
+        }
+      }
+    } catch {
+      // Non-blocking fallback
+    }
+
     const filter = {
       configId,
       profileId: Number(profileId),
       reportDate,
       ...(type && { type }),
+      ...(vendorAllowedAsins ? { asins: { $in: vendorAllowedAsins } } : {}),
       ...(status && { status }),
       // ...(searchName && {
       //   $or: [
@@ -2647,7 +2964,15 @@ exports.listProductAds = async (req, res) => {
           cpc: { $avg: "$cpc" },
           latestCreatedAt: { $max: "$createdAt" },
           campaignName: { $first: "$campaignName" },
-          campaignStatus: { $first: "$status" }
+          campaignStatus: { $first: "$status" },
+          classificationRank: { $max: "$classificationRank" },
+          classificationTitle: { $first: "$classificationTitle" },
+          classificationLink: { $first: "$classificationLink" },
+          displayGroupRank: { $max: "$displayGroupRank" },
+          displayGroupTitle: { $first: "$displayGroupTitle" },
+          displayGroupLink: { $first: "$displayGroupLink" },
+          classificationRanks: { $first: "$classificationRanks" },
+          displayGroupRanksList: { $first: "$displayGroupRanksList" },
         }
       },
       ...(extraMatchStage ? [{ $match: extraMatchStage }] : []),
@@ -2684,6 +3009,14 @@ exports.listProductAds = async (req, res) => {
           clicks: { $sum: "$clicks" },
           orders: { $sum: "$orders" },
           cpc: { $avg: "$cpc" },
+          classificationRank: { $max: "$classificationRank" },
+          classificationTitle: { $first: "$classificationTitle" },
+          classificationLink: { $first: "$classificationLink" },
+          displayGroupRank: { $max: "$displayGroupRank" },
+          displayGroupTitle: { $first: "$displayGroupTitle" },
+          displayGroupLink: { $first: "$displayGroupLink" },
+          classificationRanks: { $first: "$classificationRanks" },
+          displayGroupRanksList: { $first: "$displayGroupRanksList" },
           campaigns: {
             $push: {
               campaignId: "$_id.campaignId",
@@ -2718,10 +3051,44 @@ exports.listProductAds = async (req, res) => {
           from: "productlistings",
           let: { asin: "$_id.asin", sku: "$_id.sku" },
           pipeline: [
-            { $match: { $expr: { $or: [{ $eq: ["$asin", "$$asin"] }, { $eq: ["$sku", "$$sku"] }] } } },
+            {
+              $match: {
+                $expr: {
+                  $or: [
+                    {
+                      $and: [
+                        { $ne: ["$$asin", null] },
+                        { $ne: ["$$asin", ""] },
+                        { $eq: ["$asin", "$$asin"] },
+                      ],
+                    },
+                    {
+                      $and: [
+                        { $ne: ["$$sku", null] },
+                        { $ne: ["$$sku", ""] },
+                        { $eq: ["$sku", "$$sku"] },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
             { $sort: { reportDate: -1 } },
             { $limit: 1 },
-            { $project: { title: "$itemName", imageUrl: "$imageURL" } }
+            {
+              $project: {
+                title: "$itemName",
+                imageUrl: "$imageURL",
+                classificationRank: 1,
+                classificationTitle: 1,
+                classificationLink: 1,
+                displayGroupRank: { $ifNull: ["$displayGroupRank", "$displayGroupRanks"] },
+                displayGroupTitle: 1,
+                displayGroupLink: 1,
+                classificationRanks: 1,
+                displayGroupRanksList: 1,
+              }
+            }
           ],
           as: "productData"
         }
@@ -2749,6 +3116,50 @@ exports.listProductAds = async (req, res) => {
           spend: { $round: ["$spend", 2] },
           campaigns: 1,
           productData: 1,
+          classificationRank: {
+            $cond: [
+              { $and: [{ $ne: ["$classificationRank", null] }, { $gt: ["$classificationRank", 0] }] },
+              "$classificationRank",
+              {
+                $cond: [
+                  { $and: [{ $ne: ["$productData.classificationRank", null] }, { $gt: ["$productData.classificationRank", 0] }] },
+                  "$productData.classificationRank",
+                  null
+                ]
+              }
+            ]
+          },
+          classificationTitle: { $ifNull: ["$classificationTitle", "$productData.classificationTitle"] },
+          classificationLink: { $ifNull: ["$classificationLink", "$productData.classificationLink"] },
+          displayGroupRank: {
+            $cond: [
+              { $and: [{ $ne: ["$displayGroupRank", null] }, { $gt: ["$displayGroupRank", 0] }] },
+              "$displayGroupRank",
+              {
+                $cond: [
+                  { $and: [{ $ne: ["$productData.displayGroupRank", null] }, { $gt: ["$productData.displayGroupRank", 0] }] },
+                  "$productData.displayGroupRank",
+                  null
+                ]
+              }
+            ]
+          },
+          displayGroupTitle: { $ifNull: ["$displayGroupTitle", "$productData.displayGroupTitle"] },
+          displayGroupLink: { $ifNull: ["$displayGroupLink", "$productData.displayGroupLink"] },
+          classificationRanks: {
+            $cond: [
+              { $gt: [{ $size: { $ifNull: ["$classificationRanks", []] } }, 0] },
+              "$classificationRanks",
+              { $ifNull: ["$productData.classificationRanks", []] }
+            ]
+          },
+          displayGroupRanksList: {
+            $cond: [
+              { $gt: [{ $size: { $ifNull: ["$displayGroupRanksList", []] } }, 0] },
+              "$displayGroupRanksList",
+              { $ifNull: ["$productData.displayGroupRanksList", []] }
+            ]
+          },
           cpc: "$totalCpc",
           ctr: "$totalCtr",
           conversionRate: "$totalConversionRate",
@@ -2775,6 +3186,74 @@ exports.listProductAds = async (req, res) => {
 
     const totalRecords = productAdsResult[0].metadata[0]?.total || 0;
     const getProductAds = productAdsResult[0].data;
+
+    // Live-enrich missing best seller ranks + links for current page items and persist to DB
+    if (getProductAds.length > 0 && Number(perPage) <= 100) {
+      const missingAsins = [
+        ...new Set(
+          getProductAds
+            .filter(
+              (row) =>
+                row?.asins &&
+                ((!row.classificationLink && !row.displayGroupLink) ||
+                  !Array.isArray(row.classificationRanks) ||
+                  row.classificationRanks.length === 0)
+            )
+            .map((row) => row.asins)
+        ),
+      ];
+
+      if (missingAsins.length > 0) {
+        const fetchedRanks = await fetchSalesRanksForAsins({
+          configId,
+          profileId: Number(profileId),
+          asins: missingAsins,
+        });
+
+        if (fetchedRanks.size > 0) {
+          const listingBulkOps = [];
+
+          for (const row of getProductAds) {
+            const rankData = row?.asins ? fetchedRanks.get(row.asins) : null;
+            if (!rankData) continue;
+
+            row.classificationRank = rankData.classificationRank ?? row.classificationRank ?? null;
+            row.classificationTitle = rankData.classificationTitle ?? row.classificationTitle ?? null;
+            row.classificationLink = rankData.classificationLink ?? row.classificationLink ?? null;
+            row.displayGroupRank = rankData.displayGroupRank ?? row.displayGroupRank ?? null;
+            row.displayGroupTitle = rankData.displayGroupTitle ?? row.displayGroupTitle ?? null;
+            row.displayGroupLink = rankData.displayGroupLink ?? row.displayGroupLink ?? null;
+            row.classificationRanks = rankData.classificationRanks ?? row.classificationRanks ?? [];
+            row.displayGroupRanksList = rankData.displayGroupRanksList ?? row.displayGroupRanksList ?? [];
+          }
+
+          for (const [asin, rankData] of fetchedRanks.entries()) {
+            listingBulkOps.push({
+              updateMany: {
+                filter: { configId, profileId: Number(profileId), asin },
+                update: {
+                  $set: {
+                    ...rankData,
+                    classificationRank: rankData.classificationRank || 0,
+                    displayGroupRanks: rankData.displayGroupRank || 0,
+                    displayGroupRank: rankData.displayGroupRank || 0,
+                  },
+                },
+              },
+            });
+          }
+
+          if (listingBulkOps.length) {
+            productListingSchema.bulkWrite(listingBulkOps, { ordered: false }).catch((err) => {
+              write_logs({
+                message: `[listProductAds Rank Persist Error] ${err?.message || err}`,
+                log_type: "warn",
+              });
+            });
+          }
+        }
+      }
+    }
 
     return res.status(200).send({
       isSuccess: true,
@@ -2957,7 +3436,7 @@ exports.cronListProductFromAmazon = async (pastSyncObj) => {
       if (cronjobid) {
         await cronJobHistorySchema.findByIdAndUpdate(
           cronjobid,
-          { status: "FAILED" },
+          { status: "FAILED", error: syncNotCompletedReason("SELLER_CATALOG", "seller") },
           { new: true }
         );
       }
@@ -3261,7 +3740,7 @@ async function fetchSPProductPage({
         "Content-Type": "application/json",
       },
       data: bodyData,
-      meta: { configId: configId, tokenKey: "adsAccessToken" }
+      meta: { configId: configId, tokenKey: "adsAccessToken", profileId: profileId }
     }));
 
     if (response.status !== 200) return { ProductMetadataList: [], pageIndex };
@@ -3374,7 +3853,7 @@ async function fetchSBProductPage({
         "Content-Type": "application/json",
       },
       data: bodyData,
-      meta: { configId: configId, tokenKey: "adsAccessToken" }
+      meta: { configId: configId, tokenKey: "adsAccessToken", profileId: profileId }
     }));
 
     if (response.status !== 200) return { ProductMetadataList: [], pageIndex };
@@ -3487,7 +3966,7 @@ async function fetchSDProductPage({
         "Content-Type": "application/json",
       },
       data: bodyData,
-      meta: { configId: configId, tokenKey: "adsAccessToken" }
+      meta: { configId: configId, tokenKey: "adsAccessToken", profileId: profileId }
     }));
 
     if (response.status !== 200) return { ProductMetadataList: [], pageIndex };
@@ -3535,7 +4014,7 @@ async function getSpProducts(
         Authorization: `Bearer ${checkConfigAds.adsAccessToken}`,
         "Content-Type": "application/json",
       },
-      meta: { configId: configId, tokenKey: "adsAccessToken" }
+      meta: { configId: configId, tokenKey: "adsAccessToken", profileId: profileId }
     };
     const products = [];
     function makeRequest(pageIndex) {
@@ -3757,8 +4236,27 @@ exports.topPerformanceProductAds = async (req, res) => {
       {
         $lookup: {
           from: "ad_groups",
-          localField: "_id.adGroupId",
-          foreignField: "adGroupId",
+          let: {
+            configId: "$productAds.configId",
+            profileId: "$productAds.profileId",
+            adGroupId: "$_id.adGroupId",
+          },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $and: [
+                    { $eq: ["$configId", "$$configId"] },
+                    { $eq: ["$profileId", "$$profileId"] },
+                    { $eq: ["$adGroupId", "$$adGroupId"] },
+                  ],
+                },
+              },
+            },
+            { $sort: { reportDate: -1 } },
+            { $limit: 1 },
+            { $project: { _id: 0, name: 1 } },
+          ],
           as: "adGroup",
         },
       },
@@ -4081,4 +4579,4 @@ exports.cronProductUnavailabilityCheck = async () => {
 }
 
 exports.processReportFileStream = processReportFileStream;
-exports.spGenerateReport = spGenerateReport;
+exports.spGenerateReport = spGenerateReport;

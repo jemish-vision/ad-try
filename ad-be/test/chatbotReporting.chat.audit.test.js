@@ -114,7 +114,7 @@ test('category instructions preserve explicit question intent instead of forcing
   assert.match(SYSTEM_PROMPT, /Never ask users for technical profile IDs/);
   assert.match(SYSTEM_PROMPT, /do not name a main driver, leading cause or reason for the change/);
   assert.match(SYSTEM_PROMPT, /best conversion questions, request metrics=\["cvr", "orders", "clicks"\]/);
-  assert.match(SYSTEM_PROMPT, /Budget exhaustion questions use groupBy=\["campaign"\]/);
+  assert.match(SYSTEM_PROMPT, /Budget questions[^\n]*use groupBy=\["campaign"\]/);
   assert.match(SYSTEM_PROMPT, /placements use \["placement"\]/);
   assert.match(SYSTEM_PROMPT, /currencyCode="USD"/);
   assert.match(SYSTEM_PROMPT, /Put the metric being explained FIRST/);
@@ -197,7 +197,7 @@ test('malformed report tool calls return controlled validation errors', async ()
     aiProvider: { requestTurn: async () => ({ toolCalls: [{ name: 'run_report', id: 'id', arguments: null }] }) },
     reportService: async () => assert.fail('Malformed tool arguments must be rejected before reading'),
   });
-  const result = await service({ message: 'Show spend', profileIds: ['123'] });
+  const result = await service({ message: 'Show spend yesterday', profileIds: ['123'] });
   assert.equal(result.error.statusCode, 400);
   assert.equal(result.error.code, 'INVALID_REPORT_REQUEST');
 });
@@ -279,7 +279,6 @@ test('obvious glossary questions use exact approved metrics without calling AI',
     ['What is ROAS?', ['roas']],
     ['Explain cost per click', ['cpc']],
     ['What does total advertising cost of sales mean?', ['tacos']],
-    ['Is 35% ACOS good for my category?', ['acos']],
   ];
 
   for (const [message, expectedMetrics] of cases) {
@@ -298,6 +297,18 @@ test('obvious glossary questions use exact approved metrics without calling AI',
     assert.equal(result.isReport, true);
     assert.equal(result.replyMessage, 'Approved metric explanation');
   }
+});
+
+test('"is X% ACOS good" gets a tailored judgment answer, not a bare definition', async () => {
+  const service = createChatService({
+    aiProvider: { requestTurn: async () => assert.fail('Judgment answer must not call AI') },
+    reportService: async () => assert.fail('Judgment answer must not run a report'),
+  });
+  const result = await service({ message: 'Is 35% ACOS good for my category?', profileIds: ['123'] }, { userId: 'user', configId: 'config' });
+  assert.equal(result.isReport, false);
+  assert.match(result.replyMessage, /35/);
+  assert.match(result.replyMessage, /break-even|margin/i);
+  assert.match(result.replyMessage, /no.*benchmark|not a category benchmark/i);
 });
 
 test('numeric TACOS account questions continue through reporting intent selection', async () => {

@@ -9,6 +9,7 @@ const campaignChangeHistorySchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "user",
     },
+    ruleId: { type: mongoose.Schema.Types.ObjectId },
     profileId: {
       type: Number,
       trim: true,
@@ -41,6 +42,11 @@ const campaignChangeHistorySchema = new mongoose.Schema(
       trim: true,
       default: null
     },
+    placement: {
+      type: String,
+      trim: true,
+      default: null,
+    },
     oldValue: {
       type: String,
       trim: true,
@@ -53,6 +59,7 @@ const campaignChangeHistorySchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+    statusHistoryEvent: { type: Boolean },
     source: {
       type: String,
       trim: true,
@@ -67,8 +74,10 @@ campaignChangeHistorySchema.index({ createdAt: 1 }, { expireAfterSeconds: 342144
 // Compound indexes for fast history querying, sorting, and stream lookup
 campaignChangeHistorySchema.index({ configId: 1, profileId: 1, type: 1, createdAt: -1 });
 campaignChangeHistorySchema.index({ configId: 1, profileId: 1, changeLevel: 1, createdAt: -1 });
+campaignChangeHistorySchema.index({ configId: 1, profileId: 1, updatedFrom: 1, changeLevel: 1, createdAt: -1 });
+campaignChangeHistorySchema.index({ configId: 1, profileId: 1, changeLevel: 1, targeting: 1, createdAt: -1 });
 campaignChangeHistorySchema.index({ configId: 1, profileId: 1, source: 1, createdAt: -1 });
-campaignChangeHistorySchema.index({ changeLevel: 1, changeType: 1, newValue: 1 });
+campaignChangeHistorySchema.index({ configId: 1, profileId: 1, changeType: 1 });
 campaignChangeHistorySchema.index({ changeLevel: 1, updatedFrom: 1 });
 
 module.exports = new mongoose.model("campaignChangeHistory", campaignChangeHistorySchema);

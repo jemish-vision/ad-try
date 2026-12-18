@@ -25,13 +25,14 @@ import { useDispatch, handleLoader } from "../../../helper/links/Link";
 import { exportGridToExcel } from "../../../utility/exportExcel";
 import usePageFilter from "../../../helper/filter/usePageFilter";
 import { AppTooltip } from "../../../components/ui/AppTooltip";
+import { getCurrentProfileType } from "../../../helper/permission/PermissionCheck";
 
 const STATUS_OPTIONS = [
     { value: "", label: "All Statuses" },
     { value: "Running", label: "Running" },
     { value: "Upcoming", label: "Upcoming" },
     { value: "Needs Attention", label: "Needs Attention" },
-    { value: "Ended", label: "Ended" },
+    { value: "Ended", label: "Ended" },  
     { value: "Canceled", label: "Canceled" },
     { value: "Draft", label: "Draft" }
 ];
@@ -43,10 +44,33 @@ const TYPE_OPTIONS = [
     { value: "TOP_DEAL", label: "Top Deal" }
 ];
 
+const EMPTY_STATS = {
+    totalSales: 0,
+    baselineSales: 0,
+    salesUpliftAmount: 0,
+    salesUpliftPct: 0,
+    totalUnits: 0,
+    baselineUnits: 0,
+    unitsUpliftPct: 0,
+    totalAdSpend: 0,
+    baselineAdSpend: 0,
+    adSpendUpliftPct: 0,
+    tacos: 0,
+    totalViews: 0,
+    conversionRate: 0,
+    window: null,
+};
+
 const DealsDashboard = () => {
     const { t } = useTranslation();
-    const { profileId, selectedAdType, currencyCode, selectedDate, setSelectedDate } = useContext(ProfileContext);
+    const isVendor = getCurrentProfileType() === "vendor";
+    const { profileId, selectedConfig, selectedAdType, currencyCode, selectedDate, setSelectedDate } = useContext(ProfileContext);
     const gridRef = useRef(null);
+    const activeProfileScope = `${selectedConfig?.config?.configId || ""}:${profileId?.value || ""}`;
+    const activeProfileScopeRef = useRef(activeProfileScope);
+    activeProfileScopeRef.current = activeProfileScope;
+    const statsRequestIdRef = useRef(0);
+    const dealsRequestIdRef = useRef(0);
 
     const [date, setDate] = useState(null);
 
@@ -94,12 +118,12 @@ const DealsDashboard = () => {
     const [type, setType] = useState("");
     const dispatch = useDispatch();
 
-    const [stats, setStats] = useState({ totalSales: 0, totalUnits: 0, totalViews: 0, conversionRate: 0 });
+    const [stats, setStats] = useState(EMPTY_STATS);
     const [deals, setDeals] = useState([]);
     const [totalRecords, setTotalRecords] = useState(0);
     const [pageNo, setPageNo] = useState(1);
     const [perPage, setPerPage] = useState(firstPageRows);
-    const [sortColumn, setSortColumn] = useState("startDateTime");
+    const [sortColumn, setSortColumn] = useState(isVendor ? "dealSales" : "startDateTime");
     const [sortOrder, setSortOrder] = useState("desc");
 
     const [isMobile, setIsMobile] = useState(window.innerWidth < 1400);
@@ -142,8 +166,9 @@ const DealsDashboard = () => {
 
     const lastStatsParamsRef = useRef("");
 
-    const loadStats = async () => {
+    const loadStats = useCallback(async () => {
         if (!profileId?.value) return;
+        const requestScope = activeProfileScope;
         try {
             const params = { profileId: profileId.value };
             if (date && date.length === 2) {
@@ -151,24 +176,27 @@ const DealsDashboard = () => {
                 params.endDate = moment(date[1]).format("YYYY-MM-DD");
             }
             
-            const requestSignature = JSON.stringify(params);
+            const requestSignature = JSON.stringify({ scope: requestScope, params });
             if (lastStatsParamsRef.current === requestSignature) {
                 return;
             }
             lastStatsParamsRef.current = requestSignature;
 
+            const requestId = ++statsRequestIdRef.current;
             const res = await ApiGetDealsStats(params);
+            if (requestId !== statsRequestIdRef.current || activeProfileScopeRef.current !== requestScope) return;
             if (res?.isSuccess) setStats(res.data);
         } catch (error) {
             console.error("Stats Error", error);
         }
-    };
+    }, [activeProfileScope, date, profileId?.value]);
 
     const [loading, setLoading] = useState(true);
     const lastFetchParamsRef = useRef("");
 
-    const loadDeals = async (isReload = false) => {
+    const loadDeals = useCallback(async (isReload = false) => {
         if (!profileId?.value) return;
+        const requestScope = activeProfileScope;
 
         const params = {
             profileId: profileId.value,
@@ -185,16 +213,18 @@ const DealsDashboard = () => {
             sortOrder: sortOrder || ""
         };
 
-        const requestSignature = JSON.stringify(params);
+        const requestSignature = JSON.stringify({ scope: requestScope, params });
         if (!isReload && lastFetchParamsRef.current === requestSignature) {
             return;
         }
 
         lastFetchParamsRef.current = requestSignature;
+        const requestId = ++dealsRequestIdRef.current;
         setLoading(true);
 
         try {
             const res = await ApiGetDealsList(params);
+            if (requestId !== dealsRequestIdRef.current || activeProfileScopeRef.current !== requestScope) return;
             if (res?.isSuccess) {
                 setDeals(res.data);
                 setTotalRecords(res.totalRecords);
@@ -202,12 +232,26 @@ const DealsDashboard = () => {
         } catch (error) {
             console.error("List Error", error);
         } finally {
-            setLoading(false);
+            if (requestId === dealsRequestIdRef.current && activeProfileScopeRef.current === requestScope) {
+                setLoading(false);
+            }
         }
-    };
+    }, [
+        activeProfileScope,
+        date,
+        debouncedSearch,
+        pageNo,
+        perPage,
+        profileId?.value,
+        sortColumn,
+        sortOrder,
+        status,
+        type,
+    ]);
 
     const handleExport = async () => {
         if (!profileId?.value) return;
+        const requestScope = activeProfileScope;
         dispatch(handleLoader(true));
         try {
             const params = {
@@ -235,8 +279,9 @@ const DealsDashboard = () => {
             }
 
             const res = await ApiGetDealsList(params);
+            if (activeProfileScopeRef.current !== requestScope) return;
             if (res?.isSuccess && res.data?.length > 0) {
-                exportGridToExcel(res.data, columnDefs, `Deals_${moment().format("YYYY-MM-DD")}.xlsx`);
+                exportGridToExcel(res.data, isVendor ? vendorColumnDefs : columnDefs, `Deals_${moment().format("YYYY-MM-DD")}.xlsx`);
             }
         } catch (error) {
             console.error("Export Error", error);
@@ -248,14 +293,21 @@ const DealsDashboard = () => {
     useEffect(() => {
         lastFetchParamsRef.current = "";
         lastStatsParamsRef.current = "";
-    }, [profileId?.value]);
+        statsRequestIdRef.current += 1;
+        dealsRequestIdRef.current += 1;
+        setDeals([]);
+        setTotalRecords(0);
+        setStats(EMPTY_STATS);
+        setPageNo(1);
+        setLoading(Boolean(profileId?.value));
+    }, [activeProfileScope, profileId?.value]);
 
     useEffect(() => {
         if (isFilterReady) {
             loadStats();
             loadDeals();
         }
-    }, [isFilterReady, profileId, date, status, type, pageNo, perPage, sortColumn, sortOrder]);
+    }, [isFilterReady, loadDeals, loadStats]);
 
     const handleSearch = (e) => {
         if (e.key === "Enter") {
@@ -308,6 +360,141 @@ const DealsDashboard = () => {
         { value: "LIGHTNING_DEAL", label: t("Lightning Deals") },
         { value: "TOP_DEAL", label: t("Top Deal") }
     ], [t]);
+
+    const vendorColumnDefs = useMemo(() => [
+        {
+            headerName: t("Product / ASIN"),
+            field: "productName",
+            minWidth: 280,
+            flex: 1,
+            sortable: true,
+            pinned: "left",
+            wrapText: true,
+            autoHeight: true,
+            cellRenderer: (params) => {
+                const row = params.data || {};
+                return (
+                    <div id={"deals-first-target-" + params.node.rowIndex} className="deal-title-cell">
+                        <div className="deal-name">{row.productName || row.asin}</div>
+                        <div className="deal-meta">
+                            <span>ASIN: {row.asin}</span>
+                            {row.sku && (
+                                <>
+                                    <span className="dot"></span>
+                                    <span>SKU: {row.sku}</span>
+                                </>
+                            )}
+                        </div>
+                    </div>
+                );
+            }
+        },
+        {
+            headerName: t("Deal Sales"),
+            field: "dealSales",
+            width: 140,
+            sortable: true,
+            cellRenderer: (params) => (
+                <span className="font-semibold">{CurrencyCode(params.value || 0, currencyCode)}</span>
+            ),
+        },
+        {
+            headerName: t("Baseline Sales"),
+            field: "baselineSales",
+            width: 140,
+            sortable: true,
+            cellRenderer: (params) => (
+                <span style={{ color: "var(--text-secondary)" }}>{CurrencyCode(params.value || 0, currencyCode)}</span>
+            ),
+        },
+        {
+            headerName: t("Sales Uplift"),
+            field: "salesUpliftPct",
+            width: 140,
+            sortable: true,
+            cellRenderer: (params) => {
+                if (params.value === null || params.value === undefined) {
+                    return (
+                        <span
+                            title={t("No sales in baseline period")}
+                            style={{
+                                display: "inline-block",
+                                padding: "2px 8px",
+                                borderRadius: 6,
+                                fontSize: 12,
+                                fontWeight: 600,
+                                background: "rgba(100, 116, 139, 0.12)",
+                                color: "var(--text-secondary)",
+                            }}
+                        >
+                            {t("New")}
+                        </span>
+                    );
+                }
+                const pct = Number(params.value || 0);
+                const color = pct > 0 ? "#16a34a" : pct < 0 ? "#dc2626" : "var(--text-secondary)";
+                return (
+                    <span style={{ fontWeight: 700, color }}>
+                        {pct > 0 ? `+${pct}%` : `${pct}%`}
+                    </span>
+                );
+            },
+        },
+        {
+            headerName: t("Units Sold"),
+            field: "dealUnits",
+            width: 120,
+            sortable: true,
+            cellRenderer: (params) => Number(params.value || 0).toLocaleString(),
+        },
+        {
+            headerName: t("Ad Spend"),
+            field: "dealAdSpend",
+            width: 130,
+            sortable: true,
+            cellRenderer: (params) => CurrencyCode(params.value || 0, currencyCode),
+        },
+        {
+            headerName: t("Ad Spend Uplift"),
+            field: "adSpendUpliftPct",
+            width: 145,
+            sortable: true,
+            cellRenderer: (params) => {
+                if (params.value === null || params.value === undefined) {
+                    return (
+                        <span
+                            title={t("No ad spend in baseline period")}
+                            style={{
+                                display: "inline-block",
+                                padding: "2px 8px",
+                                borderRadius: 6,
+                                fontSize: 12,
+                                fontWeight: 600,
+                                background: "rgba(100, 116, 139, 0.12)",
+                                color: "var(--text-secondary)",
+                            }}
+                        >
+                            {t("New")}
+                        </span>
+                    );
+                }
+                const pct = Number(params.value || 0);
+                const color = pct > 0 ? "#d97706" : pct < 0 ? "#16a34a" : "var(--text-secondary)";
+                return (
+                    <span style={{ fontWeight: 600, color }}>
+                        {pct > 0 ? `+${pct}%` : `${pct}%`}
+                    </span>
+                );
+            },
+        },
+        {
+            headerName: t("TACoS"),
+            field: "tacos",
+            width: 110,
+            sortable: true,
+            cellRenderer: (params) => `${Number(params.value || 0).toFixed(2)}%`,
+        },
+    ], [currencyCode, t]);
 
     const columnDefs = useMemo(() => [
         {
@@ -461,7 +648,7 @@ const DealsDashboard = () => {
             width: 140,
             flex: 1,
             sortable: true,
-            cellRenderer: (params) => CurrencyCode(params.value || 0, currencyCode || "INR")
+            cellRenderer: (params) => CurrencyCode(params.value || 0, currencyCode)
         }
     ], [currencyCode, t]);
 
@@ -524,7 +711,7 @@ const DealsDashboard = () => {
                         >
                             <Input
                                 type="text"
-                                placeholder={t("Search deals, IDs, ASINs...")}
+                                placeholder={isVendor ? t("Search ASIN, SKU, or product...") : t("Search deals, IDs, ASINs...")}
                                 value={search}
                                 onChange={(e) => setSearch(e.target.value)}
                                 onKeyDown={handleSearch}
@@ -569,6 +756,8 @@ const DealsDashboard = () => {
                                 />
                             </div>
 
+                            {!isVendor && (
+                            <>
                             {/* Status Dropdown */}
                             <div id="deals-status" style={{ flex: isMobile ? "1 1 100%" : "0 0 150px", width: isMobile ? "100%" : "150px" }}>
                                 <Select
@@ -606,18 +795,91 @@ const DealsDashboard = () => {
                                     </SelectContent>
                                 </Select>
                             </div>
+                            </>
+                            )}
                         </div>
                     </div>
                 </div>
 
+                {isVendor && (
+                    <div
+                        className="mb-3 px-4 py-2.5 rounded-lg text-xs font-medium"
+                        style={{
+                            background: isDark ? "rgba(26, 159, 212, 0.12)" : "#E0F4FD",
+                            color: isDark ? "#7dd3fc" : "#0369a1",
+                            border: isDark ? "1px solid rgba(26, 159, 212, 0.25)" : "1px solid #bae6fd",
+                        }}
+                    >
+                        {t("Vendor Deal Window Analysis: Comparing Vendor sales and ad spend over your selected deal dates against the immediately preceding baseline period.")}
+                        {stats?.window?.baselineStartStr && stats?.window?.baselineEndStr && (
+                            <span className="ml-1.5 font-semibold">
+                                ({t("Baseline")}: {stats.window.baselineStartStr} – {stats.window.baselineEndStr})
+                            </span>
+                        )}
+                    </div>
+                )}
+
                 <div id="deals-stats" className="deals-stats-row">
+                    {isVendor ? (
+                        <>
+                            <div className="stat-card sales">
+                                <div className="stat-icon-wrapper">
+                                    <FiTrendingUp className="stat-icon" />
+                                </div>
+                                <div className="stat-content">
+                                    <div className="stat-label">{t("Deal Window Sales")}</div>
+                                    <div className="stat-value">{CurrencyCode(stats.totalSales || 0, currencyCode)}</div>
+                                </div>
+                            </div>
+                            <div className="stat-card units">
+                                <div className="stat-icon-wrapper">
+                                    <FiBox className="stat-icon" />
+                                </div>
+                                <div className="stat-content">
+                                    <div className="stat-label">{t("Units Sold")}</div>
+                                    <div className="stat-value">{Number(stats.totalUnits || 0).toLocaleString()}</div>
+                                </div>
+                            </div>
+                            <div className="stat-card views">
+                                <div className="stat-icon-wrapper">
+                                    <FiActivity className="stat-icon" />
+                                </div>
+                                <div className="stat-content">
+                                    <div className="stat-label">{t("Deal Ad Spend")}</div>
+                                    <div className="stat-value">{CurrencyCode(stats.totalAdSpend || 0, currencyCode)}</div>
+                                </div>
+                            </div>
+                            <div className="stat-card conversion">
+                                <div className="stat-icon-wrapper">
+                                    <FiTrendingUp className="stat-icon" />
+                                </div>
+                                <div className="stat-content">
+                                    <div className="stat-label">{t("Sales Uplift")}</div>
+                                    <div
+                                        className="stat-value"
+                                        title={stats.salesUpliftPct === null || stats.salesUpliftPct === undefined ? t("No sales in baseline period") : undefined}
+                                    >
+                                        {stats.salesUpliftPct === null || stats.salesUpliftPct === undefined
+                                            ? t("New")
+                                            : Number(stats.salesUpliftPct || 0) > 0
+                                                ? `+${stats.salesUpliftPct}%`
+                                                : `${stats.salesUpliftPct || 0}%`}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
+                                        {t("Baseline")}: {CurrencyCode(stats.baselineSales || 0, currencyCode)}
+                                    </div>
+                                </div>
+                            </div>
+                        </>
+                    ) : (
+                        <>
                     <div className="stat-card sales">
                         <div className="stat-icon-wrapper">
                             <FiTrendingUp className="stat-icon" />
                         </div>
                         <div className="stat-content">
                             <div className="stat-label">{t("Total Sales")}</div>
-                            <div className="stat-value">{CurrencyCode(stats.totalSales, currencyCode || "INR")}</div>
+                            <div className="stat-value">{CurrencyCode(stats.totalSales, currencyCode)}</div>
                         </div>
                     </div>
                     <div className="stat-card units">
@@ -647,6 +909,8 @@ const DealsDashboard = () => {
                             <div className="stat-value">{stats.conversionRate}%</div>
                         </div>
                     </div>
+                        </>
+                    )}
                 </div>
 
                 {/* Glass Grid Container with rounded table */}
@@ -688,7 +952,7 @@ const DealsDashboard = () => {
                         <AgTable gridRef={gridRef}
                             loading={!isFilterReady || loading}
                             onRefresh={() => loadDeals(true)}
-                            columnDefs={columnDefs}
+                            columnDefs={isVendor ? vendorColumnDefs : columnDefs}
                             rowData={deals}
                             totalRecords={totalRecords}
                             currentPage={pageNo}
@@ -702,10 +966,10 @@ const DealsDashboard = () => {
                                     setSortOrder(sortModel[0].sort);
                                 }
                             }}
-                            masterDetail={true}
+                            masterDetail={!isVendor}
                             detailCellRenderer={detailCellRenderer}
                             detailCellRendererParams={detailCellRendererParams}
-                            isRowMaster={(row) => Boolean(row?.includedProducts?.length > 0)}
+                            isRowMaster={(row) => !isVendor && Boolean(row?.includedProducts?.length > 0)}
                             getRowHeight={(params) => {
                                 // Automatically adjust the height of the expanded accordion row
                                 if (params.node && params.node.detail) {

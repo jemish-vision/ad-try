@@ -42,11 +42,18 @@ app.use("/public", express.static(path.join(__dirname, "../public"), {
 
 app.set("view engine", "ejs");
 
-const allowedOrigins = `${process.env.ALLOWED_ORIGINS},${process.env.BASE_URL}`.split(",").map(o => o.trim());
+const allowedOrigins = `${process.env.ALLOWED_ORIGINS},${process.env.BASE_URL}`.split(",").map(o => o.trim()).filter(Boolean);
 
 app.use(cors({
   origin: (origin, callback) => {
-    if (!origin || allowedOrigins?.includes(origin)) {
+    if (
+      !origin ||
+      allowedOrigins.includes(origin) ||
+      origin.endsWith("advertiseiq.co") ||
+      origin.endsWith("advertiseiq.com") ||
+      origin.includes("localhost") ||
+      origin.includes("127.0.0.1")
+    ) {
       callback(null, true);
     } else {
       callback(new Error("Not allowed by CORS"));
@@ -60,6 +67,8 @@ app.use(express.static("template"));
 //DataBase Configration
 require("../shared/connection");
 const GlobalSettings = require("./models/globalSettings.model");
+const { ensureMockDataSeeded } = require("./services/mockTestingData.service");
+ensureMockDataSeeded().catch(err => console.error("Error seeding MockTestingData:", err));
 
 GlobalSettings.findOne().lean().then(settings => {
   if (settings) {
@@ -90,6 +99,9 @@ app.use("/uploads", express.static(path.join(path.resolve(), "uploads"), {
   }
 }));
 
+const { auditRequest, drainAuditRequests } = require("./middleware/auditRequest");
+app.use(auditRequest);
+
 const { stripeWebhook } = require("./controllers/user.controller");
 app.post(
   "/api/user/stripeWebhook",
@@ -101,10 +113,14 @@ app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
 app.use((req, res, next) => {
-  const adType = req.headers["adtype"];
+  const rawAdType = req.headers["adtype"];
+  // "All" means SP + SB + SD combined. Preserve it verbatim; anything else
+  // unrecognised still falls back to SP (the single default).
+  const normalized = typeof rawAdType === "string" ? rawAdType.trim() : "";
   const validTypes = ["SP", "SB", "SD"];
 
-  if (adType && validTypes.includes(adType.toUpperCase())) req.adType = adType.toUpperCase();
+  if (normalized.toLowerCase() === "all") req.adType = "All";
+  else if (normalized && validTypes.includes(normalized.toUpperCase())) req.adType = normalized.toUpperCase();
   else req.adType = "SP";
 
   next();
@@ -154,6 +170,7 @@ app.use("/api/dayparting-stretegy", require("./routes/daypartingstretegy.route")
 app.use("/api/user", require("./routes/user.route"));
 app.use("/api/config", require("./routes/config.route"));
 app.use("/api/packages", require("./routes/packages.route"));
+app.use("/api/pricing-regions", require("./routes/pricingRegion.route"));
 app.use("/api/asana", require("./routes/asana.route"));
 app.use("/api/holiday", require("./routes/holiday.route"));
 app.use("/api/health-score", require("./routes/healthScoreSetting.route"));
@@ -173,6 +190,7 @@ app.use("/api/profit-analysis", require("./routes/profitAnalysis.route"));
 //Super admin
 app.use("/api/pages", require("./routes/superAdmin/pages.route"));
 app.use("/api/columns", require("./routes/customColumns.route"));
+app.use("/api/chart-settings", require("./routes/chartSettings.route"));
 app.use("/api/permission", require("./routes/superAdmin/permission.route"));
 app.use("/api/role", require("./routes/superAdmin/role.route"));
 app.use("/api/superAdmin", require("./routes/superAdmin/superAdmin.route"));
@@ -180,6 +198,9 @@ app.use("/api/support", require("./routes/superAdmin/support.route"));
 app.use("/api/rule-blocked-time", require("./routes/superAdmin/ruleBlockedTime.route"));
 app.use("/api/retention", require("./routes/retention.route"));
 app.use("/api/admin/global-settings", require("./routes/admin/globalSettings.route"));
+app.use("/api/ai-credits", require("./routes/aiCredit.route"));
+app.use("/api/ai-keys", require("./routes/aiKey.route"));
+app.use("/api/ad-advisor", require("./routes/adAdvisor.route"));
 
 // Global 404 Route Not Found Handler
 app.use((req, res, next) => {
@@ -260,6 +281,7 @@ const gracefulShutdown = async (signal) => {
   write_logs({ message: `Received ${signal}, initiating graceful shutdown...`, log_type: "info" });
   server.close(async () => {
     try {
+      await drainAuditRequests();
       const { closeRedis } = require("./services/redis.service");
       await closeRedis();
       const mongoose = require("mongoose");

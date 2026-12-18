@@ -1,3 +1,4 @@
+import { switchTheme } from "../theme/switchTheme";
 import React, { useState, useContext, useEffect, useCallback, useMemo, useRef, createContext } from 'react';
 
 import { useTour } from '../../tour';
@@ -14,7 +15,9 @@ import NotificationPanel from '../notification/NotificationPanel';
 
 import { ApiSelectAccount, ApiAddToFavorite } from '../../api-wrapper/campaign/ApiCampaign';
 import ConfigTypeDropdown from './ConfigDropDown/ConfigTypeDropdown';
+import { showsAdTypeFilter } from "./adTypeAll";
 import ConfigProfileDropdown from './ConfigDropDown/ConfigProfileDropdown';
+import { resolveProfileSelection } from './profileSelection';
 import LanguageSelector from '../../components/LanguageSelector';
 
 import { ApiGetGlobalSettings, ApiUpdateMaintenanceMode } from "../../api-wrapper/globalSettings/ApiGlobalSettings";
@@ -88,6 +91,10 @@ const routeTitleMap = {
     "/inventory-management": "Inventory Management",
     "/warehouse-inventory": "Warehouse Inventory",
     "/product-performance": "Product Performance",
+    "/competitor-comparison": "Competitor Comparison",
+    "/ai-credits": "AI Credits",
+    "/ai-keys": "AI API Keys",
+    "/ai-credits-admin": "AI Credit Management",
     "/fba-planning": "FBA Planning",
     "/mfn-to-fba": "MFN to FBA Recommendations",
     "/reconciliation-reimbursement": "Reconciliation & Reimbursement",
@@ -171,7 +178,7 @@ function LayoutHeader({ nameShow = false, name, dateShow = false, profileShow, i
     const headerProps = headerCtx?.headerProps || {};
     const setHeaderProps = headerCtx?.setHeaderProps;
 
-    let { setToday, setSelectedDate, setProfileId, pagePermission, setPagePermission, setTypeValue, profileList, setProfileList, setSelectedConfig } = useContext(ProfileContext)
+    let { setToday, setSelectedDate, setProfileId, pagePermission, setPagePermission, setTypeValue, profileList, setProfileList, setSelectedConfig, loginUser, setLoginUser, refreshSideBar, setRefreshSideBar } = useContext(ProfileContext)
     const location = useLocation();
     const navigate = useNavigate();
     const currentOrgName = localStorage.getItem("organizationName");
@@ -212,11 +219,16 @@ function LayoutHeader({ nameShow = false, name, dateShow = false, profileShow, i
         "/orders": "orders",
         "/order-report": "order-report",
         "/product-list": "product-list",
+        "/product-performance": "product-performance",
         "/products": "product-ads",
         "/coupons": "coupons",
         "/deals": "deals-dashboard",
         "/inventory-management": "inventory",
         "/fba-planning": "fba-planning",
+        "/competitor-comparison": "competitor-comparison",
+        "/ai-credits": "ai-credits",
+        "/ai-keys": "ai-keys",
+        "/ai-credits-admin": "ai-credits-admin",
         "/reconciliation-reimbursement": "reconciliation",
         "/returns": "returns",
         "/brand-analytics": "brand-analysis",
@@ -290,53 +302,7 @@ function LayoutHeader({ nameShow = false, name, dateShow = false, profileShow, i
     };
 
     const [theme, setTheme] = useState(getActiveTheme());
-    const toggleTheme = (e) => {
-        const nextTheme = theme === "light" ? "dark" : "light";
-
-        const x = e && e.clientX !== undefined ? `${e.clientX}px` : "50%";
-        const y = e && e.clientY !== undefined ? `${e.clientY}px` : "50%";
-        document.documentElement.style.setProperty("--vt-x", x);
-        document.documentElement.style.setProperty("--vt-y", y);
-
-        // Amazon Ads click ripple & spark effect
-        const origin = document.createElement("div");
-        origin.className = "ad-click-origin";
-        origin.style.setProperty("--vt-x", x);
-        origin.style.setProperty("--vt-y", y);
-
-        for (let i = 0; i < 3; i++) {
-            const ring = document.createElement("div");
-            ring.className = "ad-click-ring";
-            origin.appendChild(ring);
-        }
-
-        const spark = document.createElement("div");
-        spark.className = "ad-click-spark";
-        origin.appendChild(spark);
-
-        const smile = document.createElement("div");
-        smile.className = "ad-smile-arc";
-        origin.appendChild(smile);
-
-        document.body.appendChild(origin);
-        setTimeout(() => origin.remove(), 1000);
-
-        const updateTheme = () => {
-            setTheme(nextTheme);
-            localStorage.setItem("theme", nextTheme);
-            document.documentElement.setAttribute("data-theme", nextTheme);
-            window.dispatchEvent(new Event("themeChanged"));
-        };
-
-        if (!document.startViewTransition) {
-            updateTheme();
-            return;
-        }
-
-        document.startViewTransition(() => {
-            updateTheme();
-        });
-    };
+    const toggleTheme = (e) => switchTheme(e, setTheme);
 
     useEffect(() => {
         const handleThemeChange = () => {
@@ -425,41 +391,53 @@ function LayoutHeader({ nameShow = false, name, dateShow = false, profileShow, i
     };
 
     const checkAndSetDefaultProfile = useCallback((list) => {
-        if (!Boolean(list?.length)) return;
+        const isMockActive = Boolean(loginUser?.isMockUser || localStorage.getItem("isMockUser") === "true");
         const storedProfileObj = (() => {
             try {
-                return JSON.parse(localStorage.getItem('profile'));
+                const parsed = JSON.parse(localStorage.getItem('profile'));
+                if (!isMockActive && (Number(parsed?.profile?.profileId) === 99999901 || String(parsed?.config?.configId) === "000000000000000000000001")) {
+                    const prevNormal = localStorage.getItem("previousNormalProfile");
+                    if (prevNormal) {
+                        localStorage.setItem("profile", prevNormal);
+                        localStorage.removeItem("previousNormalProfile");
+                        return JSON.parse(prevNormal);
+                    }
+                    localStorage.removeItem('profile');
+                    return null;
+                }
+                return parsed;
             } catch (e) {
                 return null;
             }
         })();
-        const hasValidProfile = storedProfileObj && storedProfileObj.profile && storedProfileObj.profile.profileId && list.some(cfg => cfg.profiles?.some(p => String(p.profileId) === String(storedProfileObj.profile.profileId)));
-
-        if (!hasValidProfile) {
-            const arr = [moment(new Date()).startOf('month')?.format("YYYY-MM-DD"), moment(new Date())?.format("YYYY-MM-DD")]
-            setSelectedDate(arr)
-
-            const defaultConfig = list.find(cfg => cfg.profiles?.some(p => p.isFavorite)) ?? list?.[0];
-            const defaultProfile = defaultConfig?.profiles?.find(p => p.isFavorite) ?? defaultConfig?.profiles?.[0];
-
-            if (defaultConfig && defaultProfile) {
-                const sendData = { config: defaultConfig, profile: defaultProfile, currencyCode: defaultProfile?.currencyCode, date: arr }
-                localStorage.setItem('profile', JSON.stringify(sendData))
-                setSelectedConfig({ config: defaultConfig, profile: defaultProfile })
-            }
-        } else if (storedProfileObj?.config && storedProfileObj?.profile) {
-            setSelectedConfig({ config: storedProfileObj.config, profile: storedProfileObj.profile });
+        const nonDemoList = Array.isArray(list)
+            ? list.filter(cfg => !cfg?.isDemoAccount && String(cfg?.configId) !== "000000000000000000000001")
+            : [];
+        const effectiveList = (!isMockActive && nonDemoList.length > 0) ? nonDemoList : (isMockActive ? list : nonDemoList);
+        const selection = resolveProfileSelection(effectiveList, storedProfileObj);
+        if (!selection) {
+            localStorage.removeItem('profile');
+            setSelectedConfig(null);
+            setProfileId({ value: null });
+            window.dispatchEvent(new CustomEvent('profileChanged'));
+            return;
         }
-    }, [setSelectedDate, setSelectedConfig]);
+        const dates = storedProfileObj?.date ?? [moment().startOf('month').format('YYYY-MM-DD'), moment().format('YYYY-MM-DD')];
+        if (isMockActive) {
+            localStorage.setItem("isMockUser", "true");
+            localStorage.setItem("connection", "true");
+        } else {
+            localStorage.setItem("isMockUser", "false");
+        }
+        const sendData = { ...storedProfileObj, ...selection, currencyCode: selection.profile.currencyCode, date: dates };
+        localStorage.setItem('profile', JSON.stringify(sendData));
+        setSelectedDate(dates);
+        setSelectedConfig(selection);
+        setProfileId({ value: selection.profile.profileId });
+        window.dispatchEvent(new CustomEvent('profileChanged', { detail: selection }));
+    }, [loginUser, setSelectedDate, setSelectedConfig, setProfileId]);
 
     const profileHandler = useCallback(() => {
-        if (Boolean(profileList?.length)) {
-            setToday(moment(new Date())?.format("YYYY-MM-DD"))
-            setAccountList(profileList)
-            checkAndSetDefaultProfile(profileList);
-            return
-        }
-
         ApiSelectAccount()
             .then((res) => {
                 if (res.isSuccess && res.data) {
@@ -486,6 +464,11 @@ function LayoutHeader({ nameShow = false, name, dateShow = false, profileShow, i
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [checkAndSetDefaultProfile]);
 
+    useEffect(() => {
+        window.addEventListener('profileAvailabilityChanged', refreshProfileList);
+        return () => window.removeEventListener('profileAvailabilityChanged', refreshProfileList);
+    }, [refreshProfileList]);
+
     const toggleFavorite = useCallback(async (profile, configId, e) => {
         e.stopPropagation();
         const profileMongoId = profile._id;
@@ -504,10 +487,7 @@ function LayoutHeader({ nameShow = false, name, dateShow = false, profileShow, i
     }, [refreshProfileList]);
 
     useEffect(() => {
-        const isConn = localStorage.getItem('connection');
-        if (isConn === "true" || connected === "true") {
-            profileHandler();
-        }
+        profileHandler();
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [location.pathname, connected]);
 
@@ -591,15 +571,6 @@ function LayoutHeader({ nameShow = false, name, dateShow = false, profileShow, i
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [localStorage.getItem('profile')]);
 
-
-    useEffect(() => {
-        let storeData = JSON.parse(localStorage.getItem('profile'));
-        if (storeData && storeData?.profile?.profileId) {
-            setProfileId(prev => (prev?.value === storeData?.profile?.profileId) ? prev : { value: storeData?.profile?.profileId });
-            setSelectedConfig(prev => (prev?.profile?.profileId === storeData?.profile?.profileId) ? prev : { config: storeData?.config, profile: storeData?.profile });
-        }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [localStorage.getItem('profile')]);
 
     useEffect(() => {
         const getSidebar = () => document.getElementById("sidebar-wrapper") || document.getElementById("owner-sidebar");
@@ -687,7 +658,7 @@ function LayoutHeader({ nameShow = false, name, dateShow = false, profileShow, i
                         </div>
                     }
                     {
-                        role !== ROLES.SUPER_ADMIN && (
+                        role !== ROLES.SUPER_ADMIN && showsAdTypeFilter(location.pathname) && (
                             <div id="adtype-dropdown" className="adType-dropdown">
                                 <ConfigTypeDropdown compact={isCompact} />
                             </div>
@@ -734,6 +705,24 @@ function LayoutHeader({ nameShow = false, name, dateShow = false, profileShow, i
                                 </div>
                             </AppTooltip>
                         )}
+                        {role !== ROLES.SUPER_ADMIN && (
+                            <AppTooltip text={t("Keyboard Shortcuts (?)")} side="bottom">
+                                <div id="keyboard-shortcuts">
+                                    <button
+                                        type="button"
+                                        onClick={(e) => {
+                                            e.currentTarget.blur();
+                                            window.dispatchEvent(new CustomEvent("openShortcutsGuide"));
+                                        }}
+                                        className="theme-toggle-btn"
+                                        title={t("Keyboard Shortcuts (?)")}
+                                        aria-label="Keyboard Shortcuts"
+                                    >
+                                        <i className="fa-solid fa-keyboard" style={{ fontSize: "16px", color: "var(--text-secondary)" }} />
+                                    </button>
+                                </div>
+                            </AppTooltip>
+                        )}
                         <AppTooltip text={t("Notifications")} side="bottom">
                             <div id="notification">
                                 <NotificationPanel />
@@ -762,28 +751,6 @@ function LayoutHeader({ nameShow = false, name, dateShow = false, profileShow, i
                             <div id="profile-selection" className='select_icon inner_filter last_inner' style={{ visibility: activeProfileShow ? 'visible' : 'hidden' }}>
                                 <ConfigProfileDropdown ConfigList={accountList} toggleFavorite={toggleFavorite} compact={isCompact} />
                             </div>
-                        )
-                    }
-                    {
-                        role !== ROLES.SUPER_ADMIN && !localStorage.getItem("superAdminToken") && (
-                            <AppTooltip text={t("Switch Organization")} side="bottom">
-                                <button
-                                    id="org-switcher"
-                                    onClick={() => window.location.href = "/select-organization?mode=switch"}
-                                    className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white/60 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-700/80 border border-[#C4D7E5] dark:border-slate-700 transition-all shrink-0 ml-1"
-                                    style={{ height: "36px" }}
-                                    title={t("Switch Organization")}
-                                >
-                                    <i className="fa fa-building text-blue-500 dark:text-blue-400" />
-                                    <span className="hidden xl:inline font-bold max-w-[130px] truncate">
-                                        {currentOrgName || "Switch Org"}
-                                    </span>
-                                    <span className="hidden sm:inline xl:hidden font-bold max-w-[80px] truncate">
-                                        {currentOrgName || "Org"}
-                                    </span>
-                                    <i className="fa fa-exchange-alt text-[10px] opacity-60 ml-0.5" />
-                                </button>
-                            </AppTooltip>
                         )
                     }
                     {Boolean(localStorage.getItem("superAdminToken")) && (

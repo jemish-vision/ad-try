@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import React, { useContext, useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { SYSTEM_PAGES, PAGE_ACTIONS } from "src/common/constants";
@@ -11,13 +11,20 @@ import AgTable from "../../../common/grid/AgTable";
 import { StyledCheckbox } from "../../../common/grid/StyledCheckbox";
 import { ApiGetRecommendationData, ApiApplyRuleRecommendation } from "../../../api-wrapper/recommendation/ApiRecommendation";
 import { predefinedRanges } from "../../../common/helper/calendarValues/calendarValues";
-import CurrencyCode from "../../../helper/currencyCode/CurrencyCode";
+import { normalizeRecommendationDateRange } from "./recommendationDateRange.mjs";
+import CurrencyCode, { getMarketplaceMinBid } from "../../../helper/currencyCode/CurrencyCode";
+import { ProfileContext } from "../../../helper/usecontext/useContext";
+import { getProposedBid, isBelowMarketplaceBid } from "./marketplaceBidFilter.mjs";
+import TargetSearchTermsDrawer from "./TargetSearchTermsDrawer";
+import RecommendationBulkSelection from "./RecommendationBulkSelection";
 import { Toast } from "../../../helper/links/Link";
 import moment from "moment-timezone";
 import { openCampaignViewInNewTab } from "../../../utility/campaignNavigation";
-import { FiClock, FiFilter, FiX, FiCalendar, FiInfo } from "react-icons/fi";
+import { FiClock, FiFilter, FiX, FiCalendar, FiInfo, FiSearch, FiChevronDown, FiRefreshCw } from "react-icons/fi";
+import { Popover, PopoverTrigger, PopoverContent } from "../../../components/ui/popover";
 import { TooltipProvider, Tooltip, TooltipTrigger, TooltipContent } from "../../../components/ui/tooltip";
 import CampaignHistoryModal from "./CampaignHistoryModal";
+import { TagList } from "../../../components/recommendation-tags/RecommendationTags";
 import RecommendationReviewModal from "./RecommendationReviewModal";
 import { ApiGetLatestCampaignHistory } from "../../../api-wrapper/campaign/ApiCampaign";
 
@@ -37,6 +44,8 @@ const CONDITION_SYMBOLS = {
     '=': '=',
     '!=': '≠',
 };
+
+const INDIVIDUAL_SCOPES = ["recommendation", "dayparting", "other"];
 
 const DATE_FILTER_LABEL_MAP = {
     TODAY: "Today",
@@ -76,6 +85,16 @@ export const parseRuleConditions = (rule) => {
             : [];
 
     const list = rawList.map((c) => {
+        const isOob = String(c?.conditionType || '').toLowerCase().replace(/[\s_]+/g, '') === 'outofbudget';
+        if (isOob) {
+            return {
+                type: 'Out of Budget',
+                op: '',
+                val: '',
+                text: 'Out of Budget',
+                isOob: true,
+            };
+        }
         let op = CONDITION_SYMBOLS[c.conditionOperator] || c.conditionOperator || '';
         let val = formatConditionValue(c.conditionType, c.conditionValue, c.conditionValueType);
         if (c.conditionOperator === 'BETWEEN') {
@@ -125,15 +144,49 @@ const getRelativeDaysText = (dateStr) => {
     }
 };
 
+const isAutomaticTarget = (targeting, matchType) => {
+    const label = String(targeting || "").trim().toLowerCase();
+    const type = String(matchType || "").trim().toUpperCase();
+    return ["close-match", "loose-match", "complements", "substitutes", "similar-product", "(_targeting_auto_)"].includes(label) ||
+        type === "AUTO" || type.includes("PREDEFINED") || type.startsWith("AUTOMATIC");
+};
+
 export const getTargetHistoryKey = (cid, targeting, matchType) => {
     if (!cid || !targeting) return null;
     const cleanCid = String(cid);
     const cleanTarget = String(targeting).toLowerCase().trim();
-    if (matchType) {
-        const cleanMatch = String(matchType).toLowerCase().replace(/^(keyword|automatic|targeting)\s*[-:]\s*/i, "").trim();
+    const isAuto =
+        ["close-match", "loose-match", "complements", "substitutes", "similar-product", "(_targeting_auto_)"].includes(cleanTarget) ||
+        String(matchType || "").toUpperCase().includes("PREDEFINED") ||
+        String(matchType || "").toUpperCase().startsWith("AUTOMATIC");
+
+    if (!isAuto && matchType) {
+        let cleanMatch = String(matchType).toLowerCase().replace(/^(keyword|automatic|targeting|product target)\s*[-:]\s*/i, "").trim();
+        if (
+            cleanTarget.startsWith("keyword-group=") ||
+            cleanMatch === "group" ||
+            cleanMatch === "targeting_expression" ||
+            cleanMatch.startsWith("keywords_related_to_")
+        ) {
+            cleanMatch = "group";
+        }
         return `${cleanCid}_${cleanTarget}_${cleanMatch}`;
     }
     return `${cleanCid}_${cleanTarget}`;
+};
+
+const normalizeHistoryTargetId = (id) => String(id || "").replace(/^[TK]-/, "").trim();
+
+const getTargetHistoryInfo = (history, cid, targeting, matchType, rawTargetId) => {
+    const targetId = normalizeHistoryTargetId(rawTargetId);
+    const exact = targetId && history[`${cid}_id_${targetId}`];
+    if (exact) return exact;
+
+    const matchKey = getTargetHistoryKey(cid, targeting, matchType);
+    const textKey = `${cid}_${String(targeting).toLowerCase().trim()}`;
+    return [history[matchKey], history[textKey]].find((entry) =>
+        entry && (!targetId || !normalizeHistoryTargetId(entry.targetId))
+    ) || null;
 };
 
 export const getPlacementHistoryKey = (cid, placement) => {
@@ -149,6 +202,7 @@ export const getPlacementHistoryKey = (cid, placement) => {
 
 export const getUpdatedNumericValue = (item, actions = [], gridName = "") => {
     if (!item) return null;
+    if (!actions || !actions.length) return null;
 
     // 1. Campaign: budget column
     if (gridName === "Campaign" || (!gridName && item?.budget != null && !item?.targeting && !item?.placement)) {
@@ -218,15 +272,27 @@ export const getUpdatedNumericValue = (item, actions = [], gridName = "") => {
 
 // ─── Column Definitions for each Grid Type ─────────────────────────────────────
 
+const TAG_COLUMN = {
+    field: "isNew",
+    headerName: "Tag",
+    minWidth: 75,
+    width: 80,
+    maxWidth: 90,
+    isDefault: true,
+    lockVisible: true,
+    cellStyle: { display: "flex", alignItems: "center", justifyContent: "center" },
+    cellRenderer: "isNewCell"
+};
+
 const CAMPAIGN_COLUMNS = [
-    { field: "isNew", headerName: "Tag", minWidth: 80, width: 85, maxWidth: 95, cellStyle: { display: "flex", alignItems: "center", justifyContent: "center" }, cellRenderer: "isNewCell" },
     { field: "campaignName", headerName: "Campaign Name", minWidth: 200, flex: 2, cellRenderer: "campaignNameCell" },
+    TAG_COLUMN,
     { field: "campaignStatus", headerName: "Status", minWidth: 110, maxWidth: 170, cellRenderer: "campaignStatusCell" },
     { field: "budget", headerName: "Budget", minWidth: 130, cellRenderer: "budgetChangeCell" },
     { field: "impressions", headerName: "Impressions", minWidth: 110, cellRenderer: "numberCell" },
     { field: "clicks", headerName: "Clicks", minWidth: 90, cellRenderer: "numberCell" },
     { field: "spend", headerName: "Spend", minWidth: 100, cellRenderer: "currencyCell" },
-    { field: "orders", headerName: "Orders", minWidth: 90, cellRenderer: "numberCell" },
+    { field: "orders", headerName: "Purchases", minWidth: 90, cellRenderer: "numberCell" },
     { field: "sales", headerName: "Sales", minWidth: 100, cellRenderer: "currencyCell" },
     { field: "acos", headerName: "ACoS", minWidth: 90, maxWidth: 100, cellRenderer: "acosCell" },
     { field: "roas", headerName: "ROAS", minWidth: 90, maxWidth: 100, cellRenderer: "roasCell" },
@@ -235,15 +301,15 @@ const CAMPAIGN_COLUMNS = [
 ];
 
 const PLACEMENT_COLUMNS = [
-    { field: "isNew", headerName: "Tag", minWidth: 80, width: 85, maxWidth: 95, cellStyle: { display: "flex", alignItems: "center", justifyContent: "center" }, cellRenderer: "isNewCell" },
     { field: "campaignName", headerName: "Campaign Name", minWidth: 200, flex: 1.5, cellRenderer: "campaignNameCell" },
+    TAG_COLUMN,
     { field: "campaignStatus", headerName: "Status", minWidth: 100, maxWidth: 120, cellRenderer: "statusCell" },
     { field: "placement", headerName: "Placement", minWidth: 140 },
     { field: "placementBid", headerName: "Placement Bid", minWidth: 140, cellRenderer: "placementBidChangeCell" },
     { field: "impressions", headerName: "Impressions", minWidth: 110, cellRenderer: "numberCell" },
     { field: "clicks", headerName: "Clicks", minWidth: 90, cellRenderer: "numberCell" },
     { field: "spend", headerName: "Spend", minWidth: 100, cellRenderer: "currencyCell" },
-    { field: "orders", headerName: "Orders", minWidth: 90, cellRenderer: "numberCell" },
+    { field: "orders", headerName: "Purchases", minWidth: 90, cellRenderer: "numberCell" },
     { field: "sales", headerName: "Sales", minWidth: 100, cellRenderer: "currencyCell" },
     { field: "acos", headerName: "ACoS", minWidth: 90, maxWidth: 100, cellRenderer: "acosCell" },
     { field: "roas", headerName: "ROAS", minWidth: 90, maxWidth: 100, cellRenderer: "roasCell" },
@@ -252,19 +318,19 @@ const PLACEMENT_COLUMNS = [
 ];
 
 const TARGETING_COLUMNS = [
-    { field: "isNew", headerName: "Tag", minWidth: 80, width: 85, maxWidth: 95, cellStyle: { display: "flex", alignItems: "center", justifyContent: "center" }, cellRenderer: "isNewCell" },
     { field: "campaignName", headerName: "Campaign Name", minWidth: 180, flex: 1, cellRenderer: "campaignNameCell" },
+    TAG_COLUMN,
     { field: "campaignStatus", headerName: "Campaign Status", minWidth: 110, maxWidth: 130, cellRenderer: "statusCell" },
     { field: "adGroupName", headerName: "Ad Group Name", minWidth: 160, flex: 1 },
     { field: "adGroupStatus", headerName: "Ad Group Status", minWidth: 110, maxWidth: 130, cellRenderer: "statusCell" },
-    { field: "targeting", headerName: "Targeting", minWidth: 180, flex: 1 },
-    { field: "matchType", headerName: "Target Type", minWidth: 110 },
+    { field: "targeting", headerName: "Targeting", minWidth: 180, flex: 1, cellRenderer: "targetingNameCell" },
+    { field: "matchType", headerName: "Target Type", minWidth: 110, cellRenderer: "targetTypeCell" },
     { field: "targetingBid", headerName: "Keyword Bid", minWidth: 140, cellRenderer: "targetingBidChangeCell" },
     { field: "keywordStatus", headerName: "Status", minWidth: 110, maxWidth: 170, cellRenderer: "targetingStatusCell" },
     { field: "impressions", headerName: "Impressions", minWidth: 110, cellRenderer: "numberCell" },
     { field: "clicks", headerName: "Clicks", minWidth: 90, cellRenderer: "numberCell" },
     { field: "spend", headerName: "Spend", minWidth: 100, cellRenderer: "currencyCell" },
-    { field: "orders", headerName: "Orders", minWidth: 90, cellRenderer: "numberCell" },
+    { field: "orders", headerName: "Purchases", minWidth: 90, cellRenderer: "numberCell" },
     { field: "sales", headerName: "Sales", minWidth: 100, cellRenderer: "currencyCell" },
     { field: "acos", headerName: "ACoS", minWidth: 90, maxWidth: 100, cellRenderer: "acosCell" },
     { field: "roas", headerName: "ROAS", minWidth: 90, maxWidth: 100, cellRenderer: "roasCell" },
@@ -273,8 +339,8 @@ const TARGETING_COLUMNS = [
 ];
 
 const SEARCH_TERM_COLUMNS = [
-    { field: "isNew", headerName: "Tag", minWidth: 80, width: 85, maxWidth: 95, cellStyle: { display: "flex", alignItems: "center", justifyContent: "center" }, cellRenderer: "isNewCell" },
     { field: "campaignName", headerName: "Campaign Name", minWidth: 180, flex: 1, cellRenderer: "campaignNameCell" },
+    TAG_COLUMN,
     { field: "campaignStatus", headerName: "Campaign Status", minWidth: 110, maxWidth: 130, cellRenderer: "statusCell" },
     { field: "adGroupName", headerName: "Ad Group Name", minWidth: 160, flex: 1 },
     { field: "adGroupStatus", headerName: "Ad Group Status", minWidth: 110, maxWidth: 130, cellRenderer: "statusCell" },
@@ -283,7 +349,28 @@ const SEARCH_TERM_COLUMNS = [
     { field: "impressions", headerName: "Impressions", minWidth: 110, cellRenderer: "numberCell" },
     { field: "clicks", headerName: "Clicks", minWidth: 90, cellRenderer: "numberCell" },
     { field: "spend", headerName: "Spend", minWidth: 100, cellRenderer: "currencyCell" },
-    { field: "orders", headerName: "Orders", minWidth: 90, cellRenderer: "numberCell" },
+    { field: "orders", headerName: "Purchases", minWidth: 90, cellRenderer: "numberCell" },
+    { field: "sales", headerName: "Sales", minWidth: 100, cellRenderer: "currencyCell" },
+    { field: "acos", headerName: "ACoS", minWidth: 90, maxWidth: 100, cellRenderer: "acosCell" },
+    { field: "roas", headerName: "ROAS", minWidth: 90, maxWidth: 100, cellRenderer: "roasCell" },
+    { field: "cvr", headerName: "CVR", minWidth: 90, maxWidth: 100, cellRenderer: "cvrCell" },
+    { field: "_history", headerName: "History", minWidth: 110, width: 130, maxWidth: 160, pinned: "right", suppressMovable: true, sortable: false, resizable: true, filter: false, cellStyle: { display: "flex", alignItems: "center", justifyContent: "center" }, cellRenderer: "historyActionCell" },
+];
+
+const PRODUCTS_COLUMNS = [
+    { field: "campaignName", headerName: "Campaign Name", minWidth: 180, flex: 1, cellRenderer: "campaignNameCell" },
+    TAG_COLUMN,
+    { field: "campaignStatus", headerName: "Campaign Status", minWidth: 110, maxWidth: 130, cellRenderer: "statusCell" },
+    { field: "adGroupName", headerName: "Ad Group Name", minWidth: 160, flex: 1 },
+    { field: "adGroupStatus", headerName: "Ad Group Status", minWidth: 110, maxWidth: 130, cellRenderer: "statusCell" },
+    { field: "asins", headerName: "ASIN", minWidth: 120 },
+    { field: "sku", headerName: "SKU", minWidth: 130 },
+    { field: "productName", headerName: "Product Name", minWidth: 180, flex: 1 },
+    { field: "productStatus", headerName: "Status", minWidth: 110, maxWidth: 140, cellRenderer: "statusCell" },
+    { field: "impressions", headerName: "Impressions", minWidth: 110, cellRenderer: "numberCell" },
+    { field: "clicks", headerName: "Clicks", minWidth: 90, cellRenderer: "numberCell" },
+    { field: "spend", headerName: "Spend", minWidth: 100, cellRenderer: "currencyCell" },
+    { field: "orders", headerName: "Purchases", minWidth: 90, cellRenderer: "numberCell" },
     { field: "sales", headerName: "Sales", minWidth: 100, cellRenderer: "currencyCell" },
     { field: "acos", headerName: "ACoS", minWidth: 90, maxWidth: 100, cellRenderer: "acosCell" },
     { field: "roas", headerName: "ROAS", minWidth: 90, maxWidth: 100, cellRenderer: "roasCell" },
@@ -297,11 +384,13 @@ const GRID_COLUMN_CONFIG = {
     Placement: PLACEMENT_COLUMNS,
     Targeting: TARGETING_COLUMNS,
     "Search Term": SEARCH_TERM_COLUMNS,
+    Products: PRODUCTS_COLUMNS,
 };
 
 // Default columns if grid type not found
 const DEFAULT_COLUMNS = [
     { field: "campaignName", headerName: "Campaign Name", minWidth: 200, flex: 1, cellRenderer: "campaignNameCell" },
+    TAG_COLUMN,
     { field: "impressions", headerName: "Impressions", cellRenderer: "numberCell" },
     { field: "clicks", headerName: "Clicks", cellRenderer: "numberCell" },
     { field: "spend", headerName: "Spend", cellRenderer: "currencyCell" },
@@ -314,6 +403,28 @@ const DEFAULT_COLUMNS = [
 // ─── Static Cell Renderers ────────────────────────────────────────────────────
 const StatusCell = ({ value, isNewTarget = false }) => {
     const isEnabled = value === "ENABLED";
+    const isOutOfBudget = value === "OUT_OF_BUDGET" || value === "out_of_budget";
+
+    if (isOutOfBudget) {
+        return (
+            <span style={{
+                background: "rgba(245, 158, 11, 0.15)",
+                color: "#f59e0b",
+                border: "1px solid rgba(245, 158, 11, 0.35)",
+                padding: "2px 8px",
+                borderRadius: 20,
+                fontSize: 11,
+                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                whiteSpace: "nowrap",
+                boxShadow: isNewTarget ? "0 0 8px rgba(245, 158, 11, 0.25)" : "none"
+            }}>
+                Out Of Budget
+            </span>
+        );
+    }
+
     return (
         <span style={{
             background: isEnabled ? "rgba(34, 197, 94, 0.15)" : "rgba(239, 68, 68, 0.15)",
@@ -369,25 +480,33 @@ const DecimalCell = ({ value }) => (
     <span className="text-slate-700 dark:text-slate-200 font-medium">{value != null ? parseFloat(value).toFixed(2) : "—"}</span>
 );
 
-const IsNewCell = ({ value }) => {
+const IsNewCell = ({ value, data }) => {
+    const { t } = useTranslation();
+    if (data?.appliedPendingSync === true) {
+        return (
+            <span
+                title={t("Applied in Amazon. Waiting for the change to sync.")}
+                className="bg-sky-500/10 text-sky-700 dark:text-sky-300 border border-sky-500/30 px-2 py-0.5 rounded-full text-[10px] font-bold inline-flex items-center justify-center whitespace-nowrap leading-tight select-none"
+            >
+                {t("Applied")}
+            </span>
+        );
+    }
     const isNew = Boolean(value);
+    if (isNew) {
+        return (
+            <span
+                className="bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 px-2 py-0.5 rounded-full text-[10px] font-bold tracking-wider inline-flex items-center justify-center whitespace-nowrap leading-tight select-none shadow-sm"
+            >
+                NEW
+            </span>
+        );
+    }
     return (
-        <span style={{
-            background: isNew ? "rgba(34, 197, 94, 0.15)" : "rgba(148, 163, 184, 0.15)",
-            color: isNew ? "#22c55e" : "#94a3b8",
-            border: `1px solid ${isNew ? "rgba(34, 197, 94, 0.35)" : "rgba(148, 163, 184, 0.3)"}`,
-            padding: "2px 8px",
-            borderRadius: 20,
-            fontSize: 10,
-            fontWeight: 700,
-            letterSpacing: "0.5px",
-            display: "inline-flex",
-            alignItems: "center",
-            justifyContent: "center",
-            whiteSpace: "nowrap",
-            lineHeight: "normal"
-        }}>
-            {isNew ? "NEW" : "OLD"}
+        <span
+            className="bg-slate-100 dark:bg-white/5 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-white/10 px-2 py-0.5 rounded-full text-[10px] font-bold tracking-wider inline-flex items-center justify-center whitespace-nowrap leading-tight select-none"
+        >
+            OLD
         </span>
     );
 };
@@ -406,13 +525,15 @@ const ACTION_LABEL_MAP = {
     PauseTargeting: "Pause Targeting",
     AddAsTargeting: "Add as Targeting",
     AddAsNegativeTargeting: "Add as Negative Targeting",
+    EnableProduct: "Enabled Product",
+    DisableProduct: "Disabled Product",
 };
 
 const PLACEMENT_LABEL_MAP = {
     "Top of Search": "Top Search",
     "Rest of Search": "Rest Search",
     "Product Page": "Product Page",
-    "Product pages": "Product Page",
+    "Product Pages": "Product Page",
 };
 
 const getActionIcon = (actionName, size = 12) => {
@@ -564,9 +685,13 @@ const RecommendationHeaderCheckbox = React.memo(({ getRowId, toggleAll, headerCh
     );
 });
 
-function RecommendationModal({ show, onHide, snapshot, profileId, adType, loading: externalLoading, refreshGrid }) {
+function RecommendationModal({ show, onHide, snapshot, profileId, adType, loading: externalLoading, refreshGrid, onDateRangeChange }) {
     const { t } = useTranslation();
     const navigate = useNavigate();
+    const { currencyCode, countryCode } = useContext(ProfileContext) || {};
+    const minimumBid = getMarketplaceMinBid(currencyCode, countryCode, null);
+    const minimumBidLabel = minimumBid == null ? "" : CurrencyCode(minimumBid, currencyCode);
+    const [searchTermsDrawer, setSearchTermsDrawer] = useState(null);
 
     const [isDark, setIsDark] = useState(document.documentElement.getAttribute("data-theme") === "dark");
     useEffect(() => {
@@ -577,11 +702,19 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
     }, []);
 
     const [internalRule, setInternalRule] = useState(snapshot?.rule || {});
+    const [hasDateOverride, setHasDateOverride] = useState(Boolean(normalizeRecommendationDateRange(snapshot?.dateRangeOverride)));
     const rule = internalRule || snapshot?.rule || {};
-    const actions = useMemo(() => (Array.isArray(rule?.actions) ? rule.actions : []), [rule?.actions]);
+    const actions = useMemo(
+        () =>
+            Array.isArray(rule?.actions)
+                ? rule.actions.filter((a) => a && a.actionName && String(a.actionName).toLowerCase() !== "none")
+                : [],
+        [rule?.actions]
+    );
     const gridName = rule?.gridName || "";
+    const targetingServerPaginated = gridName === "Targeting" && snapshot?.serverPaginated === true;
     const ruleConditions = useMemo(() => parseRuleConditions(rule), [rule]);
-    const lookbackLabel = rule?.reportDate
+    const lookbackLabel = hasDateOverride ? "Selected date range" : rule?.reportDate
         ? (DATE_FILTER_LABEL_MAP[rule.reportDate] || String(rule.reportDate).replace(/_/g, " "))
         : null;
     const gridRef = useRef(null);
@@ -589,28 +722,63 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
 
     // ─── Date range & pagination state ───
     const [dateRange, setDateRange] = useState([null, null]);
+    // A displayed rule window is not an explicit override (notably for LIFETIME).
+    const effectiveDateRangeRef = useRef(normalizeRecommendationDateRange(snapshot?.dateRangeOverride));
+    const [campaignSearch, setCampaignSearch] = useState("");
     const [internalData, setInternalData] = useState(snapshot?.data || []);
-    const [internalCount, setInternalCount] = useState(snapshot?.totalRecords ?? snapshot?.count ?? 0);
+    const [totalAllRecords, setTotalAllRecords] = useState(snapshot?.totalAllRecords ?? snapshot?.totalRecords ?? snapshot?.count ?? 0);
+    const [latestNewCount, setLatestNewCount] = useState(snapshot?.newCount ?? null);
     const [totalRecords, setTotalRecords] = useState(snapshot?.totalRecords ?? snapshot?.count ?? 0);
+    const [loadedTargetingFilterKey, setLoadedTargetingFilterKey] = useState(null);
     const [currentPage, setCurrentPage] = useState(snapshot?.currentPage || 1);
     const [perPage, setPerPage] = useState(snapshot?.perPage || 25);
     const [dateLoading, setDateLoading] = useState(false);
     const [applyLoading, setApplyLoading] = useState(false);
     const [selectAllLoading, setSelectAllLoading] = useState(false);
     const allFetchedDataRef = useRef(null);
+    const detailRequestRef = useRef(0);
+    const selectAllRequestRef = useRef(0);
+    const detailQueryRef = useRef(null);
+    const lastRequestedTargetingFilterRef = useRef(null);
+    const viewKey = JSON.stringify([show, snapshot?.rule?._id || snapshot?._id, profileId || snapshot?.profileId, adType]);
+    const viewKeyRef = useRef(viewKey);
+    viewKeyRef.current = viewKey;
+    const fromDate = toYMD(dateRange?.[0]) || undefined;
+    const toDate = toYMD(dateRange?.[1]) || undefined;
+    const drawerScopeKey = JSON.stringify([viewKey, fromDate, toDate]);
+    const activeDrawer = show && searchTermsDrawer?.scopeKey === drawerScopeKey ? searchTermsDrawer : null;
+    const closeSearchTerms = useCallback(() => {
+        setSearchTermsDrawer(null);
+        requestAnimationFrame(() => activeDrawer?.trigger?.focus());
+    }, [activeDrawer]);
+    useEffect(() => () => {
+        detailRequestRef.current += 1;
+        selectAllRequestRef.current += 1;
+    }, []);
 
     // Seed date range and data whenever the snapshot or show changes
     useEffect(() => {
+        detailRequestRef.current += 1;
+        selectAllRequestRef.current += 1;
+        detailQueryRef.current = null;
+        lastRequestedTargetingFilterRef.current = null;
+        setLoadedTargetingFilterKey(null);
+        setDateLoading(false);
         if (!show || !snapshot) {
             setInternalData([]);
-            setInternalCount(0);
+            setTotalAllRecords(0);
+            setLatestNewCount(null);
             setTotalRecords(0);
             setInternalRule(null);
             setDateRange([null, null]);
+            effectiveDateRangeRef.current = null;
+            setHasDateOverride(false);
             setLatestHistoryMap({});
             setSelectedRows([]);
-            setOutsideHistoryScope("recommendation");
+            setOutsideHistoryScopes(["all", "recommendation", "dayparting", "other"]);
+            setScopePopoverOpen(false);
             setHistoryFilter("all");
+            setCampaignSearch("");
             setCurrentPage(1);
             setPerPage(25);
             lastFetchedKeyRef.current = "";
@@ -620,14 +788,21 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
 
         const currentRule = snapshot?.rule || {};
         setInternalRule(currentRule);
-        const from = currentRule?.fromDate ? new Date(currentRule.fromDate) : null;
-        const to = currentRule?.toDate ? new Date(currentRule.toDate) : null;
-        setDateRange([from, to]);
+        const from = currentRule?.fromDate ? moment(currentRule.fromDate).toDate() : null;
+        const to = currentRule?.toDate ? moment(currentRule.toDate).toDate() : null;
+        // The snapshot records the list range used by the initial detail request.
+        // Parent updates from this modal must not reseed rows from an older snapshot.
+        const override = normalizeRecommendationDateRange(snapshot.dateRangeOverride);
+        effectiveDateRangeRef.current = override;
+        setDateRange(override || (currentRule.reportDate === "LIFETIME" ? [null, null] : [from, to]));
+        setHasDateOverride(Boolean(override));
         setInternalData(snapshot?.data || []);
         const total = snapshot?.totalRecords ?? snapshot?.count ?? (snapshot?.data?.length || 0);
-        setInternalCount(total);
+        setTotalAllRecords(snapshot?.totalAllRecords ?? total);
+        setLatestNewCount(snapshot?.newCount ?? currentRule?.newCount ?? null);
         setTotalRecords(total);
         setCurrentPage(snapshot?.currentPage || 1);
+        setPerPage(snapshot?.perPage || 25);
     }, [show, snapshot?._id, snapshot?.rule?._id, snapshot?.data]);
 
     const transformedData = useMemo(() => {
@@ -655,6 +830,11 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
         return list;
     }, [internalData, gridName, actions]);
 
+    const displayNewCount = useMemo(() => {
+        const fromData = (transformedData || []).filter((item) => Boolean(item.isNew)).length;
+        return latestNewCount != null ? Number(latestNewCount) : fromData;
+    }, [transformedData, latestNewCount]);
+
     const [selectedRows, setSelectedRows] = useState([]);
     const [showReviewModal, setShowReviewModal] = useState(false);
     const [showHistoryModal, setShowHistoryModal] = useState(false);
@@ -662,28 +842,69 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
     const [latestHistoryMap, setLatestHistoryMap] = useState({});
     const latestHistoryMapRef = useRef(latestHistoryMap);
     useEffect(() => { latestHistoryMapRef.current = latestHistoryMap; }, [latestHistoryMap]);
-    const [outsideHistoryScope, setOutsideHistoryScope] = useState("recommendation");
+    const [outsideHistoryScopes, setOutsideHistoryScopes] = useState(["all", "recommendation", "dayparting", "other"]);
+    const [scopePopoverOpen, setScopePopoverOpen] = useState(false);
+    const scopeOptions = useMemo(() => [
+        { value: "all", label: t("All History") },
+        { value: "recommendation", label: t("Recommendation History") },
+        { value: "dayparting", label: t("Dayparting History") },
+        { value: "other", label: t("Other History") },
+    ], [t]);
+
+    const isAllScope = outsideHistoryScopes.includes("all") || INDIVIDUAL_SCOPES.every((s) => outsideHistoryScopes.includes(s)) || outsideHistoryScopes.length === 0;
+    const apiHistoryScope = useMemo(() => {
+        return isAllScope ? "all" : outsideHistoryScopes.filter((s) => s !== "all");
+    }, [isAllScope, outsideHistoryScopes]);
     const [historyFilter, setHistoryFilter] = useState("all"); // "all" | "unchanged" | "before_days"
     const [filterDays, setFilterDays] = useState(7);
+    const targetingHistoryFilter = ["unchanged", "before_days", "exact_days"].includes(historyFilter);
+    const targetingFilters = {
+        targetingModal: true,
+        filterType: historyFilter,
+        filterDays: historyFilter === "exact_days" ? Math.max(0, parseInt(filterDays, 10) || 0)
+            : historyFilter === "before_days" ? Math.max(1, Number(filterDays) || 7) : undefined,
+        campaignSearch: campaignSearch.trim().toLowerCase(),
+        historyScope: targetingHistoryFilter ? apiHistoryScope : "all",
+        minimumBid,
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    };
+    const targetingFilterKey = JSON.stringify(targetingFilters);
+    const targetingFilterPending = targetingServerPaginated && loadedTargetingFilterKey !== null
+        && loadedTargetingFilterKey !== targetingFilterKey;
+    const targetingFiltersRef = useRef(null);
+    targetingFiltersRef.current = { key: targetingFilterKey, payload: targetingFilters };
+    const selectionScope = JSON.stringify([viewKey, dateRange?.map(toYMD), targetingServerPaginated ? targetingFilterKey : historyFilter]);
+    const selectionScopeRef = useRef(selectionScope);
+    selectionScopeRef.current = selectionScope;
+    useEffect(() => {
+        selectAllRequestRef.current += 1;
+        setSelectAllLoading(false);
+    }, [selectionScope]);
     const selectedRowsRef = useRef([]);
 
     // ─── Filtered Data based on History Filter & Bid/Budget Threshold ───
     const filteredData = useMemo(() => {
-        const list = transformedData || [];
+        if (targetingServerPaginated) return transformedData;
+        let list = transformedData || [];
 
-        if (historyFilter === "less_than_one") {
-            return list.filter((item) => {
-                const val = getUpdatedNumericValue(item, actions, gridName);
-                return val !== null && Number(val.toFixed(2)) < 1;
+        if (campaignSearch && campaignSearch.trim()) {
+            const q = campaignSearch.toLowerCase().trim();
+            list = list.filter((item) => {
+                const cName = String(item?.campaignName || item?.campaignDetails?.name || "").toLowerCase();
+                const cId = String(item?.campaignId || item?.campaignID || item?.campaign_id || "");
+                const tName = String(item?.targeting || item?.keywordText || item?.searchTerm || "").toLowerCase();
+                const agName = String(item?.adGroupName || item?.adGroupDetails?.name || "").toLowerCase();
+                return cName.includes(q) || cId.includes(q) || tName.includes(q) || agName.includes(q);
             });
         }
 
-        // For all other filters ("all", "unchanged", "before_days"), exclude items whose updated value is < 1
-        const nonLessThanOneList = list.filter((item) => {
+        const isBelow = (item) => {
+            if (gridName === "Targeting") return isBelowMarketplaceBid(item, actions, minimumBid);
             const val = getUpdatedNumericValue(item, actions, gridName);
-            if (val === null) return true;
-            return !(Number(val.toFixed(2)) < 1);
-        });
+            return val !== null && Number(val.toFixed(2)) < 1;
+        };
+        if (historyFilter === "less_than_one") return list.filter(isBelow);
+        const nonLessThanOneList = list.filter((item) => !isBelow(item));
 
         const getRowHistoryInfo = (item) => {
             const cid = item?.campaignId || item?.campaignID || item?.campaign_id;
@@ -702,12 +923,7 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
             const targeting = item?.targeting || item?.keywordText || item?.keyword || item?.targetName || item?.searchTerm;
             const matchType = item?.matchType || item?.targetType;
             if (targeting) {
-                if (matchType) {
-                    const matchKey = getTargetHistoryKey(cid, targeting, matchType);
-                    return latestHistoryMap[matchKey] || null;
-                }
-                const targetKey = `${cid}_${String(targeting).toLowerCase().trim()}`;
-                return latestHistoryMap[targetKey] || null;
+                return getTargetHistoryInfo(latestHistoryMap, cid, targeting, matchType, item?.targetId || item?._id?.targetId);
             }
 
             // 3. Campaign Grid / Row (Campaign budget/status)
@@ -715,6 +931,10 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
         };
 
         if (historyFilter === "all") return nonLessThanOneList;
+
+        if (historyFilter === "new_only") {
+            return nonLessThanOneList.filter((item) => Boolean(item.isNew));
+        }
 
         if (historyFilter === "unchanged") {
             return nonLessThanOneList.filter((item) => {
@@ -744,19 +964,20 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
         }
 
         return nonLessThanOneList;
-    }, [transformedData, historyFilter, filterDays, latestHistoryMap, actions, gridName]);
+    }, [transformedData, historyFilter, filterDays, latestHistoryMap, actions, gridName, campaignSearch, minimumBid, targetingServerPaginated]);
 
     // ─── Data slice / view for current page ───
     // If backend returned paginated data (totalRecords > internalData.length),
     // internalData is already the sliced page from backend. Otherwise fallback to client slice.
-    const isServerPaginated = Boolean(totalRecords && totalRecords > internalData.length);
+    const isServerPaginated = targetingServerPaginated || (gridName !== "Targeting" && Boolean(totalRecords && totalRecords > internalData.length));
     const displayData = useMemo(() => {
+        if (targetingFilterPending) return [];
         if (isServerPaginated) {
             return filteredData;
         }
         const start = (currentPage - 1) * perPage;
         return (filteredData || []).slice(start, start + perPage);
-    }, [filteredData, isServerPaginated, currentPage, perPage]);
+    }, [filteredData, isServerPaginated, currentPage, perPage, targetingFilterPending]);
 
     const paginatedDataRef = useRef(displayData);
     paginatedDataRef.current = displayData;
@@ -773,21 +994,22 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
 
     // Ensure currentPage does not exceed total pages
     useEffect(() => {
-        const total = totalRecords || filteredData?.length || 0;
+        const total = targetingServerPaginated ? totalRecords : totalRecords || filteredData?.length || 0;
         const maxPage = Math.max(1, Math.ceil(total / perPage));
-        if (currentPage > maxPage) {
+        if (!targetingServerPaginated && currentPage > maxPage) {
             setCurrentPage(maxPage);
         }
-    }, [totalRecords, filteredData?.length, perPage, currentPage]);
+    }, [totalRecords, filteredData?.length, perPage, currentPage, targetingServerPaginated]);
 
     const uniqueCampaignIds = useMemo(() => {
         const set = new Set();
-        (transformedData || []).forEach((row) => {
+        const rows = targetingServerPaginated ? [...transformedData, ...selectedRows] : transformedData;
+        rows.forEach((row) => {
             const cid = row?.campaignId || row?.campaignID || row?.campaign_id;
             if (cid) set.add(String(cid));
         });
         return Array.from(set).sort();
-    }, [transformedData]);
+    }, [transformedData, selectedRows, targetingServerPaginated]);
 
     const campaignIdsKey = useMemo(() => {
         return uniqueCampaignIds.join(",");
@@ -802,7 +1024,8 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
         const activeProfileId = profileId || snapshot?.profileId;
         if (!campaignIdsKey || !activeProfileId) return;
 
-        const requestKey = `${activeProfileId}_${campaignIdsKey}_${outsideHistoryScope}`;
+        const scopesKey = Array.isArray(apiHistoryScope) ? apiHistoryScope.slice().sort().join(",") : apiHistoryScope;
+        const requestKey = `${activeProfileId}_${campaignIdsKey}_${scopesKey}`;
         if (lastFetchedKeyRef.current === requestKey) {
             return;
         }
@@ -812,8 +1035,8 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
 
         ApiGetLatestCampaignHistory({
             profileId: activeProfileId,
-            campaignIds: uniqueCampaignIds,
-            historyScope: outsideHistoryScope,
+            campaignIds: campaignIdsKey.split(","),
+            historyScope: apiHistoryScope,
         }).then((res) => {
             if (isMounted && res?.isSuccess) {
                 const mapData = res?.data || {};
@@ -836,7 +1059,7 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
         });
 
         return () => { isMounted = false; };
-    }, [show, campaignIdsKey, uniqueCampaignIds, profileId, snapshot?.profileId, outsideHistoryScope]);
+    }, [show, campaignIdsKey, profileId, snapshot?.profileId, apiHistoryScope]);
 
     useEffect(() => {
         setSelectedRows([]);
@@ -844,64 +1067,126 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
         setCurrentPage(1);
     }, [show, snapshot?._id, adType]);
 
-    const fetchData = useCallback(async (targetPage = 1, targetPerPage = perPage, targetDateRange = dateRange, targetFilter = historyFilter) => {
+    const fetchData = useCallback(async (targetPage = 1, targetPerPage = perPage, targetDateRange = dateRange, targetFilter = historyFilter, keepRowsVisible = false) => {
         const ruleId = snapshot?.rule?._id || snapshot?._id || internalRule?._id;
         if (!ruleId) return;
+        // Refresh/pagination supersedes pending select-all even if dates stay equal.
+        selectAllRequestRef.current += 1;
+        setSelectAllLoading(false);
 
         const activeProfileId = profileId || snapshot?.profileId;
+        const isTargeting = (internalRule?.gridName || snapshot?.rule?.gridName) === "Targeting";
+        const activeTargetingFilters = targetingServerPaginated ? targetingFiltersRef.current : null;
         const payload = {
             profileId: activeProfileId,
-            page: targetPage,
-            perPage: targetPerPage,
-            filterType: targetFilter || "all",
+            ...(isTargeting && !activeTargetingFilters ? { filterType: "raw_all" } : {
+                page: targetPage,
+                perPage: targetPerPage,
+                filterType: targetFilter || "all",
+                ...activeTargetingFilters?.payload,
+            }),
         };
 
-        if (targetDateRange && targetDateRange[0] && targetDateRange[1]) {
-            payload.fromDate = toYMD(targetDateRange[0]);
-            payload.toDate = toYMD(targetDateRange[1]);
+        const requestDateRange = effectiveDateRangeRef.current;
+        if (requestDateRange?.[0] && requestDateRange?.[1]) {
+            payload.fromDate = toYMD(requestDateRange[0]);
+            payload.toDate = toYMD(requestDateRange[1]);
         }
 
-        setDateLoading(true);
+        const request = ++detailRequestRef.current;
+        detailQueryRef.current = { viewKey, page: targetPage, perPage: targetPerPage, dateRange: targetDateRange, filter: targetFilter };
+        if (activeTargetingFilters) lastRequestedTargetingFilterRef.current = activeTargetingFilters.key;
+        const isCurrentRequest = () => request === detailRequestRef.current && viewKeyRef.current === viewKey
+            && (!activeTargetingFilters || activeTargetingFilters.key === targetingFiltersRef.current.key);
+        const clearFailedTargetingPage = () => {
+            if (!activeTargetingFilters) return;
+            setInternalData([]);
+            setTotalRecords(0);
+            setLoadedTargetingFilterKey(activeTargetingFilters.key);
+        };
+        setDateLoading(!keepRowsVisible);
         try {
             const res = await ApiGetRecommendationData(ruleId, payload);
+            if (!isCurrentRequest()) return;
             if (res?.isSuccess) {
                 setInternalData(res.data || []);
+                if (activeTargetingFilters) setLoadedTargetingFilterKey(activeTargetingFilters.key);
                 const total = res?.totalRecords ?? res?.count ?? (res.data ? res.data.length : 0);
-                setInternalCount(total);
+                setTotalAllRecords(res.totalAllRecords ?? total);
+                setLatestNewCount(res?.newCount ?? res?.rule?.newCount ?? null);
                 setTotalRecords(total);
-                setCurrentPage(res?.currentPage || targetPage);
-                setPerPage(res?.perPage || targetPerPage);
+                setCurrentPage(isTargeting && !activeTargetingFilters ? targetPage : res?.currentPage || targetPage);
+                setPerPage(isTargeting && !activeTargetingFilters ? targetPerPage : res?.perPage || targetPerPage);
                 if (res?.rule) setInternalRule(res.rule);
+                if (!requestDateRange && res?.rule) {
+                    setDateRange(res.rule.reportDate === "LIFETIME" ? [null, null]
+                        : normalizeRecommendationDateRange([res.rule.fromDate, res.rule.toDate]) || [null, null]);
+                }
                 allFetchedDataRef.current = null;
             } else {
+                clearFailedTargetingPage();
                 Toast.error(res?.message || t("Failed to load recommendation data"));
             }
         } catch (err) {
+            if (!isCurrentRequest()) return;
+            clearFailedTargetingPage();
             console.error("Failed to load recommendation data:", err);
             Toast.error(t("Failed to load recommendation data"));
         } finally {
-            setDateLoading(false);
+            if (isCurrentRequest()) setDateLoading(false);
         }
-    }, [snapshot, internalRule, profileId, perPage, dateRange, historyFilter, t]);
+    }, [snapshot, internalRule, profileId, perPage, dateRange, historyFilter, viewKey, t, targetingServerPaginated]);
+
+    useEffect(() => {
+        if (!show || !targetingServerPaginated) return;
+        if (lastRequestedTargetingFilterRef.current === null) {
+            lastRequestedTargetingFilterRef.current = targetingFilterKey;
+            setLoadedTargetingFilterKey(targetingFilterKey);
+            return;
+        }
+        if (lastRequestedTargetingFilterRef.current === targetingFilterKey) return;
+        setSelectedRows([]);
+        allFetchedDataRef.current = null;
+        const timer = setTimeout(() => fetchData(1, perPage, dateRange, historyFilter), 250);
+        return () => clearTimeout(timer);
+    }, [show, targetingServerPaginated, targetingFilterKey, fetchData, perPage, dateRange, historyFilter]);
+
+    const handleRefreshModal = useCallback(async () => {
+        lastFetchedKeyRef.current = "";
+        allFetchedDataRef.current = null;
+        await fetchData(currentPage, perPage, dateRange, historyFilter);
+    }, [fetchData, currentPage, perPage, dateRange, historyFilter]);
 
     const handleDateChange = useCallback(async (value) => {
-        setDateRange(value);
+        const nextRange = normalizeRecommendationDateRange(value);
+        if (value !== null && !nextRange) return;
+        // Set synchronously before fetchData; React state updates are asynchronous.
+        effectiveDateRangeRef.current = nextRange;
+        setDateRange(nextRange);
+        setHasDateOverride(Boolean(nextRange));
+        selectAllRequestRef.current += 1;
+        setSelectAllLoading(false);
         allFetchedDataRef.current = null;
-        if (!value || !value[0] || !value[1]) return;
         setSelectedRows([]);
-        fetchData(1, perPage, value, historyFilter);
-    }, [fetchData, perPage, historyFilter]);
+        setCurrentPage(1);
+        setInternalData([]);
+        setTotalAllRecords(0);
+        setTotalRecords(0);
+        setLatestNewCount(0);
+        onDateRangeChange?.(nextRange);
+        fetchData(1, perPage, nextRange, historyFilter);
+    }, [fetchData, perPage, historyFilter, onDateRangeChange]);
 
     const handlePageChange = useCallback((newPage) => {
         setCurrentPage(newPage);
-        fetchData(newPage, perPage, dateRange, historyFilter);
-    }, [fetchData, perPage, dateRange, historyFilter]);
+        if (gridName !== "Targeting" || targetingServerPaginated) fetchData(newPage, perPage, dateRange, historyFilter);
+    }, [fetchData, perPage, dateRange, historyFilter, gridName, targetingServerPaginated]);
 
     const handlePerPageChange = useCallback((newSize) => {
         setPerPage(newSize);
         setCurrentPage(1);
-        fetchData(1, newSize, dateRange, historyFilter);
-    }, [fetchData, dateRange, historyFilter]);
+        if (gridName !== "Targeting" || targetingServerPaginated) fetchData(1, newSize, dateRange, historyFilter);
+    }, [fetchData, dateRange, historyFilter, gridName, targetingServerPaginated]);
 
     const handleRefresh = useCallback(() => {
         allFetchedDataRef.current = null;
@@ -917,11 +1202,13 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
     const getRowId = useCallback((row) => {
         if (!row) return "";
         if (gridName === "Campaign") return String(row.campaignId || row.campaignName || "");
-        if (gridName === "Placement") return `${row.campaignId}-${row.placement}`;
-        if (gridName === "Targeting") return `${row.campaignId}-${row.adGroupId}-${row.targetId || row.keywordId || row.targeting || ""}`;
+        if (gridName === "Placement") return `${row.campaignId}-${row.placement || row.placementType}`;
+        if (gridName === "Targeting") return `${row.campaignId}-${row.adGroupId}-${row.targetId || row.keywordId || row._id?.targetId || row._id?.keywordId || row.targeting || ""}`;
         if (gridName === "Search Term") return `${row.campaignId}-${row.adGroupId}-${row.searchTerm}`;
+        if (gridName === "Products") return `${row.campaignId}-${row.adGroupId}-${row.adId || row.asins || row.sku || ""}`;
         return String(row._id || `${row.campaignId}-${row.targetId || row.placement || ""}`);
     }, [gridName]);
+    const getGridRowId = useCallback(({ data }) => getRowId(data), [getRowId]);
 
     const refreshCheckboxCells = useCallback(() => {
         if (gridRef.current?.api) {
@@ -956,7 +1243,7 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
         setTimeout(refreshCheckboxCells, 0);
     }, [refreshCheckboxCells, getRowId]);
 
-    const totalCount = totalRecords || (snapshot?.totalRecords ?? snapshot?.count ?? (filteredData?.length || 0));
+    const totalCount = gridName === "Targeting" && !targetingServerPaginated ? filteredData.length : totalRecords ?? filteredData?.length ?? 0;
 
     const isAllTotalSelected = useMemo(() => {
         if (!totalCount || totalCount === 0 || selectedRows.length === 0) return false;
@@ -969,6 +1256,12 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
 
         if (isAllTotalSelected) {
             setSelectedRows([]);
+            setTimeout(refreshCheckboxCells, 0);
+            return;
+        }
+
+        if (gridName === "Targeting" && !targetingServerPaginated) {
+            setSelectedRows(filteredData);
             setTimeout(refreshCheckboxCells, 0);
             return;
         }
@@ -996,18 +1289,27 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
         const payload = {
             profileId: activeProfileId,
             page: 1,
-            perPage: totalCount,
+            perPage: targetingServerPaginated ? perPage : totalCount,
             filterType: historyFilter || "all",
+            ...(targetingServerPaginated ? { ...targetingFiltersRef.current.payload, selectAll: true } : {}),
         };
 
-        if (dateRange && dateRange[0] && dateRange[1]) {
-            payload.fromDate = toYMD(dateRange[0]);
-            payload.toDate = toYMD(dateRange[1]);
+        const requestDateRange = effectiveDateRangeRef.current;
+        if (requestDateRange?.[0] && requestDateRange?.[1]) {
+            payload.fromDate = toYMD(requestDateRange[0]);
+            payload.toDate = toYMD(requestDateRange[1]);
         }
 
+        const selectionRequest = ++selectAllRequestRef.current;
+        const detailVersion = detailRequestRef.current;
+        const activeScope = selectionScopeRef.current;
+        const isCurrentSelection = () => selectionRequest === selectAllRequestRef.current
+            && detailVersion === detailRequestRef.current && activeScope === selectionScopeRef.current
+            && viewKeyRef.current === viewKey;
         setSelectAllLoading(true);
         try {
             const res = await ApiGetRecommendationData(ruleId, payload);
+            if (!isCurrentSelection()) return;
             if (res?.isSuccess && Array.isArray(res?.data)) {
                 let allList = (res.data || []).map((item, index) => ({
                     ...item,
@@ -1030,12 +1332,12 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                     }
                 }
 
-                if (historyFilter === "less_than_one") {
+                if (!targetingServerPaginated && historyFilter === "less_than_one") {
                     allList = allList.filter((item) => {
                         const val = getUpdatedNumericValue(item, actions, gridName);
                         return val !== null && Number(val.toFixed(2)) < 1;
                     });
-                } else {
+                } else if (!targetingServerPaginated) {
                     allList = allList.filter((item) => {
                         const val = getUpdatedNumericValue(item, actions, gridName);
                         if (val === null) return true;
@@ -1050,12 +1352,13 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                 Toast.error(res?.message || t("Failed to select all records"));
             }
         } catch (err) {
+            if (!isCurrentSelection()) return;
             console.error("Failed to fetch all recommendation records:", err);
             Toast.error(t("Failed to select all records"));
         } finally {
-            setSelectAllLoading(false);
+            if (isCurrentSelection()) setSelectAllLoading(false);
         }
-    }, [totalCount, isAllTotalSelected, transformedData, snapshot, internalRule, profileId, dateRange, gridName, actions, historyFilter, refreshCheckboxCells, t]);
+    }, [totalCount, isAllTotalSelected, filteredData, transformedData, snapshot, internalRule, profileId, gridName, actions, historyFilter, refreshCheckboxCells, viewKey, t, targetingServerPaginated, perPage]);
 
     const handleApplyDaysFilter = useCallback(() => {
         const minVal = historyFilter === "exact_days" ? 0 : 1;
@@ -1076,11 +1379,11 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
             const val = Math.max(minVal, Number(filterDays) || (newFilter === "exact_days" ? 0 : 7));
             setFilterDays(val);
         }
-        if (newFilter === "less_than_one" || prevFilter === "less_than_one") {
+        if (gridName !== "Targeting" && (newFilter === "less_than_one" || prevFilter === "less_than_one")) {
             fetchData(1, perPage, dateRange, newFilter);
         }
         setTimeout(refreshCheckboxCells, 0);
-    }, [historyFilter, filterDays, perPage, dateRange, fetchData, refreshCheckboxCells]);
+    }, [historyFilter, filterDays, perPage, dateRange, fetchData, refreshCheckboxCells, gridName]);
 
     const handleResetFilter = useCallback(() => {
         const prevFilter = historyFilter;
@@ -1089,14 +1392,35 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
         setCurrentPage(1);
         setSelectedRows([]);
         allFetchedDataRef.current = null;
-        if (prevFilter === "less_than_one") {
+        if (gridName !== "Targeting" && prevFilter === "less_than_one") {
             fetchData(1, perPage, dateRange, "all");
         }
         setTimeout(refreshCheckboxCells, 0);
-    }, [historyFilter, perPage, dateRange, fetchData, refreshCheckboxCells]);
+    }, [historyFilter, perPage, dateRange, fetchData, refreshCheckboxCells, gridName]);
 
-    const handleScopeChange = useCallback((newScope) => {
-        setOutsideHistoryScope(newScope);
+    const toggleScope = useCallback((scopeVal) => {
+        setOutsideHistoryScopes((prev) => {
+            if (scopeVal === "all") {
+                if (prev.includes("all") || INDIVIDUAL_SCOPES.every((s) => prev.includes(s))) {
+                    return [];
+                } else {
+                    return ["all", ...INDIVIDUAL_SCOPES];
+                }
+            }
+
+            const isSelected = prev.includes(scopeVal);
+            let next;
+            if (isSelected) {
+                next = prev.filter((s) => s !== scopeVal && s !== "all");
+            } else {
+                const withoutAll = prev.filter((s) => s !== "all");
+                next = [...withoutAll, scopeVal];
+                if (INDIVIDUAL_SCOPES.every((s) => next.includes(s))) {
+                    next.push("all");
+                }
+            }
+            return next;
+        });
         setCurrentPage(1);
         setTimeout(refreshCheckboxCells, 0);
     }, [refreshCheckboxCells]);
@@ -1111,6 +1435,28 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
         numberCell: NumberCell,
         decimalCell: DecimalCell,
         isNewCell: IsNewCell,
+        targetTypeCell: ({ value, data }) => {
+            const type = String(value || "").trim().replace(/^keyword\s*[-:]\s*/i, "").toLowerCase();
+            if (["broad", "phrase", "exact"].includes(type)) {
+                return type[0].toUpperCase() + type.slice(1);
+            }
+            return isAutomaticTarget(data?.targeting, value) || isAutomaticTarget("", data?.keywordType)
+                ? "Auto"
+                : value;
+        },
+        targetingNameCell: ({ value, data }) => {
+            const adGroupName = data?.adGroupName || data?.adGroupDetails?.name;
+            return (
+                <div className="flex h-full min-w-0 flex-col justify-center leading-tight">
+                    <span className="truncate" title={value}>{value || "—"}</span>
+                    {adGroupName && (
+                        <span className="truncate text-xs text-slate-600 dark:text-slate-400" title={adGroupName}>
+                            <strong>Ad Group:</strong> {adGroupName}
+                        </span>
+                    )}
+                </div>
+            );
+        },
 
         // Clickable Campaign Name navigation - Opens Campaign View in a new tab
         campaignNameCell: ({ value, data }) => {
@@ -1121,7 +1467,11 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
             const handleCampaignClick = (e) => {
                 e.stopPropagation();
                 e.preventDefault();
-                openCampaignViewInNewTab(data, campaignName, { campaignId });
+                openCampaignViewInNewTab(data, campaignName, {
+                    campaignId,
+                    fromDate: rule?.reportDate === "LIFETIME" && !hasDateOverride ? undefined : toYMD(dateRange?.[0]),
+                    toDate: rule?.reportDate === "LIFETIME" && !hasDateOverride ? undefined : toYMD(dateRange?.[1]),
+                });
             };
 
             return (
@@ -1153,7 +1503,8 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
         // Campaign Status Change: e.g. [Enabled] → [Paused]
         campaignStatusCell: ({ value, data }) => {
             const action = actions.find((a) => ['CampaignEnable', 'CampaignPause'].includes(a.actionName));
-            const currentStatus = value || data?.campaignStatus || "ENABLED";
+            const isOob = data?.isOutOfBudget || value === "OUT_OF_BUDGET" || data?.campaignStatus === "OUT_OF_BUDGET" || data?.status === "OUT_OF_BUDGET";
+            const currentStatus = isOob ? "OUT_OF_BUDGET" : (value || data?.campaignStatus || data?.status || "ENABLED");
             if (!action) {
                 return <StatusCell value={currentStatus} />;
             }
@@ -1226,7 +1577,7 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
             const actionVal = parseFloat(action.actionValue || 0);
             let diff = actionVal;
             if (action.actionValueType === "Percentage") {
-                diff = (currBid * actionVal) / 100;
+                diff = currBid === 0 ? actionVal : (currBid * actionVal) / 100;
             }
 
             let newBid = currBid;
@@ -1263,19 +1614,10 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
 
             const action = actions.find((a) => ['IncreaseBid', 'DecreaseBid', 'SetBid'].includes(a.actionName));
             if (!action) {
-                return <span>{CurrencyCode(currBid)}</span>;
+                return <span>{CurrencyCode(currBid, currencyCode)}</span>;
             }
 
-            const actionVal = parseFloat(action.actionValue || 0);
-            let diff = actionVal;
-            if (action.actionValueType === "Percentage") {
-                diff = (currBid * actionVal) / 100;
-            }
-
-            let newBid = currBid;
-            if (action.actionName === "IncreaseBid") newBid = currBid + diff;
-            if (action.actionName === "DecreaseBid") newBid = Math.max(0.02, currBid - diff);
-            if (action.actionName === "SetBid") newBid = actionVal;
+            const newBid = getProposedBid(currBid, action) ?? currBid;
 
             const isPositive = newBid > currBid;
             const isNegative = newBid < currBid;
@@ -1287,10 +1629,10 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
 
             return (
                 <div className="flex items-center gap-1.5 whitespace-nowrap font-medium text-xs">
-                    <span className="text-slate-700 dark:text-slate-200 font-semibold">{CurrencyCode(currBid)}</span>
+                    <span className="text-slate-700 dark:text-slate-200 font-semibold">{CurrencyCode(currBid, currencyCode)}</span>
                     <span className="text-slate-400 dark:text-slate-500 font-bold select-none">→</span>
                     <span className={`font-bold border px-1.5 py-0.5 rounded ${badgeClass}`}>
-                        {CurrencyCode(newBid)}
+                        {CurrencyCode(newBid, currencyCode)}
                     </span>
                 </div>
             );
@@ -1365,29 +1707,30 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                     historyInfo = historyMap[`${cid}_placement`] || null;
                 }
             } else if (targeting) {
-                if (matchType) {
-                    const matchKey = getTargetHistoryKey(cid, targeting, matchType);
-                    historyInfo = historyMap[matchKey] || null;
-                } else {
-                    const targetKey = `${cid}_${String(targeting).toLowerCase().trim()}`;
-                    historyInfo = historyMap[targetKey] || null;
-                }
+                historyInfo = getTargetHistoryInfo(historyMap, cid, targeting, matchType, data?.targetId || data?._id?.targetId);
             } else {
                 historyInfo = historyMap[String(cid)] || historyMap[Number(cid)] || null;
             }
             const latestDate = historyInfo?.latestCreatedAt;
 
+            const isAuto =
+                ["close-match", "loose-match", "complements", "substitutes", "similar-product", "(_targeting_auto_)"].includes(String(targeting || "").toLowerCase().trim()) ||
+                String(matchType || "").toUpperCase().includes("PREDEFINED") ||
+                String(matchType || "").toUpperCase().startsWith("AUTOMATIC");
+
             const handleHistoryClick = (e) => {
                 e.stopPropagation();
                 e.preventDefault();
+                setScopePopoverOpen(false);
                 setSelectedHistoryCampaign({
                     campaignId: cid,
                     campaignName: cname,
                     profileId: data?.profileId || data?.profileSendID || profileId || snapshot?.profileId,
                     adType: data?.adType || adType || "SP",
                     gridName: gridName,
+                    targetId: data?.targetId || data?._id?.targetId,
                     targeting: targeting,
-                    matchType: matchType,
+                    matchType: isAuto ? undefined : matchType,
                     placement: data?.placement,
                     ruleName: rule?.ruleName || snapshot?.ruleName,
                     actions: actions,
@@ -1432,7 +1775,7 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                 </button>
             );
         },
-    }), [actions, navigate, onHide, t, adType, profileId, snapshot]);
+    }), [actions, navigate, onHide, t, adType, profileId, snapshot, dateRange, rule?.reportDate, hasDateOverride, currencyCode]);
 
     const canUpdate = PermissionCheck(SYSTEM_PAGES.RECOMMENDATION, PAGE_ACTIONS.UPDATE);
 
@@ -1488,8 +1831,10 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                 pinned: col.pinned || undefined,
                 suppressMovable: col.suppressMovable || (col.pinned ? true : undefined),
                 lockPinned: col.lockPinned || (col.pinned ? true : undefined),
-                lockPosition: col.lockPosition || (col.pinned ? "right" : undefined),
+                lockPosition: col.lockPosition || (col.pinned === "right" ? "right" : col.pinned === "left" ? "left" : undefined),
                 cellStyle: col.cellStyle || undefined,
+                lockVisible: col.lockVisible || undefined,
+                isDefault: col.isDefault || undefined,
             };
 
             if (col.wrapText) base.wrapText = true;
@@ -1502,11 +1847,69 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
             return base;
         });
 
+        // Under the combined "All" view, items span ad types — surface each
+        // row's type so SP/SB/SD items stay distinguishable.
+        const adTypeColumn = {
+            field: "adType",
+            headerName: "Type",
+            minWidth: 80,
+            width: 85,
+            maxWidth: 100,
+            sortable: true,
+            filter: false,
+            cellStyle: { display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 600 },
+            valueFormatter: (p) => String(p.value || "").toUpperCase(),
+        };
+
+        const hasActions = actions && actions.length > 0;
+        const firstTwo = mappedColumns.slice(0, 2);
+        const rest = mappedColumns.slice(2);
+        const searchTermsColumn = {
+            field: "targetSearchTerms",
+            headerName: t("Search Terms"),
+            minWidth: 142,
+            sortable: false,
+            filter: false,
+            cellRenderer: ({ data }) => {
+                const rowAdType = String(data?.adType || rule?.adType || adType || "").toUpperCase();
+                const targetId = data?.targetId || data?.keywordId || data?._id?.targetId || data?._id?.keywordId;
+                const campaignId = data?.campaignId || data?._id?.campaignId;
+                const adGroupId = data?.adGroupId || data?._id?.adGroupId;
+                if (!["SP", "SB"].includes(rowAdType) || !targetId || !campaignId || !adGroupId) return null;
+                const isFloorBleed = (Number(data?.targetingBid || data?.keywordBid || 0) <= (minimumBid || 1)) && Number(data?.acos || 0) > 40;
+                return (
+                    <div className="flex items-center h-full">
+                        <button
+                            type="button"
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold shadow-sm transition-all focus-visible:ring-2 focus-visible:ring-sky-500 cursor-pointer ${isFloorBleed
+                                ? "border border-amber-400/80 dark:border-amber-600/70 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50"
+                                : "border border-sky-300/80 dark:border-sky-700/60 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-[#38bdf8] hover:bg-sky-100 dark:hover:bg-sky-900/50"}`}
+                            title={isFloorBleed ? t("Floor bid reached with high ACoS — check search terms") : t("View Search Terms")}
+                            onClick={(event) => {
+                                event.stopPropagation();
+                                setSearchTermsDrawer({
+                                    scopeKey: drawerScopeKey,
+                                    trigger: event.currentTarget,
+                                    target: { ...data, targetId, campaignId, adGroupId },
+                                    scope: { configId: rule?.configId, profileId: profileId || snapshot?.profileId, adType: rowAdType, fromDate, toDate },
+                                });
+                            }}
+                        >
+                            <FiSearch size={12} className={isFloorBleed ? "text-amber-600 dark:text-amber-400" : "text-sky-600 dark:text-[#38bdf8]"} aria-hidden="true" />
+                            {t("Search Terms")}
+                        </button>
+                    </div>
+                );
+            },
+        };
         return [
-            ...(canUpdate ? [checkboxColumn] : []),
-            ...mappedColumns
+            ...(canUpdate && hasActions ? [checkboxColumn] : []),
+            ...firstTwo,
+            ...(adType === "All" ? [adTypeColumn] : []),
+            ...(gridName === "Targeting" && historyFilter === "less_than_one" ? [searchTermsColumn] : []),
+            ...rest
         ];
-    }, [gridName, cellRendererMap, canUpdate, getRowId, toggleAll, headerCheckboxEvents, toggleRow]);
+    }, [gridName, cellRendererMap, canUpdate, getRowId, toggleAll, headerCheckboxEvents, toggleRow, actions, adType, rule?.adType, rule?.configId, profileId, snapshot?.profileId, fromDate, toDate, drawerScopeKey, historyFilter, t]);
 
     const defaultColDef = useMemo(() => ({
         flex: 0,
@@ -1523,11 +1926,13 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
             case "Placement": return "Placement Performance Data";
             case "Targeting": return "Targeting Performance Data";
             case "Search Term": return "Search Term Performance Data";
+            case "Products": return "Products Performance Data";
             default: return "Performance Data";
         }
     };
 
     const isApplyingRef = useRef(false);
+    const applyOperationRef = useRef(null);
 
     const handleApplyClick = () => {
         if (applyLoading || isApplyingRef.current) return;
@@ -1535,6 +1940,7 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
             Toast.error(t("Please select at least one campaign to apply."));
             return;
         }
+        applyOperationRef.current = null;
         setShowReviewModal(true);
     };
 
@@ -1558,19 +1964,82 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
         setApplyLoading(true);
 
         try {
-            const res = await ApiApplyRuleRecommendation(ruleId, { profileId, items: selectedRows });
+            const signature = JSON.stringify([ruleId, profileId, adType, selectedRows]);
+            if (applyOperationRef.current?.signature !== signature) {
+                applyOperationRef.current = { signature, operationId: crypto.randomUUID() };
+            }
+            const { operationId } = applyOperationRef.current;
+            const applyOne = (items, headerType) =>
+                ApiApplyRuleRecommendation(
+                    ruleId,
+                    { profileId, items, operationId },
+                    headerType && ["SP", "SB", "SD"].includes(headerType) ? { headers: { adType: headerType } } : {}
+                );
 
-            if (res?.isSuccess && res?.data?.isSuccess) {
-                Toast.success(res?.data?.message || "Recommendation applied successfully");
+            // The apply endpoint accepts one ad type per request.
+            const rowAdType = (row) => adType === "All"
+                ? (["SP", "SB", "SD"].includes(row.adType) ? row.adType : "SP")
+                : adType;
+            const groups = new Map();
+            for (const row of selectedRows) {
+                const type = rowAdType(row);
+                if (!groups.has(type)) groups.set(type, []);
+                groups.get(type).push(row);
+            }
+            const rowKey = (row, type = rowAdType(row)) => `${type}:${getRowId(row)}`;
+            const entries = [...groups.entries()];
+            const responses = await Promise.allSettled(entries.map(([type, items]) => applyOne(items, type)));
+            const confirmed = new Set();
+            const completed = new Set();
+            let errorMessage;
+            let successMessage;
+            responses.forEach((response, index) => {
+                const [type, rows] = entries[index];
+                const result = response.status === "fulfilled" ? response.value : null;
+                const outcome = result?.data;
+                if (Array.isArray(outcome?.appliedItems)) {
+                    const requested = new Set(rows.map((row) => rowKey(row)));
+                    for (const item of outcome.appliedItems) {
+                        const key = rowKey(item, type);
+                        if (!requested.has(key)) continue;
+                        confirmed.add(key);
+                        completed.add(key);
+                    }
+                } else if (result?.isSuccess && outcome?.isSuccess) {
+                    // Older responses cannot identify which rows should show a tag.
+                    for (const row of rows) completed.add(rowKey(row));
+                }
+                if (result?.isSuccess && outcome?.isSuccess) successMessage = outcome.message || result.message;
+                else errorMessage ??= outcome?.message || result?.message;
+            });
+
+            if (viewKeyRef.current !== viewKey) return;
+            if (completed.size > 0) {
+                applyOperationRef.current = null;
                 setShowReviewModal(false);
-                setSelectedRows([]);
-                lastFetchedKeyRef.current = "";
-                await fetchData(currentPage, perPage, dateRange);
-                if (typeof refreshGrid === "function") {
-                    refreshGrid();
+                setSelectedRows((previous) => previous.filter((row) => !completed.has(rowKey(row))));
+                setInternalData((previous) => previous.map((row) => confirmed.has(rowKey(row))
+                    ? { ...row, appliedPendingSync: true } : row));
+                setTimeout(refreshCheckboxCells, 0);
+                if (completed.size < selectedRows.length) {
+                    Toast.warning(t("Some recommendations were applied. Check the remaining selected items."));
+                } else {
+                    Toast.success(successMessage || t("Recommendation applied successfully"));
                 }
             } else {
-                Toast.error(res?.data?.message || "Failed to apply recommendation");
+                Toast.error(errorMessage || t("Failed to apply recommendation"));
+            }
+
+            allFetchedDataRef.current = null;
+            lastFetchedKeyRef.current = "";
+            const latestQuery = detailQueryRef.current;
+            if (latestQuery?.viewKey === viewKey) {
+                await fetchData(latestQuery.page, latestQuery.perPage, latestQuery.dateRange, latestQuery.filter, true);
+            } else {
+                await fetchData(currentPage, perPage, dateRange, historyFilter, true);
+            }
+            if (completed.size > 0 && typeof refreshGrid === "function") {
+                refreshGrid();
             }
         } catch (error) {
             console.error("Error applying recommendation:", error);
@@ -1601,8 +2070,12 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                     {/* ── Header ── */}
                     <div className="flex flex-col w-full pb-4 border-b border-slate-100 dark:border-white/10 pr-8">
                         {/* Row 1: Rule name */}
-                        <div style={{ fontSize: 18, fontWeight: 700, color: isDark ? "#ffffff" : "#1e293b", marginBottom: 10, lineHeight: 1.3 }}>
-                            {rule?.ruleName || "Recommendation"}
+                        <div className="flex items-center gap-2.5 flex-wrap" style={{ marginBottom: 10 }}>
+                            <div style={{ fontSize: 18, fontWeight: 700, color: isDark ? "#ffffff" : "#1e293b", lineHeight: 1.3 }}>
+                                {rule?.ruleName || "Recommendation"}
+                            </div>
+                            {/* Tags are read-only here; they are edited in Recommendation Configuration */}
+                            <TagList tags={rule?.tags} max={6} isDark={isDark} />
                         </div>
 
                         {/* Row 2: Badges LEFT | Date picker RIGHT */}
@@ -1613,8 +2086,22 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                                     {gridName || "Unknown"}
                                 </span>
                                 <span className="bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-white/8 px-3 py-1 rounded-full text-xs font-semibold">
-                                    Total: {totalRecords || transformedData.length} items
+                                    Total: {targetingServerPaginated ? totalAllRecords : totalRecords || transformedData.length} items
                                 </span>
+                                {displayNewCount > 0 && (
+                                    <button
+                                        type="button"
+                                        onClick={() => handleFilterChange(historyFilter === "new_only" ? "all" : "new_only")}
+                                        title={historyFilter === "new_only" ? t("Show all recommendations") : t("Filter to show only new recommendations")}
+                                        className={`px-3 py-1 rounded-full text-xs font-semibold cursor-pointer transition-all flex items-center gap-1 ${historyFilter === "new_only"
+                                                ? "bg-emerald-600 text-white shadow-sm ring-2 ring-emerald-500/40"
+                                                : "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25"
+                                            }`}
+                                    >
+                                        <span>+{displayNewCount} {t("new")}</span>
+                                        {historyFilter === "new_only" && <span className="text-[10px] opacity-80">✕</span>}
+                                    </button>
+                                )}
                                 {selectedRows.length > 0 && (
                                     <span className="bg-emerald-500/10 dark:bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 dark:border-emerald-500/25 px-3 py-1 rounded-full text-xs font-semibold">
                                         Selected: {selectedRows.length}
@@ -1628,12 +2115,15 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                                     <div className="w-4 h-4 border-2 border-slate-200 border-t-sky-500 dark:border-white/10 dark:border-t-[#38bdf8] rounded-full animate-spin" />
                                 )}
                                 <DateRangePicker
+                                    id="recommendation-modal-date-range"
+                                    ariaLabel={t("Recommendation detail date range")}
                                     className="w-full sm:w-[260px]"
                                     style={{ minWidth: 210, height: 34 }}
                                     ranges={predefinedRanges}
                                     value={dateRange}
                                     placeholder={t("Select Date")}
                                     onChange={handleDateChange}
+                                    persistGlobalDate={false}
                                     placement="bottomEnd"
                                     format="yyyy-MM-dd"
                                     cleanable={false}
@@ -1656,7 +2146,7 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                                 {lookbackLabel && (
                                     <span
                                         className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/20 shadow-sm"
-                                        title={t("Configured lookback period: {{val}}", { val: lookbackLabel })}
+                                        title={hasDateOverride ? t("Performance filtered by the selected date range") : t("Configured lookback period: {{val}}", { val: lookbackLabel })}
                                     >
                                         <FiCalendar size={11} className="text-indigo-500 flex-shrink-0" />
                                         <span>{t(lookbackLabel)}</span>
@@ -1669,16 +2159,37 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                                                 AND
                                             </span>
                                         )}
-                                        <span
-                                            className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold bg-sky-500/10 text-sky-700 dark:text-[#38bdf8] border border-sky-500/25 shadow-sm"
-                                            title={cond.text}
-                                        >
-                                            <span className="font-bold">{cond.type}</span>
-                                            <span className="font-mono text-slate-500 dark:text-slate-400 font-bold">{cond.op}</span>
-                                            <span className="font-mono font-bold text-sky-600 dark:text-sky-300">{cond.val}</span>
-                                        </span>
+                                        {cond.isOob ? (
+                                            <span
+                                                className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/25 shadow-sm"
+                                                title={cond.text}
+                                            >
+                                                <span className="font-bold">{cond.type}</span>
+                                            </span>
+                                        ) : (
+                                            <span
+                                                className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold bg-sky-500/10 text-sky-700 dark:text-[#38bdf8] border border-sky-500/25 shadow-sm"
+                                                title={cond.text}
+                                            >
+                                                <span className="font-bold">{cond.type}</span>
+                                                <span className="font-mono text-slate-500 dark:text-slate-400 font-bold">{cond.op}</span>
+                                                <span className="font-mono font-bold text-sky-600 dark:text-sky-300">{cond.val}</span>
+                                            </span>
+                                        )}
                                     </div>
                                 ))}
+                            </div>
+                        )}
+
+                        {/* Note when no actions are configured or Out of Budget rule */}
+                        {actions.length === 0 && (
+                            <div className="flex flex-wrap items-center gap-2 mt-2.5">
+                                <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs shadow-sm">
+                                    <FiInfo className="text-amber-500 flex-shrink-0" size={14} />
+                                    <span className="font-medium">
+                                        {t("Note: It was show only for out of budget")}
+                                    </span>
+                                </div>
                             </div>
                         )}
 
@@ -1724,92 +2235,133 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                             </span>
                             {historyFilter !== "all" && historyFilter !== "less_than_one" && (
                                 <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/10 text-sky-600 dark:text-[#38bdf8] border border-sky-500/20">
-                                    {t("Filtered: {{count}} of {{total}}", { count: filteredData.length, total: transformedData.length })}
+                                    {t("Filtered: {{count}} of {{total}}", { count: totalCount, total: targetingServerPaginated ? totalAllRecords : transformedData.length })}
                                 </span>
                             )}
-                            {canUpdate && displayData.length > 0 && (
-                                <button
-                                    type="button"
+                            {canUpdate && actions && actions.length > 0 && displayData.length > 0 && (
+                                <RecommendationBulkSelection
                                     id="recommendation-select-all-total-btn"
-                                    onClick={handleSelectAllPagesToggle}
-                                    disabled={selectAllLoading}
-                                    className={`inline-flex items-center gap-2 px-3 py-1 rounded-xl text-xs font-semibold border transition-all duration-150 cursor-pointer shadow-sm active:scale-95 disabled:opacity-50 disabled:cursor-wait ${
-                                        isAllTotalSelected
-                                            ? "bg-sky-500 text-white border-sky-600 dark:bg-sky-600 dark:border-sky-500 hover:bg-sky-600"
-                                            : "bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200/90 dark:border-white/10 hover:border-sky-500/50 hover:bg-sky-50/50 dark:hover:bg-white/5"
-                                    }`}
-                                    title={isAllTotalSelected ? t("Deselect all records") : t("Select all {{count}} records", { count: totalCount })}
-                                >
-                                    {selectAllLoading ? (
-                                        <div className="w-3.5 h-3.5 border-2 border-slate-300 border-t-sky-500 rounded-full animate-spin flex-shrink-0" />
-                                    ) : (
-                                        <StyledCheckbox
-                                            checked={isAllTotalSelected}
-                                            onChange={handleSelectAllPagesToggle}
-                                        />
-                                    )}
-                                    <span>
-                                        {selectAllLoading
-                                            ? t("Selecting all...")
-                                            : isAllTotalSelected
-                                                ? t("Deselect All")
-                                                : t("Select All")}
-                                    </span>
-                                    <span
-                                        className={`px-1.5 py-0.5 rounded-full text-[11px] font-bold ${
-                                            isAllTotalSelected
-                                                ? "bg-white/25 text-white"
-                                                : "bg-sky-500/10 text-sky-600 dark:bg-sky-500/20 dark:text-[#38bdf8]"
-                                        }`}
-                                    >
-                                        {selectedRows.length > 0 && isAllTotalSelected
-                                            ? `${selectedRows.length} / ${totalCount}`
-                                            : totalCount.toLocaleString()}
-                                    </span>
-                                </button>
+                                    allSelected={isAllTotalSelected}
+                                    selectedCount={selectedRows.length}
+                                    totalCount={totalCount}
+                                    loading={selectAllLoading}
+                                    onToggle={handleSelectAllPagesToggle}
+                                />
                             )}
                         </div>
 
                         {/* Filter controls right where red box is */}
                         <div className="flex items-center gap-2 flex-wrap">
-                            {/* History Scope Filter */}
-                            <Select
-                                value={outsideHistoryScope}
-                                onValueChange={(val) => handleScopeChange(val)}
+                            <button
+                                type="button"
+                                id="recommendation-modal-refresh-btn"
+                                onClick={handleRefreshModal}
+                                disabled={dateLoading}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-200/90 dark:border-white/10 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-sky-500/50 hover:bg-sky-50/50 dark:hover:bg-white/5 transition-all duration-150 cursor-pointer shadow-sm active:scale-95 disabled:opacity-50 disabled:cursor-wait"
+                                title={t("Refresh recommendations")}
                             >
-                                <SelectTrigger
-                                    id="recommendation-outside-history-scope"
-                                    className="w-auto min-w-[210px] h-[34px] px-3 text-xs font-medium bg-white dark:bg-[#1e293b]/70 border border-slate-200 dark:border-white/10 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1e293b] focus:outline-none focus:ring-1 focus:ring-sky-500 shadow-sm cursor-pointer gap-2 transition-colors"
-                                >
-                                    <SelectValue>
-                                        {outsideHistoryScope === "recommendation"
-                                            ? t("Recommendation History")
-                                            : outsideHistoryScope === "dayparting"
-                                            ? t("Dayparting History")
-                                            : outsideHistoryScope === "other"
-                                            ? t("Other History")
-                                            : t("All History")}
-                                    </SelectValue>
-                                </SelectTrigger>
-                                <SelectContent className="z-[100000]">
-                                    <SelectItem value="recommendation" className="text-xs font-medium cursor-pointer">
-                                        {t("Recommendation History")}
-                                    </SelectItem>
-                                    <SelectItem value="dayparting" className="text-xs font-medium cursor-pointer">
-                                        {t("Dayparting History")}
-                                    </SelectItem>
-                                    <SelectItem value="other" className="text-xs font-medium cursor-pointer">
-                                        {t("Other History")}
-                                    </SelectItem>
-                                    <SelectItem value="all" className="text-xs font-medium cursor-pointer">
-                                        {t("All History")}
-                                    </SelectItem>
-                                </SelectContent>
-                            </Select>
+                                <FiRefreshCw className={`text-slate-500 dark:text-slate-400 ${dateLoading ? "animate-spin" : ""}`} size={12} />
+                                <span>{t("Refresh")}</span>
+                            </button>
+
+                            {/* Campaign Search Filter */}
+                            <div className="relative min-w-[200px] max-w-[260px]">
+                                <FiSearch className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={13} />
+                                <input
+                                    type="text"
+                                    placeholder={t("Search campaign...")}
+                                    value={campaignSearch}
+                                    onChange={(e) => {
+                                        setCampaignSearch(e.target.value);
+                                        setCurrentPage(1);
+                                    }}
+                                    className="w-full h-[34px] pl-8 pr-7 text-xs bg-white dark:bg-[#1e293b]/70 border border-slate-200 dark:border-white/10 rounded-lg text-slate-700 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-sky-500 shadow-sm"
+                                />
+                                {campaignSearch && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setCampaignSearch("");
+                                            setCurrentPage(1);
+                                        }}
+                                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                                    >
+                                        <FiX size={12} />
+                                    </button>
+                                )}
+                            </div>
+
+                            {/* History Scope Multi-Select Dropdown */}
+                            <Popover
+                                open={scopePopoverOpen && !showHistoryModal && !showReviewModal}
+                                onOpenChange={setScopePopoverOpen}
+                            >
+                                <PopoverTrigger asChild>
+                                    <button
+                                        id="recommendation-outside-history-scope"
+                                        type="button"
+                                        className="w-auto min-w-[195px] h-[34px] px-3 text-xs font-medium bg-white dark:bg-[#1e293b]/70 border border-slate-200 dark:border-white/10 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1e293b] focus:outline-none focus:ring-1 focus:ring-sky-500 shadow-sm cursor-pointer gap-2 transition-colors flex items-center justify-between"
+                                    >
+                                        <div className="flex items-center gap-1.5 truncate">
+                                            <FiClock size={13} className="text-slate-400 dark:text-slate-400 shrink-0" />
+                                            <span className="truncate">
+                                                {outsideHistoryScopes.includes("all") || INDIVIDUAL_SCOPES.every((s) => outsideHistoryScopes.includes(s))
+                                                    ? t("All History")
+                                                    : outsideHistoryScopes.length === 0
+                                                        ? t("Select History")
+                                                        : outsideHistoryScopes.length === 1
+                                                            ? scopeOptions.find((o) => o.value === outsideHistoryScopes[0])?.label || t("History")
+                                                            : t("{{count}} Selected", { count: outsideHistoryScopes.filter((s) => s !== "all").length })}
+                                            </span>
+                                        </div>
+                                        <FiChevronDown size={14} className="shrink-0 opacity-70" />
+                                    </button>
+                                </PopoverTrigger>
+                                <PopoverContent className="w-56 p-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl rounded-xl z-[1050]">
+                                    <div className="space-y-0.5">
+                                        {/* All History option */}
+                                        <div
+                                            onClick={() => toggleScope("all")}
+                                            className={`flex items-center justify-between px-2.5 py-2 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${outsideHistoryScopes.includes("all") || INDIVIDUAL_SCOPES.every((s) => outsideHistoryScopes.includes(s))
+                                                ? "bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300"
+                                                : "text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                                }`}
+                                        >
+                                            <span>{t("All History")}</span>
+                                            <StyledCheckbox
+                                                checked={outsideHistoryScopes.includes("all") || INDIVIDUAL_SCOPES.every((s) => outsideHistoryScopes.includes(s))}
+                                                onChange={() => toggleScope("all")}
+                                            />
+                                        </div>
+                                        <div className="h-px bg-slate-200 dark:bg-slate-800 my-1" />
+                                        {/* Individual scopes */}
+                                        {INDIVIDUAL_SCOPES.map((scopeVal) => {
+                                            const opt = scopeOptions.find((o) => o.value === scopeVal);
+                                            const isChecked = outsideHistoryScopes.includes(scopeVal);
+                                            return (
+                                                <div
+                                                    key={scopeVal}
+                                                    onClick={() => toggleScope(scopeVal)}
+                                                    className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-colors ${isChecked
+                                                        ? "bg-sky-50/50 dark:bg-sky-950/20 text-sky-700 dark:text-sky-300"
+                                                        : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                                        }`}
+                                                >
+                                                    <span>{opt?.label}</span>
+                                                    <StyledCheckbox
+                                                        checked={isChecked}
+                                                        onChange={() => toggleScope(scopeVal)}
+                                                    />
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </PopoverContent>
+                            </Popover>
 
                             {/* Campaign / History Filter */}
                             <Select
-                                value={historyFilter}
+                                value={historyFilter === "new_only" ? "all" : historyFilter}
                                 onValueChange={(val) => handleFilterChange(val)}
                             >
                                 <SelectTrigger
@@ -1819,17 +2371,17 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                                     <div className="flex items-center gap-2 truncate">
                                         <FiFilter size={13} className="text-slate-400 dark:text-slate-400 shrink-0" />
                                         <SelectValue>
-                                            {historyFilter === "all"
+                                            {historyFilter === "all" || historyFilter === "new_only"
                                                 ? t("All Campaigns")
                                                 : historyFilter === "less_than_one"
-                                                ? t("Show Data Less Than 1")
-                                                : historyFilter === "unchanged"
-                                                ? t("Unchanged Campaigns (No History)")
-                                                : historyFilter === "before_days"
-                                                ? t("Changed Before")
-                                                : historyFilter === "exact_days"
-                                                ? t("Exact Match")
-                                                : t("Filter")}
+                                                    ? t("Bids Below Marketplace Minimum")
+                                                    : historyFilter === "unchanged"
+                                                        ? t("Unchanged Campaigns (No History)")
+                                                        : historyFilter === "before_days"
+                                                            ? t("Changed Before")
+                                                            : historyFilter === "exact_days"
+                                                                ? t("Exact Match")
+                                                                : t("Filter")}
                                         </SelectValue>
                                     </div>
                                 </SelectTrigger>
@@ -1837,9 +2389,11 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                                     <SelectItem value="all" className="text-xs font-medium cursor-pointer">
                                         {t("All Campaigns")}
                                     </SelectItem>
-                                    <SelectItem value="less_than_one" className="text-xs font-medium cursor-pointer">
-                                        {t("Show Data Less Than 1")}
-                                    </SelectItem>
+                                    {gridName === "Targeting" && minimumBid != null && (
+                                        <SelectItem value="less_than_one" className="text-xs font-medium cursor-pointer">
+                                            {t("Bids Below Marketplace Minimum")}
+                                        </SelectItem>
+                                    )}
                                     <SelectItem value="unchanged" className="text-xs font-medium cursor-pointer">
                                         {t("Unchanged Campaigns (No History)")}
                                     </SelectItem>
@@ -1891,7 +2445,17 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
 
                     {/* ── Body ── */}
                     <div className="flex-1 overflow-hidden py-1 flex flex-col min-h-0">
-                        {(externalLoading || (dateLoading && displayData.length === 0)) ? (
+                        {historyFilter === "less_than_one" && (
+                            <div className="mb-2 px-3.5 py-2.5 rounded-xl bg-amber-500/10 dark:bg-amber-500/15 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs flex items-center gap-2.5 shadow-sm animate-in fade-in duration-200 shrink-0">
+                                <FiInfo className="text-amber-500 shrink-0" size={16} />
+                                <span className="font-medium">
+                                    {minimumBid == null
+                                        ? t("Minimum bid is unavailable for this marketplace.")
+                                        : t("The minimum bid for this marketplace is {{minimum}}.", { minimum: minimumBidLabel })}
+                                </span>
+                            </div>
+                        )}
+                        {(externalLoading || targetingFilterPending || (dateLoading && displayData.length === 0)) ? (
                             <div className="text-center py-12 flex flex-col items-center justify-center">
                                 <div className="w-8 h-8 border-3 border-slate-100 border-t-sky-500 dark:border-white/5 dark:border-t-[#38bdf8] rounded-full animate-spin mb-3" />
                                 <span className="text-sm font-medium text-slate-500 dark:text-white/50">{t("Loading data...")}</span>
@@ -1919,9 +2483,10 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                                     height={"calc(86vh - 430px)"}
                                     minHeight={"240px"}
                                     rowData={displayData}
+                                    getRowId={getGridRowId}
                                     columnDefs={columnDefs}
                                     defaultColDef={defaultColDef}
-                                    totalRecords={totalRecords || filteredData.length}
+                                    totalRecords={totalCount}
                                     perPage={perPage}
                                     currentPage={currentPage}
                                     onPageChange={handlePageChange}
@@ -1945,7 +2510,7 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                         >
                             Close
                         </button>
-                        {PermissionCheck(SYSTEM_PAGES.RECOMMENDATION, PAGE_ACTIONS.UPDATE) && (
+                        {PermissionCheck(SYSTEM_PAGES.RECOMMENDATION, PAGE_ACTIONS.UPDATE) && actions && actions.length > 0 && (
                             <button
                                 id="recommandation-review"
                                 onClick={handleApplyClick}
@@ -1968,6 +2533,15 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                 </DialogContent>
             </Dialog>
 
+            {activeDrawer && (
+                <TargetSearchTermsDrawer
+                    target={activeDrawer.target}
+                    scope={activeDrawer.scope}
+                    currencyCode={currencyCode}
+                    onClose={closeSearchTerms}
+                />
+            )}
+
             {/* Campaign History Modal (Last 30 Days) */}
             {showHistoryModal && selectedHistoryCampaign && (
                 <CampaignHistoryModal
@@ -1984,7 +2558,7 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                     ruleName={selectedHistoryCampaign.ruleName || rule?.ruleName || snapshot?.ruleName}
                     actions={selectedHistoryCampaign.actions || actions}
                     recommendationData={selectedHistoryCampaign.rowData}
-                    initialHistoryScope={outsideHistoryScope}
+                    initialHistoryScope={isAllScope ? "all" : apiHistoryScope}
                     latestCreatedAt={selectedHistoryCampaign.latestCreatedAt}
                 />
             )}
@@ -2005,6 +2579,8 @@ function RecommendationModal({ show, onHide, snapshot, profileId, adType, loadin
                     filterType={historyFilter}
                     filterDays={filterDays}
                     getRowId={getRowId}
+                    minimumBid={minimumBid}
+                    minimumBidLabel={minimumBidLabel}
                 />
             )}
         </>

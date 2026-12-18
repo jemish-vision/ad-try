@@ -28,6 +28,12 @@ const tempStateConfigSchema = new mongoose.Schema(
             required: false,
         },
 
+        vendorConfigId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "vendorConfig",
+            required: false,
+        },
+
         configId: {
             type: mongoose.Schema.Types.ObjectId,
             ref: "config",
@@ -56,7 +62,7 @@ const tempStateConfigSchema = new mongoose.Schema(
 
         type: {
             type: String,
-            enum: ["ADS", "SP"],
+            enum: ["ADS", "SP", "VENDOR"],
             default: "ADS",
         },
 

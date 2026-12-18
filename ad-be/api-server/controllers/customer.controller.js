@@ -15,12 +15,13 @@ const campaignsSchema = require("../models/campaign.model");
 const adNotificationSchema = require("../models/adNotification.model");
 const googleconfigSchema = require("../models/googleconfig.model");
 const newProfileSyncSchema = require("../models/newProfileSync.model");
-const auditLogSchema = require("../models/auditLog.model");
+const { writeAuditEvent } = require("../helpers/auditHelper");
 const organizationSchema = require("../models/organization.model");
 const roleBasedPermissionSchema = require("../models/roleBasedPermission.model");
 const profileBasedPermissionSchema = require("../models/profileBasedPermission.model");
 const userInvitationSchema = require("../models/userInvitation.model");
 const otpSchema = require("../models/otp.model");
+const vendorConfigSchema = require("../models/vendorConfig.model");
 
 const supportQASchema = require("../models/supportQA.model");
 const supportTicketSchema = require("../models/supportTicket.model");
@@ -34,14 +35,18 @@ const { createAsanaTicket, addAsanaComment } = require("../services/asana.servic
 const { write_logs } = require("../../winston/utility/logger");
 const { getMostMatchedFAQ, getMeaningfulWord } = require("../helper/chatbot");
 const { createChatService, isAnalyticsQuestion, isGeneralOrConversationalQuestion } = require("../services/chatbotReporting.chat");
+const { AiCreditsError } = require("../services/aiCredits/aiCredit.service");
+const { creditErrorBody } = require("../services/aiCredits/withAiCredits");
 const defaultReportingChatService = createChatService();
+const { recordUnansweredQuestion } = require("../services/unansweredQuestion.capture");
 const AD_TYPE_COLLECTIONS = require("../helper/adTypeCollections");
 const { ROLES } = require("../constants/roles");
 const { default: mongoose } = require("mongoose");
 
 exports.login = async (req, res) => {
   try {
-    const { email, password, ip_address, location, timeZone } = req.body;
+    const { email, password, location, timeZone } = req.body;
+    const ip_address = req.ip;
     if (typeof email !== "string" || typeof password !== "string" || !email.trim() || !password) {
       return res.status(203).json({ message: "Valid email and password required!", isSuccess: false });
     }
@@ -84,11 +89,11 @@ exports.login = async (req, res) => {
 
       const { authToken } = await generateAuthToken(findEmail._id, ip_address, location, timeZone);
 
-      await auditLogSchema.create({
+      await writeAuditEvent({ req,
         userId: findEmail._id,
         event: "USER_LOGIN",
         message: "User logged in successfully",
-        ipAddress: ip_address || req?.ip,
+        ipAddress: req?.ip,
         userAgent: req?.headers["user-agent"],
         metadata: { email, location, timeZone, status: "SUCCESS", loginType: "NORMAL" },
       });
@@ -103,14 +108,16 @@ exports.login = async (req, res) => {
         role: findEmail.roleId.roleName,
         isGoogleConnected: googleConnected ? true : false,
         email: findEmail.email,
-        fullName: findEmail.fullName
+        fullName: findEmail.fullName,
+        isMockUser: Boolean(findEmail.isMockUser),
       });
     } else {
-      await auditLogSchema.create({
+      await writeAuditEvent({ req,
         userId: findEmail._id,
         event: "USER_LOGIN",
         message: "Login failed - Invalid password!",
-        ipAddress: ip_address || req?.ip,
+        outcome: "FAILED",
+        ipAddress: req?.ip,
         userAgent: req?.headers["user-agent"],
         metadata: { email, location, timeZone, status: "FAILED", reason: "INVALID_PASSWORD" },
       });
@@ -156,16 +163,17 @@ exports.verify2faLogin = async (req, res) => {
       return res.status(203).json({ message: "Invalid verification code", isSuccess: false });
     }
 
-    const { ip_address, location, timeZone } = decoded;
+    const { location, timeZone } = decoded;
+    const ip_address = req.ip;
     const { authToken } = await generateAuthToken(findEmail._id, ip_address, location, timeZone);
 
     await userSchema.findByIdAndUpdate(findEmail._id, { twoFactorLastUsed: new Date() });
 
-    await auditLogSchema.create({
+    await writeAuditEvent({ req,
       userId: findEmail._id,
       event: "USER_LOGIN",
       message: "User logged in successfully (2FA)",
-      ipAddress: ip_address || req?.ip,
+      ipAddress: req?.ip,
       userAgent: req?.headers["user-agent"],
       metadata: { email: findEmail.email, location, timeZone, status: "SUCCESS", loginType: "2FA" },
     });
@@ -180,7 +188,8 @@ exports.verify2faLogin = async (req, res) => {
       role: findEmail.roleId.roleName,
       isGoogleConnected: !!googleConnected,
       email: findEmail.email,
-      fullName: findEmail.fullName
+      fullName: findEmail.fullName,
+      isMockUser: Boolean(findEmail.isMockUser),
     });
 
   } catch (error) {
@@ -206,7 +215,7 @@ exports.siteTourCompleted = async (req, res) => {
       message: "Tour completed successfully",
     });
   } catch (error) {
-      write_logs({ message: `[siteTourCompleted Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[siteTourCompleted Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).json({
       isSuccess: false,
       message: "Something went wrong",
@@ -338,7 +347,7 @@ exports.getProfile = async (req, res) => {
       })
 
       .catch((error) => {
-          write_logs({ message: `[getProfile Promise Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+        write_logs({ message: `[getProfile Promise Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
         return res.status(203).send({
           error: "An internal server error occurred",
           message: "Something went wrong, please try again!",
@@ -346,7 +355,7 @@ exports.getProfile = async (req, res) => {
         });
       });
   } catch (error) {
-      write_logs({ message: `[getProfile Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getProfile Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -387,13 +396,29 @@ exports.getFilter = async (req, res) => {
       { $sort: { createdAt: -1 } }
     ]);
 
+    if (pageName === "Budget Rules") {
+      const hasOOB = filters.some(f => f.value === "OutOfBudget" || f.value === "Out of Budget");
+      if (!hasOOB) {
+        filters.push({
+          name: "Out of Budget",
+          value: "OutOfBudget",
+          label: "Out of Budget",
+          isDefault: true,
+          isActive: true,
+          isSPFilter: true,
+          isSBFilter: true,
+          isSDFilter: true
+        });
+      }
+    }
+
     return res.status(200).send({
       filters,
       isSuccess: true,
       message: "Get filters data successfully.",
     });
   } catch (error) {
-      write_logs({ message: `[getFilter Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getFilter Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -429,7 +454,7 @@ exports.saveFilter = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[saveFilter Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[saveFilter Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -455,7 +480,7 @@ exports.savePageFilter = async (req, res) => {
       message: "Page filter saved successfully.",
     });
   } catch (error) {
-      write_logs({ message: `[savePageFilter Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[savePageFilter Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong while saving page filter!",
@@ -476,7 +501,7 @@ exports.getPageFilter = async (req, res) => {
       data: pageFilter || { filter: "[]" }
     });
   } catch (error) {
-      write_logs({ message: `[getPageFilter Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getPageFilter Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       error: "An internal server error occurred",
       message: "Something went wrong while getting page filter!",
@@ -516,7 +541,7 @@ exports.deleteFilter = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[deleteFilter Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[deleteFilter Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       error: "An internal server error occurred",
       message: "Something went wrong, please try again!",
@@ -525,127 +550,176 @@ exports.deleteFilter = async (req, res) => {
   }
 }
 
+
 exports.getCampaignAndAdGroupAutoSearch = async (req, res) => {
   const configId = req?.config?.configId;
   const adType = req.adType;
-  const { adTypeCampaignSchema } = req.models;
+  const isAll = req.isAllAdTypes || adType === "All";
+  const types = isAll
+    ? (req.adTypes || ["SP", "SB", "SD"])
+    : [adType || "SP"];
 
   try {
-    let { profileId, searchName } = req.body;
+    const { profileId, searchName } = req.body;
 
     const currentDate = moment().format("YYYY-MM-DD");
-    const isSearchActive = !!searchName && searchName.trim() !== "";
+    const cleanSearch = searchName ? String(searchName).trim() : "";
+    const isSearchActive = cleanSearch !== "";
 
-    const pipeline = [
-      {
-        $match: {
-          configId,
-          profileId: Number(profileId),
-          reportDate: currentDate,
-          ...(!isSearchActive ? { status: "ENABLED" } : {})
-        }
-      },
-      {
-        $sort: { campaignId: 1, reportDate: -1 }
-      },
-      {
-        $group: {
-          _id: "$campaignId",
-          campaignId: { $first: "$campaignId" },
-          campaign: { $first: "$name" },
-          profileId: { $first: "$profileId" }
-        }
-      },
-      {
-        $lookup: {
-          from: AD_TYPE_COLLECTIONS?.[adType]?.["adGroup"],
-          let: {
-            cId: "$campaignId",
-            pId: "$profileId"
-          },
-          pipeline: [
+    // Escape special regex characters safely
+    const escapeRegex = (s) =>
+      typeof RegExp.escape === "function"
+        ? RegExp.escape(s)
+        : String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+    const searchRegex = isSearchActive
+      ? new RegExp(escapeRegex(cleanSearch), "i")
+      : null;
+
+    const buildPipelineForType = (typeKey) => {
+      const adGroupCollection =
+        AD_TYPE_COLLECTIONS?.[typeKey]?.adGroup || "ad_groups";
+
+      return [
+        {
+          $match: {
+            ...(configId ? { configId } : {}),
+            profileId: Number(profileId),
+            reportDate: currentDate,
+            ...(!isSearchActive ? { status: "ENABLED" } : {})
+          }
+        },
+        {
+          $sort: {
+            campaignId: 1,
+            reportDate: -1
+          }
+        },
+        {
+          $group: {
+            _id: "$campaignId",
+            campaignId: { $first: "$campaignId" },
+            campaign: { $first: "$name" },
+            profileId: { $first: "$profileId" }
+          }
+        },
+        {
+          $lookup: {
+            from: adGroupCollection,
+            let: {
+              cId: "$campaignId",
+              pId: "$profileId"
+            },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      { $eq: ["$campaignId", "$$cId"] },
+                      { $eq: ["$profileId", "$$pId"] },
+                      { $eq: ["$reportDate", currentDate] }
+                    ]
+                  }
+                }
+              },
+              {
+                $project: {
+                  _id: 0,
+                  adGroupId: 1,
+                  adGroup: "$name"
+                }
+              }
+            ],
+            as: "adGroups"
+          }
+        },
+        {
+          $project: {
+            data: {
+              $map: {
+                input: "$adGroups",
+                as: "ag",
+                in: {
+                  _id: {
+                    campaignId: "$campaignId",
+                    adGroupId: "$$ag.adGroupId"
+                  },
+                  campaign: "$campaign",
+                  adGroup: "$$ag.adGroup",
+                  campaignId: "$campaignId",
+                  adGroupId: "$$ag.adGroupId",
+                  campaignType: typeKey
+                }
+              }
+            }
+          }
+        },
+        { $unwind: "$data" },
+        { $replaceRoot: { newRoot: "$data" } },
+
+        ...(isSearchActive
+          ? [
             {
               $match: {
-                $expr: {
-                  $and: [
-                    { $eq: ["$campaignId", "$$cId"] },
-                    { $eq: ["$profileId", "$$pId"] },
-                    { $eq: ["$reportDate", currentDate] }
-                  ]
-                }
-              }
-            },
-            {
-              $project: {
-                _id: 0,
-                adGroupId: 1,
-                adGroup: "$name"
+                $or: [
+                  { campaign: { $regex: searchRegex } },
+                  { adGroup: { $regex: searchRegex } }
+                ]
               }
             }
-          ],
-          as: "adGroups"
-        }
-      },
-      {
-        $project: {
-          data: {
-            $map: {
-              input: "$adGroups",
-              as: "ag",
-              in: {
-                _id: {
-                  campaignId: "$campaignId",
-                  adGroupId: "$$ag.adGroupId"
-                },
-                campaign: "$campaign",
-                adGroup: "$$ag.adGroup",
-                campaignId: "$campaignId",
-                adGroupId: "$$ag.adGroupId"
-              }
-            }
-          }
-        }
-      },
-      { $unwind: "$data" },
-      { $replaceRoot: { newRoot: "$data" } },
-      ...(isSearchActive
-        ? [
-          {
-            $match: {
-              $or: [
-                {
-                  campaign: {
-                    $regex: new RegExp(
-                      RegExp.escape(`${searchName}`?.trim()),
-                      "i"
-                    )
-                  }
-                },
-                {
-                  adGroup: {
-                    $regex: new RegExp(
-                      RegExp.escape(`${searchName}`?.trim()),
-                      "i"
-                    )
-                  }
-                }
-              ]
-            }
-          }
-        ]
-        : []),
+          ]
+          : []),
 
-      // ✅ PAGINATION
-      {
-        $facet: {
-          metadata: [{ $count: "total" }],
-          data: [{ $skip: 0 }, { $limit: 50 }]
+        {
+          $facet: {
+            metadata: [{ $count: "total" }],
+            data: [{ $skip: 0 }, { $limit: 50 }]
+          }
         }
+      ];
+    };
+
+    let campaignResult = [];
+
+    if (isAll) {
+      const perTypeResults = await Promise.all(
+        types.map(async (typeKey) => {
+          const model =
+            req.modelsByType?.[typeKey]?.adTypeCampaignSchema ||
+            AD_TYPE_COLLECTIONS?.[typeKey + "Model"]?.campaignSchema;
+
+          if (!model) return [];
+
+          const result = await model.aggregate(
+            buildPipelineForType(typeKey)
+          );
+
+          return result[0]?.data || [];
+        })
+      );
+
+      campaignResult = perTypeResults.flat().slice(0, 50);
+    } else {
+      const typeKey = types[0];
+
+      const model =
+        req.models?.adTypeCampaignSchema ||
+        req.modelsByType?.[typeKey]?.adTypeCampaignSchema ||
+        AD_TYPE_COLLECTIONS?.[typeKey + "Model"]?.campaignSchema;
+
+      if (!model) {
+        return res.status(400).send({
+          isSuccess: false,
+          message: `Campaign model not found for ad type: ${typeKey}`
+        });
       }
-    ];
 
-    const result = await adTypeCampaignSchema.aggregate(pipeline);
-    const campaignResult = result[0]?.data || [];
+      const result = await model.aggregate(
+        buildPipelineForType(typeKey)
+      );
+
+      campaignResult = result[0]?.data || [];
+    }
 
     return res.status(200).send({
       isSuccess: true,
@@ -653,14 +727,22 @@ exports.getCampaignAndAdGroupAutoSearch = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[getCampaignAndAdGroupAutoSearch Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({
+      message:
+        `[getCampaignAndAdGroupAutoSearch Error] ${error?.message || error
+        } [body] ${JSON.stringify(req?.body)}`,
+      log_type: "error"
+    });
+
     console.error("Error:", error);
+
     return res.status(500).send({
       isSuccess: false,
       message: "Something went wrong"
     });
   }
 };
+
 
 exports.getCampaignAndAdGroup = async (req, res) => {
   const configId = req?.config?.configId;
@@ -826,7 +908,7 @@ exports.getCampaignAndAdGroup = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[getCampaignAndAdGroup Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getCampaignAndAdGroup Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     console.error("getCampaignAndAdGroup Error:", error);
     return res.status(500).send({
       isSuccess: false,
@@ -1215,7 +1297,7 @@ exports.getAllUsers = async (req, res) => {
       data: enrichedData,
     });
   } catch (error) {
-      write_logs({ message: `[getAllUsers Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getAllUsers Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -1240,7 +1322,7 @@ exports.getAllConfigs = async (req, res) => {
             let: { cfgId: "$_id" },
             pipeline: [
               { $match: { $expr: { $and: [{ $eq: ["$configId", "$$cfgId"] }] } } },
-              { $project: { _id: 1, profileId: 1, countryCode: 1, name: 1, type: 1 } }
+              { $project: { _id: 1, profileId: 1, countryCode: 1, name: 1, type: 1, isAdsSyncEnabled: 1, isSpSyncEnabled: 1, isVendorSyncEnabled: 1 } }
             ],
             as: "profiles"
           }
@@ -1377,7 +1459,7 @@ exports.getAllConfigs = async (req, res) => {
       });
     }
   } catch (error) {
-      write_logs({ message: `[getAllConfigs Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getAllConfigs Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -1385,6 +1467,47 @@ exports.getAllConfigs = async (req, res) => {
     });
   }
 };
+
+function sellerConnectionLookup(cfgId, profileId, advertiserId, organizationId, userId) {
+  return {
+    from: "sellerconfigs",
+    let: { cfgId, profId: profileId, advertiserId, configOrgId: { $ifNull: [organizationId, null] } },
+    pipeline: [
+      {
+        $match: {
+          $expr: {
+            $and: [
+              { $eq: ["$configId", "$$cfgId"] },
+              { $eq: ["$profileId", "$$profId"] },
+              { $eq: ["$sellerId", "$$advertiserId"] },
+              { $ne: [{ $ifNull: ["$$advertiserId", ""] }, ""] },
+              {
+                $or: [
+                  { $and: [{ $ne: ["$$configOrgId", null] }, { $eq: ["$organizationId", "$$configOrgId"] }] },
+                  { $and: [{ $eq: [{ $ifNull: ["$organizationId", null] }, null] }, { $eq: ["$userId", userId] }] },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      {
+        $set: {
+          isActive: {
+            $and: [
+              { $eq: ["$isActive", true] },
+              { $ne: [{ $ifNull: ["$spRefreshToken", ""] }, ""] },
+            ],
+          },
+        },
+      },
+      { $sort: { isActive: -1, updatedAt: -1, _id: 1 } },
+      { $limit: 1 },
+      { $project: { spAccessToken: 0, spRefreshToken: 0, spClientSecret: 0 } },
+    ],
+    as: "sellerConfig",
+  };
+}
 
 exports.getAllSellerConfigs = async (req, res) => {
   try {
@@ -1395,7 +1518,7 @@ exports.getAllSellerConfigs = async (req, res) => {
 
     if (isOwner) {
       const pipeline = [
-        // { $match: { isActive: true } },
+        { $match: { $or: [{ type: { $regex: /^(?:seller|vendor)$/i } }, { type: null }, { type: { $exists: false } }, { type: "" }] } },
         ...(matchOrgId ? [
           {
             $lookup: {
@@ -1421,6 +1544,19 @@ exports.getAllSellerConfigs = async (req, res) => {
           }
         },
         { $addFields: { sellerConfig: { $arrayElemAt: ["$sellerConfig", 0] } } },
+        {
+          $lookup: {
+            from: "vendorconfigs",
+            let: { cfgId: "$configId", profId: "$profileId" },
+            pipeline: [
+              { $match: { $expr: { $and: [{ $eq: ["$configId", "$$cfgId"] }, { $eq: ["$profileId", "$$profId"] }] } } },
+              { $project: { vendorAccessToken: 0, vendorRefreshToken: 0, vendorClientSecret: 0 } },
+              { $limit: 1 }
+            ],
+            as: "vendorConfig"
+          }
+        },
+        { $addFields: { vendorConfig: { $arrayElemAt: ["$vendorConfig", 0] } } },
         {
           $lookup: {
             from: "amssubscriptions",
@@ -1456,7 +1592,9 @@ exports.getAllSellerConfigs = async (req, res) => {
             marketplaceStringId: 1,
             isActive: 1,
             isSpSyncEnabled: 1,
+            isVendorSyncEnabled: 1,
             sellerConfig: 1,
+            vendorConfig: 1,
             amsSubscription: 1,
           }
         }
@@ -1493,9 +1631,12 @@ exports.getAllSellerConfigs = async (req, res) => {
                       {
                         $eq: ["$profileId", "$$pId"]
                       },
-                      // {
-                      //   $eq: ["$isActive", true]
-                      // }
+                      {
+                        $or: [
+                          { $regexMatch: { input: { $ifNull: ["$type", ""] }, regex: /^(?:seller|vendor)$/i } },
+                          { $eq: [{ $ifNull: ["$type", ""] }, ""] }
+                        ]
+                      }
                     ]
                   }
                 }
@@ -1511,6 +1652,7 @@ exports.getAllSellerConfigs = async (req, res) => {
                   marketplaceStringId: 1,
                   isActive: 1,
                   isSpSyncEnabled: 1,
+                  isVendorSyncEnabled: 1,
                   sellerConfig: 1,
                   amsSubscription: 1
                 }
@@ -1570,6 +1712,37 @@ exports.getAllSellerConfigs = async (req, res) => {
         },
         {
           $lookup: {
+            from: "vendorconfigs",
+            let: {
+              cfgId: { $ifNull: ["$configId", "$profiles.configId"] },
+              profId: "$profileId"
+            },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      { $eq: ["$configId", "$$cfgId"] },
+                      { $eq: ["$profileId", "$$profId"] }
+                    ]
+                  }
+                }
+              },
+              { $project: { vendorAccessToken: 0, vendorRefreshToken: 0, vendorClientSecret: 0 } },
+              { $limit: 1 }
+            ],
+            as: "vendorConfig"
+          }
+        },
+        {
+          $addFields: {
+            vendorConfig: {
+              $arrayElemAt: ["$vendorConfig", 0]
+            }
+          }
+        },
+        {
+          $lookup: {
             from: "amssubscriptions",
             let: {
               cfgId: { $ifNull: ["$configId", "$profiles.configId"] },
@@ -1624,7 +1797,9 @@ exports.getAllSellerConfigs = async (req, res) => {
             marketplaceStringId: "$profiles.marketplaceStringId",
             isActive: "$profiles.isActive",
             isSpSyncEnabled: "$profiles.isSpSyncEnabled",
+            isVendorSyncEnabled: "$profiles.isVendorSyncEnabled",
             sellerConfig: 1,
+            vendorConfig: 1,
             amsSubscription: 1
           }
         }
@@ -1641,7 +1816,226 @@ exports.getAllSellerConfigs = async (req, res) => {
 
 
   } catch (error) {
-      write_logs({ message: `[getAllSellerConfigs Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getAllSellerConfigs Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    return res.status(500).send({
+      message: "Something went wrong, please try again!",
+      isSuccess: false,
+      error: "An internal server error occurred",
+    });
+  }
+};
+
+exports.getAllVendorConfigs = async (req, res) => {
+  try {
+    const userId = req?.user?._id;
+    const isOwner = req?.role?.roleName === ROLES.SUPER_ADMIN ? true : false;
+    const orgId = req?.organizationId;
+    const matchOrgId = orgId && orgId !== "null" && orgId !== "undefined" && mongoose.Types.ObjectId.isValid(orgId) ? new mongoose.Types.ObjectId(orgId) : null;
+
+    if (isOwner) {
+      const pipeline = [
+        { $match: { type: { $regex: /^vendor$/i } } },
+        ...(matchOrgId ? [
+          {
+            $lookup: {
+              from: "configs",
+              localField: "configId",
+              foreignField: "_id",
+              as: "configDoc"
+            }
+          },
+          { $unwind: "$configDoc" },
+          { $match: { $or: [{ "configDoc.organizationId": matchOrgId }, { "configDoc.organizationId": null }, { "configDoc.organizationId": { $exists: false } }] } }
+        ] : []),
+        {
+          $lookup: {
+            from: "vendorconfigs",
+            let: { cfgId: "$configId", profId: "$profileId" },
+            pipeline: [
+              { $match: { $expr: { $and: [{ $eq: ["$configId", "$$cfgId"] }, { $eq: ["$profileId", "$$profId"] }] } } },
+              { $project: { vendorAccessToken: 0, vendorRefreshToken: 0, vendorClientSecret: 0 } },
+              { $limit: 1 }
+            ],
+            as: "vendorConfig"
+          }
+        },
+        { $addFields: { vendorConfig: { $arrayElemAt: ["$vendorConfig", 0] } } },
+        {
+          $project: {
+            _id: 1,
+            configId: "$configDoc",
+            profileId: 1,
+            name: 1,
+            countryCode: 1,
+            type: 1,
+            marketplaceStringId: 1,
+            isActive: 1,
+            isVendorSyncEnabled: 1,
+            vendorConfig: 1,
+          }
+        }
+      ];
+
+      const data = await profileSchema.aggregate(pipeline);
+
+      return res.status(200).send({
+        message: "Vendor Profiles fetched successfully",
+        isSuccess: true,
+        data,
+      });
+
+    } else {
+
+      const pipeline = [
+        {
+          $match: {
+            userId,
+            hasAccess: true,
+            ...(matchOrgId && { organizationId: matchOrgId })
+          }
+        },
+        {
+          $lookup: {
+            from: "profiles",
+            let: {
+              pId: "$profileId",
+              cfgId: "$configId"
+            },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      {
+                        $eq: ["$profileId", "$$pId"]
+                      },
+                      { $eq: ["$configId", "$$cfgId"] },
+                      {
+                        $regexMatch: { input: { $ifNull: ["$type", ""] }, regex: /^vendor$/i }
+                      }
+                      // {
+                      //   $eq: ["$isActive", true]
+                      // }
+                    ]
+                  }
+                }
+              },
+              {
+                $project: {
+                  _id: 1,
+                  configId: 1,
+                  profileId: 1,
+                  advertiserId: 1,
+                  name: 1,
+                  countryCode: 1,
+                  type: 1,
+                  marketplaceStringId: 1,
+                  isActive: 1,
+                  isVendorSyncEnabled: 1,
+                }
+              }
+            ],
+            as: "profiles"
+          }
+        },
+        {
+          $addFields: {
+            profiles: {
+              $arrayElemAt: ["$profiles", 0]
+            }
+          }
+        },
+        {
+          $match: {
+            profiles: { $ne: null }
+          }
+        },
+        {
+          $lookup: {
+            from: "vendorconfigs",
+            let: {
+              cfgId: { $ifNull: ["$configId", "$profiles.configId"] },
+              profId: "$profileId"
+            },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      {
+                        $eq: ["$configId", "$$cfgId"]
+                      },
+                      {
+                        $eq: ["$profileId", "$$profId"]
+                      }
+                    ]
+                  }
+                }
+              },
+              { $project: { vendorAccessToken: 0, vendorRefreshToken: 0, vendorClientSecret: 0 } },
+              {
+                $limit: 1
+              }
+            ],
+            as: "vendorConfig"
+          }
+        },
+        { $unwind: "$configDoc" },
+        ...(matchOrgId ? [{ $match: { "configDoc.organizationId": matchOrgId } }] : []),
+        { $unset: ["configDoc.adsAccessToken", "configDoc.adsRefressToken", "configDoc.adsClientSeceret"] },
+        { $lookup: sellerConnectionLookup("$profiles.configId", "$profileId", "$profiles.advertiserId", "$configDoc.organizationId", userId) },
+        {
+          $addFields: {
+            vendorConfig: {
+              $arrayElemAt: ["$vendorConfig", 0]
+            }
+          }
+        },
+        {
+          $lookup: {
+            from: "configs",
+            let: {
+              cfgId: { $ifNull: ["$configId", "$profiles.configId"] }
+            },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $eq: ["$_id", "$$cfgId"]
+                  }
+                }
+              }
+            ],
+            as: "amsSubscription"
+          }
+        },
+        {
+          $project: {
+            _id: "$profiles._id",
+            configId: 1,
+            profileId: 1,
+            name: "$profiles.name",
+            countryCode: "$profiles.countryCode",
+            type: "$profiles.type",
+            marketplaceStringId: "$profiles.marketplaceStringId",
+            isActive: "$profiles.isActive",
+            isVendorSyncEnabled: "$profiles.isVendorSyncEnabled",
+            vendorConfig: 1,
+          }
+        }
+      ];
+
+      const data = await profileBasedPermissionSchema.aggregate(pipeline);
+
+      return res.status(200).send({
+        message: "Vendor Profiles fetched successfully",
+        isSuccess: true,
+        data,
+      });
+    }
+
+  } catch (error) {
+    write_logs({ message: `[getAllVendorConfigs Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -1660,48 +2054,34 @@ exports.getadsNotification = async (req, res) => {
       perPage = 10,
     } = req.body;
 
-    const result = await adNotificationSchema.aggregate([
-      {
-        $match: {
-          configId,
-          profileId
-        }
-      },
-      { $sort: { createdAt: -1 } },
-      {
-        $facet: {
-          totalCount: [{ $count: "count" }],
-          unseenCount: [
-            { $match: { seen: { $ne: true } } },
-            { $count: "count" }
-          ],
-          data: [
-            { $skip: (pageNo - 1) * perPage },
-            { $limit: perPage }
-          ]
-        }
-      },
-      {
-        $project: {
-          totalCount: { $ifNull: [{ $arrayElemAt: ["$totalCount.count", 0] }, 0] },
-          totalUnseen: { $ifNull: [{ $arrayElemAt: ["$unseenCount.count", 0] }, 0] },
-          data: 1
-        }
-      }
+    const limit = Number(perPage);
+    const offset = (Number(pageNo) - 1) * limit;
+    if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(offset) || offset < 0) {
+      return res.status(400).send({ isSuccess: false, message: "Invalid notification pagination." });
+    }
+
+    const scope = { configId, profileId };
+    // Use the native collection so legacy missing fields keep their response shape.
+    const notifications = adNotificationSchema.collection;
+    const [data, totalRecords, totalUnseen] = await Promise.all([
+      notifications.find(scope).sort({ createdAt: -1, _id: -1 })
+        .skip(offset).limit(limit).toArray(),
+      notifications.countDocuments(scope),
+      notifications.countDocuments({ ...scope, seen: { $ne: true } }),
     ]);
 
     return res.status(200).send({
       message: "Notification Fetched Successfully.",
       isSuccess: true,
       currentPageNo: pageNo,
-      totalRecords: result[0]?.totalCount ?? 0,
-      totalUnseen: result[0]?.totalUnseen || 0,
-      totalPages: Math.ceil((result[0]?.totalCount ?? 0) / perPage),
-      data: result[0]?.data || [],
+      totalRecords,
+      totalUnseen,
+      totalPages: Math.ceil(totalRecords / limit),
+      data,
     });
 
   } catch (error) {
-      write_logs({ message: `[getadsNotification Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getadsNotification Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -1741,7 +2121,7 @@ exports.readAdsNotification = async (req, res) => {
       data: notification,
     });
   } catch (error) {
-      write_logs({ message: `[readAdsNotification Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[readAdsNotification Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -1773,7 +2153,7 @@ exports.readAllAdsNotification = async (req, res) => {
       modifiedCount: result.modifiedCount || 0,
     });
   } catch (error) {
-      write_logs({ message: `[readAllAdsNotification Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[readAllAdsNotification Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(500).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -1817,7 +2197,10 @@ exports.customChatBot = async (req, res) => {
       }
     }
 
+    const hasHistory = Array.isArray(req.body?.history) && req.body.history.length > 0;
     const isReporting = Boolean(
+      isContinuing ||
+      hasHistory ||
       followUpRequest ||
       safeReportContext ||
       isAnalyticsQuestion(message) ||
@@ -1828,7 +2211,7 @@ exports.customChatBot = async (req, res) => {
     if (activeProfileIds.length > 0 && mongoose.connection.readyState === 1) {
       try {
         const profileDoc = await mongoose.connection.db.collection('profiles').findOne({
-          profileId: activeProfileIds[0]
+          profileId: Number(activeProfileIds[0])
         });
         if (profileDoc) {
           activeProfile = {
@@ -1840,12 +2223,37 @@ exports.customChatBot = async (req, res) => {
             type: profileDoc.type,
           };
         }
-      } catch (_) {}
+      } catch (_) { }
     }
 
     const isStream = Boolean(req.body?.stream === true || req.headers?.accept?.includes('text/event-stream'));
 
     if (isReporting) {
+      // AI credits: hold credits for this answer before any model call (no-op for demo users / no organization).
+      if (req.aiMeter) {
+        try {
+          await req.aiMeter.reserve();
+        } catch (creditErr) {
+          if (!(creditErr instanceof AiCreditsError)) throw creditErr;
+          const body = creditErrorBody(creditErr);
+          const payload = {
+            replyMessage: `<p><b>${body.message}</b></p><p>Your organization's AI credits refill on the next reset date. Ask your administrator if you need more credits sooner.</p>`,
+            report: null,
+            isReport: false,
+            stopConversion: false,
+            error: { code: body.code, message: body.message, aiCredits: body.aiCredits },
+          };
+          if (isStream) {
+            res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-transform');
+            res.flushHeaders?.();
+            res.write(`event: done\ndata: ${JSON.stringify(payload)}\n\n`);
+            return res.end();
+          }
+          return res.status(200).send(payload);
+        }
+      }
+
       if (isStream) {
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1856,7 +2264,7 @@ exports.customChatBot = async (req, res) => {
           try {
             res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
             if (typeof res.flush === 'function') res.flush();
-          } catch (_) {}
+          } catch (_) { }
         };
 
         sendEvent('status', { message: 'Analyzing question...' });
@@ -1879,6 +2287,8 @@ exports.customChatBot = async (req, res) => {
           currencyCode: activeProfile?.currencyCode || req.user?.currencyCode || 'INR',
         });
 
+        if (chatResult?.error) req.aiMeter?.markFailed(chatResult.error.code || chatResult.error.message || 'Chat error');
+        await req.aiMeter?.finalize?.(res);
         sendEvent('done', {
           replyMessage: chatResult?.replyMessage || 'Here is your requested report.',
           report: chatResult?.report || null,
@@ -1902,6 +2312,8 @@ exports.customChatBot = async (req, res) => {
         profileIds: activeProfileIds,
       });
 
+      if (chatResult?.error) req.aiMeter?.markFailed(chatResult.error.code || chatResult.error.message || 'Chat error');
+      await req.aiMeter?.finalize?.(res);
       if (chatResult) {
         return res.status(200).send({
           replyMessage: chatResult.replyMessage || 'Here is your requested report.',
@@ -1914,35 +2326,59 @@ exports.customChatBot = async (req, res) => {
 
     const matchedFAQ = await getMostMatchedFAQ(message);
     const wordCount = getMeaningfulWord(message)?.length;
+    let nonReportingReply = '';
+    let stopConversion = false;
+    let stopType;
 
     if (!matchedFAQ) {
       if (wordCount <= 3) {
-        return res.status(200).send({
-          replyMessage: `<p><b>Sorry!</b> 😕 I don’t understand your meaning.</p><p>Please describe your issue in more detail so I can help you better.</p>`,
-          stopConversion: false
-        });
-      }
-
-      return res.status(200).send({
-        replyMessage: `
+        nonReportingReply = `<p><b>Sorry!</b> 😕 I don’t understand your meaning.</p><p>Please describe your issue in more detail so I can help you better.</p>`;
+      } else {
+        await recordUnansweredQuestion({ message, profileIds: activeProfileIds }, {
+          userId,
+          configId: req.config?.configId || req.user?.configId,
+          organizationId,
+        }, 'unanswered');
+        nonReportingReply = `
           <p><b>Thanks for explaining.</b> 📝</p>
           <p>I couldn’t find an exact answer, so I’m creating a support ticket for you.</p>
           <p>📧 Our team will contact you shortly.</p>
-        `,
-        stopConversion: true,
-        stopType: "CREATE_TICKET"
-      });
+        `;
+        stopConversion = true;
+        stopType = "CREATE_TICKET";
+      }
+    } else {
+      nonReportingReply = matchedFAQ?.answer || '';
     }
 
-    const replyMessage = matchedFAQ?.answer
-    return res.status(200).send({ replyMessage });
+    if (isStream) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+      res.write(`event: done\ndata: ${JSON.stringify({
+        replyMessage: nonReportingReply,
+        report: null,
+        isReport: false,
+        stopConversion,
+        stopType,
+      })}\n\n`);
+      return res.end();
+    }
+
+    return res.status(200).send({
+      replyMessage: nonReportingReply,
+      stopConversion,
+      stopType,
+    });
   } catch (error) {
       write_logs({ message: `[customChatBot Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    req.aiMeter?.markFailed(error?.message || 'Chat error');
     if (res.headersSent) {
       try {
         res.write(`event: error\ndata: ${JSON.stringify({ replyMessage: '<b>Error:</b> <span style="color:red;">An internal server error occurred</span>. Please <i>try again later</i>.' })}\n\n`);
         res.end();
-      } catch (_) {}
+      } catch (_) { }
       return;
     }
     return res.status(200).send({
@@ -2039,7 +2475,7 @@ exports.createSupportTicket = async (req, res) => {
       message: "Support ticket created successfully",
     });
   } catch (error) {
-      write_logs({ message: `[createSupportTicket Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[createSupportTicket Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).send({
       message: "Something went wrong, please try again!",
       isSuccess: false,
@@ -2064,7 +2500,7 @@ exports.getSupportTicket = async (req, res) => {
     try {
       decoded = safeJsonParse(Buffer.from(payload, "base64").toString("utf-8"));
     } catch (err) {
-        write_logs({ message: `[getSupportTicket Error] ${err?.message || err} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+      write_logs({ message: `[getSupportTicket Error] ${err?.message || err} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
       return res.status(203).json({
         isSuccess: false,
         message: "Invalid payload format",
@@ -2108,7 +2544,7 @@ exports.getSupportTicket = async (req, res) => {
     });
 
   } catch (error) {
-      write_logs({ message: `[getSupportTicket Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getSupportTicket Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).json({
       isSuccess: false,
       message: "Unable to load support ticket",
@@ -2198,7 +2634,7 @@ exports.sendSupportTicketMessage = async (req, res) => {
       data: savedMessage,
     });
   } catch (error) {
-      write_logs({ message: `[sendSupportTicketMessage Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[sendSupportTicketMessage Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).json({
       isSuccess: false,
       message: "Unable to send message",
@@ -2226,7 +2662,7 @@ exports.getUserTickets = async (req, res) => {
       tickets,
     });
   } catch (error) {
-      write_logs({ message: `[getUserTickets Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[getUserTickets Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).json({
       isSuccess: false,
       message: "Unable to fetch user tickets",
@@ -2246,7 +2682,7 @@ exports.fileUpload = async (req, res) => {
       data: { image }
     });
   } catch (error) {
-      write_logs({ message: `[fileUpload Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[fileUpload Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(203).json({
       message: "Failed to File Uploaded",
       isSuccess: false,
@@ -2289,7 +2725,7 @@ exports.send2faEmailOtp = async (req, res) => {
       message: "OTP sent successfully to your email.",
     });
   } catch (error) {
-      write_logs({ message: `[send2faEmailOtp Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
+    write_logs({ message: `[send2faEmailOtp Error] ${error?.message || error} [body] ${JSON.stringify(req?.body)}`, log_type: "error" });
     return res.status(400).json({
       message: "An internal server error occurred",
       isSuccess: false,
@@ -2326,16 +2762,17 @@ exports.verify2faEmailOtp = async (req, res) => {
 
     await otpSchema.deleteOne({ _id: otpRecord._id });
 
-    const { ip_address, location, timeZone } = decoded;
+    const { location, timeZone } = decoded;
+    const ip_address = req.ip;
     const { authToken } = await generateAuthToken(findEmail._id, ip_address, location, timeZone);
 
     await userSchema.findByIdAndUpdate(findEmail._id, { twoFactorLastUsed: new Date() });
 
-    await auditLogSchema.create({
+    await writeAuditEvent({ req,
       userId: findEmail._id,
       event: "USER_LOGIN",
       message: "User logged in successfully (2FA Email OTP)",
-      ipAddress: ip_address || req?.ip,
+      ipAddress: req?.ip,
       userAgent: req?.headers["user-agent"],
       metadata: { email: findEmail.email, location, timeZone, status: "SUCCESS", loginType: "2FA_EMAIL_OTP" },
     });

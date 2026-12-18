@@ -17,6 +17,7 @@ import AgTable from "../../../common/grid/AgTable";
 import { AppTooltip } from "../../../components/ui/AppTooltip";
 import { Search as SearchIcon, Info as InfoIcon, X as CloseIcon, List as ViewListIcon, Map as MapIcon, TrendingUp as TrendingUpIcon, ShoppingCart as ShoppingCartIcon, Wallet as AccountBalanceWalletIcon, LineChart as ShowChartIcon } from "lucide-react";
 import CurrencyCode from "../../../helper/currencyCode/CurrencyCode";
+import { formatFullRegionalCurrency as formatMoney } from "../../../utility/regionalNumberFormat";
 
 
 const P = {
@@ -82,7 +83,24 @@ const CustomHeader = (props) => {
 const OrderReport = () => {
   const { t } = useTranslation();
   const { profileId, selectedAdType, selectedDate, setSelectedDate, currencyCode } = useContext(ProfileContext);
-  const { isConnected: isSpConnected, isLoaded: isSpLoaded } = useSpConnection();
+  const { isConnected: isSpConnected, isLoaded: isSpLoaded, isVendor: isSpVendor } = useSpConnection();
+  const isVendorProfile = useMemo(() => {
+    if (isSpVendor) return true;
+    const tType = String(
+      selectedAdType?.type ||
+      selectedAdType?.profileType ||
+      profileId?.type ||
+      profileId?.accountType ||
+      ""
+    ).toLowerCase();
+    if (tType === "vendor") return true;
+    try {
+      const stored = JSON.parse(localStorage.getItem("profile") || "{}");
+      return String(stored?.type || stored?.selectedProfile?.type || "").toLowerCase() === "vendor";
+    } catch {
+      return false;
+    }
+  }, [isSpVendor, selectedAdType, profileId]);
   const gridRef = useRef(null);
 
   const STATUS_OPTIONS = useMemo(() => Object.keys(STATUS_STYLES).map(key => ({
@@ -140,7 +158,7 @@ const OrderReport = () => {
     if (selectedDate && Array.isArray(selectedDate) && selectedDate.length >= 2) {
       return [moment(selectedDate[0]).toDate(), moment(selectedDate[1]).toDate()];
     }
-    return [moment().subtract(30, "days").toDate(), new Date()];
+    return [moment().subtract(30, "days").toDate(), moment().subtract(1, "days").toDate()];
   });
 
   useEffect(() => {
@@ -388,7 +406,7 @@ const OrderReport = () => {
             <div className="flex items-center justify-between" style={{ fontSize: 11, color: P.neutral600 }}>
               <span style={{ color: "#64748b", fontWeight: 500 }}>{t("Base Price")}:</span>
               <span style={{ fontWeight: 600, color: isDark ? "#cbd5e1" : P.neutral800 }}>
-                ₹{(row.basePrice || 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                {formatMoney(row.basePrice || 0, row.currency || row.currencyCode)}
               </span>
             </div>
             <div style={{
@@ -448,8 +466,8 @@ const OrderReport = () => {
       },
     },
     {
-      title: "Orders Summary",
-      headerName: t("Orders Summary"),
+      title: "Purchases Summary",
+      headerName: t("Purchases Summary"),
       field: "ordersCount",
       width: 160,
       cellRenderer: (params) => {
@@ -458,7 +476,7 @@ const OrderReport = () => {
         return (
           <div className="flex flex-col justify-center h-full" style={{ gap: 4 }}>
             <span style={{ fontSize: 11, color: P.neutral600 }}>
-              {t("Total Orders")}: <strong style={{ color: isDark ? "#2374F2" : P.primary }}>{row.ordersCount}</strong>
+              {t("Total Purchases")}: <strong style={{ color: isDark ? "#2374F2" : P.primary }}>{row.ordersCount}</strong>
             </span>
             <span style={{ fontSize: 11, color: P.neutral600 }}>
               {t("Total Qty")}: <strong style={{ color: isDark ? "#cbd5e1" : P.neutral800 }}>{row.totalQty} {t("units")}</strong>
@@ -473,14 +491,14 @@ const OrderReport = () => {
       field: "adSpent",
       width: 170,
       headerComponent: CustomHeader,
-      headerComponentParams: { tooltipText: t("Total Ad Spend and Ad Orders count.") },
+      headerComponentParams: { tooltipText: t("Total Ad Spend and Ad Purchases count.") },
       cellRenderer: (params) => {
         const row = params.data;
         if (!row) return null;
         return (
           <div className="flex flex-col justify-center h-full" style={{ gap: 5, padding: "8px 0" }}>
             <div className="flex items-center justify-between" style={{ fontSize: 11, color: P.neutral600 }}>
-              <span style={{ color: "#64748b", fontWeight: 500 }}>{t("Ad Orders")}:</span>
+              <span style={{ color: "#64748b", fontWeight: 500 }}>{t("Ad Purchases")}:</span>
               <span style={{ fontWeight: 600, color: isDark ? "#cbd5e1" : P.neutral800 }}>
                 {row.adOrders ?? 0}
               </span>
@@ -505,8 +523,8 @@ const OrderReport = () => {
       },
     },
     {
-      title: "Orders Breakdown",
-      headerName: t("Orders Breakdown"),
+      title: "Purchases Breakdown",
+      headerName: t("Purchases Breakdown"),
       field: "ordersList",
       width: 160,
       cellRenderer: (params) => {
@@ -683,7 +701,7 @@ const OrderReport = () => {
                     <ShoppingCartIcon style={{ fontSize: 20, color: isDark ? "#2374F2" : P.primary }} />
                   </div>
                   <div className="or-metric-card__content">
-                    <span className="or-metric-card__label">{t("Total Orders")}</span>
+                    <span className="or-metric-card__label">{t("Total Purchases")}</span>
                     <span className="or-metric-card__value" style={{ color: isDark ? "#2374F2" : P.primary }}>
                       {totalOrders.toLocaleString("en-IN")}
                     </span>
@@ -732,25 +750,30 @@ const OrderReport = () => {
                     <div className="or-tab-switcher__track">
                       <div
                         className="or-tab-switcher__indicator"
-                        style={{ transform: activeTab === "product" ? "translateX(0)" : "translateX(100%)" }}
+                        style={{
+                          transform: !isVendorProfile && activeTab === "state" ? "translateX(100%)" : "translateX(0)",
+                          ...(isVendorProfile ? { width: "calc(100% - 8px)" } : {}),
+                        }}
                       />
                       <button
-                        className={`or-tab-switcher__btn ${activeTab === "product" ? "or-tab-switcher__btn--active" : ""}`}
+                        className={`or-tab-switcher__btn ${activeTab === "product" || isVendorProfile ? "or-tab-switcher__btn--active" : ""}`}
                         onClick={() => setActiveTab("product")}
                       >
                         <ViewListIcon style={{ fontSize: 16 }} />
                         <span>{t("Product Wise")}</span>
                       </button>
-                      <button
-                        className={`or-tab-switcher__btn ${activeTab === "state" ? "or-tab-switcher__btn--active" : ""}`}
-                        onClick={() => setActiveTab("state")}
-                      >
-                        <MapIcon style={{ fontSize: 16 }} />
-                        <span>{t("State Wise")}</span>
-                      </button>
+                      {!isVendorProfile && (
+                        <button
+                          className={`or-tab-switcher__btn ${activeTab === "state" ? "or-tab-switcher__btn--active" : ""}`}
+                          onClick={() => setActiveTab("state")}
+                        >
+                          <MapIcon style={{ fontSize: 16 }} />
+                          <span>{t("State Wise")}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
-                  {activeTab === "product" && (
+                  {(activeTab === "product" || isVendorProfile) && (
                     <span style={{ fontSize: 11, color: P.neutral400, fontWeight: 500 }}>
                       {totalRecords} {t("products")}
                     </span>
@@ -758,7 +781,7 @@ const OrderReport = () => {
                 </div>
 
                 {/* Product Wise Content */}
-                {activeTab === "product" && (
+                {(activeTab === "product" || isVendorProfile) && (
                   <AgTable ref={gridRef}
                     onRefresh={handleRefresh}
                     tableId="order-report-grid"
@@ -779,7 +802,7 @@ const OrderReport = () => {
                 )}
 
                 {/* State Wise Content */}
-                {activeTab === "state" && (
+                {!isVendorProfile && activeTab === "state" && (
                   <div style={{ padding: 16 }}>
                     <IndiaStateMap
                       profileId={profileId}
@@ -815,7 +838,7 @@ const OrderReport = () => {
                   )}
                 </div>
                 <div className="flex flex-col items-start" style={{ gap: 1, minWidth: 0 }}>
-                  <span style={{ fontSize: 13, fontWeight: 700, color: isDark ? "#cbd5e1" : P.neutral800, fontFamily: "inherit" }}>{t("Orders Breakdown")}</span>
+                  <span style={{ fontSize: 13, fontWeight: 700, color: isDark ? "#cbd5e1" : P.neutral800, fontFamily: "inherit" }}>{t("Purchases Breakdown")}</span>
                   {selectedProductOrders && (
                     <span style={{ fontSize: 10, color: isDark ? "#94a3b8" : P.neutral600, fontFamily: "inherit", fontWeight: "normal" }}>
                       ASIN: {selectedProductOrders.asin} | SKU: {selectedProductOrders.sku}
@@ -940,7 +963,7 @@ const OrderReport = () => {
                     })
                   ) : (
                     <div style={{ textAlign: "center", padding: "16px 0", color: P.neutral400, fontSize: 11, fontFamily: "inherit" }}>
-                      {t("No matching orders found.")}
+                      {t("No matching purchases found.")}
                     </div>
                   )}
                 </div>
