@@ -2929,9 +2929,9 @@ exports.recommendationPipeline = (query, lastDate, rule, adType = "SP", options 
                                         $expr: {
                                             $and: [
                                                 { $eq: ["$profileId", ruleProfileId] },
-                                                { $eq: ["$campaignId", "$cId"] },
-                                                { $eq: ["$adGroupId", "$agId"] },
-                                                { $eq: ["$searchTerm", "$st"] },
+                                                { $eq: ["$campaignId", "$$cId"] },
+                                                { $eq: ["$adGroupId", "$$agId"] },
+                                                { $eq: ["$searchTerm", "$$st"] },
                                                 { $ne: ["$isReverted", true] },
                                                 { $ne: ["$isDeleted", true] }
                                             ]

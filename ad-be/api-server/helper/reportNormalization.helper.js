@@ -76,9 +76,26 @@ const normalizeReportRow = (row, { importRunId, entity, configId, profileId, acc
 };
 
 /**
+ * Pipeline-style updates (`update: [...]`) do not get `createdAt` from Mongoose timestamps, so rows first
+ * inserted by a report import had no `createdAt` and were never removed by the createdAt TTL index.
+ * Set it on insert and keep the existing value on later updates.
+ */
+const CREATED_AT_ON_INSERT = Object.freeze({ createdAt: { $ifNull: ["$createdAt", "$$NOW"] } });
+
+const withCreatedAtOnInsert = (op) => {
+  const update = op?.updateOne?.update;
+  if (Array.isArray(update) && update[0]?.$set) {
+    update[0].$set = { ...update[0].$set, ...CREATED_AT_ON_INSERT };
+  }
+  return op;
+};
+
+/**
  * Builds deterministic MongoDB filter and update operation for a normalized row.
  */
-const buildMongoUpsertOp = (row, sourceVersion = Date.now()) => {
+const buildMongoUpsertOp = (row, sourceVersion = Date.now()) => withCreatedAtOnInsert(buildMongoUpsertOpWithoutCreatedAt(row, sourceVersion));
+
+const buildMongoUpsertOpWithoutCreatedAt = (row, sourceVersion) => {
   const { entity, configId, profileId, campaignId, reportDate, metrics } = row;
   const configObjId = mongoose.Types.ObjectId.isValid(configId)
     ? new mongoose.Types.ObjectId(String(configId))
@@ -279,4 +296,6 @@ const buildMongoUpsertOp = (row, sourceVersion = Date.now()) => {
 module.exports = {
   normalizeReportRow,
   buildMongoUpsertOp,
+  withCreatedAtOnInsert,
+  CREATED_AT_ON_INSERT,
 };

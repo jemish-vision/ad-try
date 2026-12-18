@@ -3148,6 +3148,12 @@ exports.getSPProduct = async (req, res) => {
 
         let query = andConditions.length === 1 ? andConditions[0] : { $and: andConditions };
 
+        // Tenant scope for the orders lookups below (joined by SKU, which is not unique across accounts).
+        const orderTenantMatch = {
+            ...(configObjectId ? { configId: configObjectId } : {}),
+            profileId: Number(profileId),
+        };
+
         // Shared enrichment stages (lookups + computed fields + final project)
         const enrichmentStages = [
             {
@@ -3156,6 +3162,8 @@ exports.getSPProduct = async (req, res) => {
                     localField: "sku",
                     foreignField: "sellerSKU",
                     pipeline: [
+                        // Only this account's orders: the same SKU can exist in other sellers' accounts.
+                        { $match: orderTenantMatch },
                         {
                             $match: {
                                 $expr: {
@@ -3193,7 +3201,7 @@ exports.getSPProduct = async (req, res) => {
                     localField: "sku",
                     foreignField: "sellerSKU",
                     pipeline: [
-                        { $match: { orderStatus: { $in: ["Shipped", "SHIPPED", "Delivered", "DELIVERED", "Unshipped", "UNSHIPPED"] } } },
+                        { $match: { ...orderTenantMatch, orderStatus: { $in: ["Shipped", "SHIPPED", "Delivered", "DELIVERED", "Unshipped", "UNSHIPPED"] } } },
                         { $count: "count" }
                     ],
                     as: "allTimeOrders",

@@ -134,7 +134,7 @@ export const ProfilesModal = ({ show, onHide, profiles = [], companyName, config
                 <i className="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-sm" />
                 <input
                   type="text"
-                  placeholder={t("Search profiles by name, country, or type...")}
+                  placeholder={t("Search profiles by name, country, type or ID...")}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   className="w-full pl-9 pr-8 py-1.5 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:border-[var(--accent-primary)] focus:ring-1 focus:ring-[var(--accent-primary)] text-slate-900 dark:text-white transition-all placeholder:text-slate-400"
@@ -160,7 +160,9 @@ export const ProfilesModal = ({ show, onHide, profiles = [], companyName, config
                 return (
                   (p.name || "").toLowerCase().includes(q) ||
                   (p.countryCode || "").toLowerCase().includes(q) ||
-                  (p.type || "").toLowerCase().includes(q)
+                  (p.type || "").toLowerCase().includes(q) ||
+                  String(p.profileId ?? "").includes(q) ||
+                  (p.advertiserId || "").toLowerCase().includes(q)
                 );
               });
 
@@ -178,6 +180,7 @@ export const ProfilesModal = ({ show, onHide, profiles = [], companyName, config
                     <tr>
                       <th className="px-4 py-3">#</th>
                       <th className="px-4 py-3">Name</th>
+                      <th className="px-4 py-3">{t("Profile / Entity ID")}</th>
                       <th className="px-4 py-3">Country</th>
                       <th className="px-4 py-3">Type</th>
                       <th className="px-4 py-3 text-center">Sync Status</th>
@@ -209,6 +212,10 @@ export const ProfilesModal = ({ show, onHide, profiles = [], companyName, config
                         <tr key={p._id || idx} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/50 transition-colors">
                           <td className="px-4 py-3 text-slate-500 dark:text-slate-400 font-medium">{idx + 1}</td>
                           <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{p.name}</td>
+                          <td className="px-4 py-3 text-xs leading-tight select-text">
+                            <div>{p.profileId ?? "--"}</div>
+                            <div className="text-slate-500 dark:text-slate-400">{p.advertiserId || "--"}</div>
+                          </td>
                           <td className="px-4 py-3">
                             <Badge variant="secondary" className="font-normal">{p.countryCode}</Badge>
                           </td>

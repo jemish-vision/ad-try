@@ -228,6 +228,37 @@ if (rawAdapter) {
 
 let activeRequests = new Set();
 
+// A request that runs too long (client timeout, or a 408/504 from the server or proxy) is not an outage:
+// show an error toast and keep the user on the page instead of sending them to the maintenance page.
+const API_TIMEOUT_TOAST_ID = "api-timeout";
+const API_CONNECTION_TOAST_ID = "api-connection";
+const isTimeoutError = (error) =>
+  error?.code === "ECONNABORTED" ||
+  error?.code === "ETIMEDOUT" ||
+  /timeout/i.test(error?.message || "") ||
+  [408, 504].includes(error?.response?.status);
+
+// Before treating a failed request as "backend down", check once that the backend really is unreachable.
+// One probe at a time; the result is reused for a few seconds so a burst of failures sends one probe.
+let backendProbe = null;
+const isBackendReachable = () => {
+  if (!backendProbe) {
+    backendProbe = axios
+      .get(`${process.env.REACT_APP_API_BASE}/api/admin/global-settings`, {
+        timeout: 8000,
+        skipLoader: true,
+        skipGlobalErrorHandling: true,
+      })
+      .then(() => true)
+      // Any HTTP answer other than 502/503 means the backend is up.
+      .catch((probeError) => Boolean(probeError?.response) && ![502, 503].includes(probeError.response.status))
+      .finally(() => {
+        setTimeout(() => { backendProbe = null; }, 5000);
+      });
+  }
+  return backendProbe;
+};
+
 axios.interceptors.request.use(
   (config) => {
     let find = checkArr.some((x) => config.url?.includes(x)) || config.skipLoader || config.headers?.["x-skip-loader"];
@@ -324,6 +355,9 @@ axios.interceptors.response.use(
     if (error?.config?.url) activeRequests.delete(error.config.url);
     if (activeRequests.size === 0) dispatch(handleLoader(false));
 
+    // Internal requests (the backend reachability probe) handle their own errors.
+    if (error?.config?.skipGlobalErrorHandling) return Promise.reject(error);
+
     // Display Toast notification for Amazon Rate Limit errors globally
     if (error?.response?.status === 429) {
       toast.error(error.response.data?.message || "Amazon is currently busy processing data. Please try again in a few seconds.");
@@ -365,8 +399,34 @@ axios.interceptors.response.use(
     // A reporting/AI outage belongs in chat; explicit maintenance still redirects.
     const requiresMaintenance = isMaintenanceFlagged || (!isChatRequest && isAppRequest && (isConnectionRefused || isServerDown));
 
+    // A timeout keeps the user on the current page with an error message (no reload, no redirect).
+    if (isAppRequest && !isMaintenanceFlagged && isTimeoutError(error)) {
+      if (!isChatRequest) {
+        toast.error(
+          i18n.t("The request took too long to respond. Please try again, or choose a shorter date range."),
+          { toastId: API_TIMEOUT_TOAST_ID }
+        );
+      }
+      return Promise.reject(error);
+    }
+
     if (requiresMaintenance && !isOwner && !alreadyOnMaintenance) {
-      window.location.href = "/maintenance-mode";
+      if (isMaintenanceFlagged) {
+        window.location.href = "/maintenance-mode";
+      } else {
+        // A single failed request (dropped connection, 502/503 from one request) is not proof of an outage.
+        // Go to the maintenance page only if the backend is really unreachable; otherwise stay and show an error.
+        isBackendReachable().then((reachable) => {
+          if (!reachable) {
+            if (window.location.pathname !== "/maintenance-mode") window.location.href = "/maintenance-mode";
+          } else {
+            toast.error(
+              i18n.t("The request could not be completed. Please try again."),
+              { toastId: API_CONNECTION_TOAST_ID }
+            );
+          }
+        });
+      }
     }
 
     return Promise.reject(error);

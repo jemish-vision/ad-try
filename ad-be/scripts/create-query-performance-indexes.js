@@ -1,5 +1,12 @@
 const { MongoClient } = require("mongoose").mongo;
-const { notificationIndexes, nullableSearchTermIndex, pendingRecommendationIndex } = require("../api-server/constants/queryPerformanceIndexes");
+const {
+  notificationIndexes,
+  nullableSearchTermIndex,
+  pendingRecommendationIndex,
+  appliedSearchTermByRuleIndex,
+  reportStatusReconcileIndex,
+  campaignLatestStatusIndex,
+} = require("../api-server/constants/queryPerformanceIndexes");
 
 async function main() {
   const [expectedDatabase, ...options] = process.argv.slice(2);
@@ -15,7 +22,11 @@ async function main() {
     const groups = [
       ["adnotifications", notificationIndexes],
       ["searchterms", [nullableSearchTermIndex]],
-      ["recommandationcampaignbyrules", [pendingRecommendationIndex]],
+      ["recommandationcampaignbyrules", [pendingRecommendationIndex, appliedSearchTermByRuleIndex]],
+      ["reports", [reportStatusReconcileIndex]],
+      ["campaigns", [campaignLatestStatusIndex]],
+      ["sbcampaigns", [campaignLatestStatusIndex]],
+      ["sdcampaigns", [campaignLatestStatusIndex]],
     ];
     for (const [collectionName, specifications] of groups) {
       const collection = db.collection(collectionName);

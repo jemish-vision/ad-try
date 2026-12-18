@@ -9045,5 +9045,11 @@
   "No ad spend in baseline period": "No ad spend in baseline period",
   "Review total Vendor sales revenue, gross vs. returned units, and net unit volumes.": "Review total Vendor sales revenue, gross vs. returned units, and net unit volumes.",
   "Toggle between monthly aggregate breakdowns and detailed ASIN-level product profitability.": "Toggle between monthly aggregate breakdowns and detailed ASIN-level product profitability.",
-  "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins.": "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins."
+  "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins.": "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins.",
+  "The request took too long to respond. Please try again, or choose a shorter date range.": "The request took too long to respond. Please try again, or choose a shorter date range.",
+  "The request could not be completed. Please try again.": "The request could not be completed. Please try again.",
+  "Profile / Entity ID": "Profile / Entity ID",
+  "Company / Config ID": "Company / Config ID",
+  "Entity ID": "Entity ID",
+  "Search profiles by name, country, type or ID...": "Search profiles by name, country, type or ID..."
 }

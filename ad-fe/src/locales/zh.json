@@ -9355,5 +9355,11 @@
   "No ad spend in baseline period": "基准期内无广告支出",
   "Review total Vendor sales revenue, gross vs. returned units, and net unit volumes.": "查看供应商总销售收入、总销量与退货量对比以及净销量。",
   "Toggle between monthly aggregate breakdowns and detailed ASIN-level product profitability.": "在月度汇总明细与按 ASIN 划分的详细产品盈利能力之间切换。",
-  "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins.": "深入查看供应商分项收入、已发货 COGS、广告支出、退货和利润率。"
+  "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins.": "深入查看供应商分项收入、已发货 COGS、广告支出、退货和利润率。",
+  "The request took too long to respond. Please try again, or choose a shorter date range.": "请求响应时间过长。请重试，或选择较短的日期范围。",
+  "The request could not be completed. Please try again.": "请求未能完成。请重试。",
+  "Profile / Entity ID": "配置文件 / 实体 ID",
+  "Company / Config ID": "公司 / 配置 ID",
+  "Entity ID": "实体 ID",
+  "Search profiles by name, country, type or ID...": "按名称、国家/地区、类型或 ID 搜索配置文件..."
 }

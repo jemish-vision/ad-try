@@ -9355,5 +9355,11 @@
   "No ad spend in baseline period": "बेसलाइन अवधि में कोई विज्ञापन खर्च नहीं",
   "Review total Vendor sales revenue, gross vs. returned units, and net unit volumes.": "कुल वेंडर बिक्री राजस्व, ग्रॉस बनाम रिटर्न यूनिट्स और नेट यूनिट वॉल्यूम की समीक्षा करें।",
   "Toggle between monthly aggregate breakdowns and detailed ASIN-level product profitability.": "मासिक समग्र विवरण और विस्तृत ASIN-स्तरीय उत्पाद लाभप्रदता के बीच टॉगल करें।",
-  "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins.": "आइटम-वार वेंडर राजस्व, शिप्ड COGS, विज्ञापन खर्च, रिटर्न और मार्जिन का विस्तृत विश्लेषण करें।"
+  "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins.": "आइटम-वार वेंडर राजस्व, शिप्ड COGS, विज्ञापन खर्च, रिटर्न और मार्जिन का विस्तृत विश्लेषण करें।",
+  "The request took too long to respond. Please try again, or choose a shorter date range.": "अनुरोध का जवाब आने में बहुत समय लगा। कृपया फिर से प्रयास करें या छोटी तारीख सीमा चुनें।",
+  "The request could not be completed. Please try again.": "अनुरोध पूरा नहीं हो सका। कृपया फिर से प्रयास करें।",
+  "Profile / Entity ID": "प्रोफ़ाइल / एंटिटी आईडी",
+  "Company / Config ID": "कंपनी / कॉन्फ़िग आईडी",
+  "Entity ID": "एंटिटी आईडी",
+  "Search profiles by name, country, type or ID...": "नाम, देश, प्रकार या आईडी से प्रोफ़ाइल खोजें..."
 }

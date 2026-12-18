@@ -971,6 +971,64 @@ const SellerConfig = () => {
       }
     },
 
+    // Identifiers: two profiles can share a name (e.g. the same brand connected twice), so show the
+    // ids that actually tell them apart, the same Entity ID that the header profile dropdown shows.
+    {
+      headerName: t("Profile / Entity ID"),
+      field: "profileId",
+      title: "Profile / Entity ID",
+      minWidth: 210,
+      sortable: false,
+      resizable: true,
+      wrapText: true,
+      autoHeight: true,
+
+      cellRenderer: (params) => {
+        const row = params.data;
+        if (!row) return null;
+
+        return (
+          <div className="flex flex-col py-1 leading-tight select-text">
+            <span className="text-xs">
+              <span className="text-slate-500 dark:text-slate-400">{t("Profile ID")}: </span>
+              {row?.profileId ?? "--"}
+            </span>
+            <span className="text-xs">
+              <span className="text-slate-500 dark:text-slate-400">{t("Entity ID")}: </span>
+              {row?.advertiserId || "--"}
+            </span>
+          </div>
+        );
+      }
+    },
+
+    {
+      headerName: t("Company / Config ID"),
+      field: "configId",
+      title: "Company / Config ID",
+      minWidth: 230,
+      sortable: false,
+      resizable: true,
+      wrapText: true,
+      autoHeight: true,
+
+      cellRenderer: (params) => {
+        const row = params.data;
+        if (!row) return null;
+
+        return (
+          <div className="flex flex-col py-1 leading-tight select-text">
+            <span className="text-xs font-medium">
+              {row?.configId?.companyName || "--"}
+            </span>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              {String(getSyncConfigId(row) || "--")}
+            </span>
+          </div>
+        );
+      }
+    },
+
     // Marketplace ID
     {
       headerName: t("Marketplace ID"),
@@ -1197,7 +1255,10 @@ const SellerConfig = () => {
           (profile?.name || "").toLowerCase().includes(query) ||
           (profile?.sellerConfig?.sellerId || "")
             .toLowerCase()
-            .includes(query)
+            .includes(query) ||
+          String(profile?.profileId ?? "").includes(query) ||
+          (profile?.advertiserId || "").toLowerCase().includes(query) ||
+          String(getSyncConfigId(profile) || "").toLowerCase().includes(query)
         );
 
         if (matchesCompany) return group;

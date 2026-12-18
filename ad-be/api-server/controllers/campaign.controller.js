@@ -8784,45 +8784,53 @@ async function processAMSQueue() {
     const leaseOwner = `ams-queue-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
     claimOwner = leaseOwner;
     const leaseUntil = new Date(now.getTime() + LEASE_MS);
+    // Claim in one batch instead of up to 500 sequential findOneAndUpdate calls. The old single
+    // filter ($nin on status plus three "$exists/null/$lte" $or branches, sorted by createdAt) could
+    // not use the { status, nextRetryAt, createdAt } index and scanned the collection on every claim.
+    // `{ field: null }` also matches a missing field, so the $exists branches are not needed.
+    const notExhausted = { $or: [{ retryCount: { $exists: false } }, { retryCount: { $lt: MAX_RETRIES } }] };
+    const retryDue = { $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: now } }] };
+    const leaseFree = { $or: [{ leaseUntil: null }, { leaseUntil: { $lte: now } }] };
     const eligibleMatch = {
-      status: { $nin: ["QUARANTINED", "COMPLETED"] },
-      $and: [
-        {
-          $or: [
-            { retryCount: { $exists: false } },
-            { retryCount: { $lt: MAX_RETRIES } },
-          ],
-        },
-        {
-          $or: [
-            { nextRetryAt: { $exists: false } },
-            { nextRetryAt: null },
-            { nextRetryAt: { $lte: now } },
-          ],
-        },
-        {
-          $or: [
-            { leaseUntil: { $exists: false } },
-            { leaseUntil: null },
-            { leaseUntil: { $lte: now } },
-          ],
-        },
-      ],
+      status: { $in: ["PENDING", "PROCESSING", null] },
+      $and: [notExhausted, retryDue, leaseFree],
     };
+    const CLAIM_LIMIT = 500;
+    // Each candidate query is served by the { status, nextRetryAt, createdAt } index.
+    const candidateQueries = [
+      { status: { $in: ["PENDING", null] }, nextRetryAt: null, $and: [notExhausted, leaseFree] },
+      { status: { $in: ["PENDING", null] }, nextRetryAt: { $lte: now }, $and: [notExhausted, leaseFree] },
+      // Rows left PROCESSING by a worker that stopped: claimable again once the lease has expired.
+      { status: "PROCESSING", leaseUntil: { $lte: now }, $and: [notExhausted, retryDue] },
+    ];
+    const candidateLists = await Promise.all(candidateQueries.map((filter) => retryWithBackoff(
+      () => SQSMessageSchema.find(filter, { _id: 1, createdAt: 1 }).sort({ createdAt: 1 }).limit(CLAIM_LIMIT).lean(),
+      3,
+      3000,
+    )));
+    const seen = new Set();
+    const candidateIds = candidateLists
+      .flat()
+      .sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0))
+      .filter((doc) => !seen.has(String(doc._id)) && seen.add(String(doc._id)))
+      .slice(0, CLAIM_LIMIT)
+      .map((doc) => doc._id);
 
-    for (let i = 0; i < 500; i++) {
-      const claimed = await retryWithBackoff(
-        () =>
-          SQSMessageSchema.findOneAndUpdate(
-            eligibleMatch,
-            { $set: { status: "PROCESSING", leaseOwner, leaseUntil } },
-            { sort: { createdAt: 1 }, returnDocument: "after", new: true },
-          ).lean(),
+    if (candidateIds.length > 0) {
+      // Re-check eligibility in the update, so a row taken by another worker in the meantime is skipped.
+      await retryWithBackoff(
+        () => SQSMessageSchema.updateMany(
+          { _id: { $in: candidateIds }, ...eligibleMatch },
+          { $set: { status: "PROCESSING", leaseOwner, leaseUntil } },
+        ),
         3,
         3000,
       );
-      if (!claimed) break;
-      messages.push(claimed);
+      messages = await retryWithBackoff(
+        () => SQSMessageSchema.find({ _id: { $in: candidateIds }, leaseOwner }).sort({ createdAt: 1 }).lean(),
+        3,
+        3000,
+      );
     }
   } else {
     messages = await retryWithBackoff(
@@ -10809,62 +10817,18 @@ const getOutOfBudgetAggregationCondition = () => ({
 });
 
 exports.campaignPipeline = (query, toDate, type = "SP") => {
-  const matchStage = {
-    $match: query,
-  };
-
+  // Phase 0: the latest status used to be looked up once per *daily row* with a correlated $lookup that
+  // re-read and sorted every daily copy of the campaign. On a 30-day window that is ~30 identical lookups
+  // per campaign, and the rule engine runs every minute (production: these aggregations took over a minute).
+  // Now the rows are grouped first and the latest status is looked up once per campaign. The output is the
+  // same: the status filter is per campaign, so filtering groups is equivalent to filtering their rows, and
+  // the projected fields read the same values (the lookup result is kept inside `campaign`, as before).
   const commonPipeline = [
-    matchStage,
+    { $match: query },
+    { $match: { reportDate: { $lte: toDate } } },
     {
       $sort: {
         reportDate: -1,
-      },
-    },
-    {
-      $lookup: {
-        from: AD_TYPE_COLLECTIONS?.[type]?.["campaign"],
-        let: {
-          campaignId: "$campaignId",
-        },
-        pipeline: [
-          {
-            $match: {
-              $expr: {
-                $and: [
-                  {
-                    $eq: ["$campaignId", "$$campaignId"],
-                  },
-                ],
-              },
-            },
-          },
-          {
-            $sort: {
-              updatedAt: -1,
-            },
-          },
-          // Get latest before date
-          {
-            $limit: 1,
-          },
-        ],
-        as: "latestStatus",
-      },
-    },
-    {
-      $unwind: "$latestStatus",
-    },
-    {
-      $addFields: {
-        campaignStatus: "$latestStatus.status",
-      },
-    },
-    {
-      $match: {
-        campaignStatus: { $nin: ["ARCHIVED", "archived"] },
-        reportDate: {
-          $lte: toDate,
-        },
       },
     },
     {
@@ -10903,6 +10867,49 @@ exports.campaignPipeline = (query, toDate, type = "SP") => {
           $first: "profileId",
         },
       },
+    },
+    {
+      $lookup: {
+        from: AD_TYPE_COLLECTIONS?.[type]?.["campaign"],
+        let: {
+          campaignId: "$_id.campaignId",
+        },
+        pipeline: [
+          {
+            $match: {
+              $expr: {
+                $eq: ["$campaignId", "$$campaignId"],
+              },
+            },
+          },
+          {
+            $sort: {
+              updatedAt: -1,
+            },
+          },
+          {
+            $limit: 1,
+          },
+        ],
+        as: "latestStatusLookup",
+      },
+    },
+    {
+      $unwind: "$latestStatusLookup",
+    },
+    {
+      $set: {
+        "campaign.latestStatus": "$latestStatusLookup",
+        "campaign.campaignStatus": "$latestStatusLookup.status",
+      },
+    },
+    {
+      $match: {
+        "campaign.campaignStatus": { $nin: ["ARCHIVED", "archived"] },
+      },
+    },
+    {
+      $unset: "latestStatusLookup",
     },
     {
       $project: {
@@ -11062,44 +11069,6 @@ exports.sbCampaignPipeline = (query, toDate) => {
       },
     },
     {
-      $lookup: {
-        from: "sbcampaigns",
-        let: {
-          campaignId: "$campaignId",
-        },
-        pipeline: [
-          {
-            $match: {
-              $expr: {
-                $and: [
-                  {
-                    $eq: ["$campaignId", "$$campaignId"],
-                  },
-                ],
-              },
-            },
-          },
-          {
-            $sort: {
-              updatedAt: -1,
-            },
-          },
-          {
-            $limit: 1,
-          },
-        ],
-        as: "latestStatus",
-      },
-    },
-    {
-      $unwind: "$latestStatus",
-    },
-    {
-      $addFields: {
-        campaignStatus: "$latestStatus.status",
-      },
-    },
-    {
       $match: {
         reportDate: {
           $lte: toDate,
@@ -11136,6 +11105,45 @@ exports.sbCampaignPipeline = (query, toDate) => {
           $first: "profileId",
         },
       },
+    },
+    // Phase 0: latest status is looked up once per campaign (after grouping), not once per daily row.
+    {
+      $lookup: {
+        from: "sbcampaigns",
+        let: {
+          campaignId: "$_id.campaignId",
+        },
+        pipeline: [
+          {
+            $match: {
+              $expr: {
+                $eq: ["$campaignId", "$$campaignId"],
+              },
+            },
+          },
+          {
+            $sort: {
+              updatedAt: -1,
+            },
+          },
+          {
+            $limit: 1,
+          },
+        ],
+        as: "latestStatusLookup",
+      },
+    },
+    {
+      $unwind: "$latestStatusLookup",
+    },
+    {
+      $set: {
+        "campaign.latestStatus": "$latestStatusLookup",
+        "campaign.campaignStatus": "$latestStatusLookup.status",
+      },
+    },
+    {
+      $unset: "latestStatusLookup",
     },
     {
       $project: {
@@ -11267,44 +11275,6 @@ exports.sdCampaignPipeline = (query, toDate) => {
       },
     },
     {
-      $lookup: {
-        from: "sdcampaigns",
-        let: {
-          campaignId: "$campaignId",
-        },
-        pipeline: [
-          {
-            $match: {
-              $expr: {
-                $and: [
-                  {
-                    $eq: ["$campaignId", "$$campaignId"],
-                  },
-                ],
-              },
-            },
-          },
-          {
-            $sort: {
-              updatedAt: -1,
-            },
-          },
-          {
-            $limit: 1,
-          },
-        ],
-        as: "latestStatus",
-      },
-    },
-    {
-      $unwind: "$latestStatus",
-    },
-    {
-      $addFields: {
-        campaignStatus: "$latestStatus.status",
-      },
-    },
-    {
       $match: {
         reportDate: {
           $lte: toDate,
@@ -11341,6 +11311,45 @@ exports.sdCampaignPipeline = (query, toDate) => {
           $first: "profileId",
         },
       },
+    },
+    // Phase 0: latest status is looked up once per campaign (after grouping), not once per daily row.
+    {
+      $lookup: {
+        from: "sdcampaigns",
+        let: {
+          campaignId: "$_id.campaignId",
+        },
+        pipeline: [
+          {
+            $match: {
+              $expr: {
+                $eq: ["$campaignId", "$$campaignId"],
+              },
+            },
+          },
+          {
+            $sort: {
+              updatedAt: -1,
+            },
+          },
+          {
+            $limit: 1,
+          },
+        ],
+        as: "latestStatusLookup",
+      },
+    },
+    {
+      $unwind: "$latestStatusLookup",
+    },
+    {
+      $set: {
+        "campaign.latestStatus": "$latestStatusLookup",
+        "campaign.campaignStatus": "$latestStatusLookup.status",
+      },
+    },
+    {
+      $unset: "latestStatusLookup",
     },
     {
       $project: {

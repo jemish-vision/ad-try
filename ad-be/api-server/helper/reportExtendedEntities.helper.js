@@ -208,6 +208,8 @@ const buildExtendedUpsertOp = (row, sourceVersion) => {
     }
     guarded[field] = { $cond: [current, { $literal: value }, `$${field}`] };
   }
+  // Pipeline updates get no createdAt from Mongoose timestamps; without it the createdAt TTL never removes the row.
+  guarded.createdAt = { $ifNull: ["$createdAt", "$$NOW"] };
   return {
     updateOne: {
       filter: { configId, profileId: row.profileId, ...row.identity },

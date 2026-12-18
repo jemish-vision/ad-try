@@ -9355,5 +9355,11 @@
   "No ad spend in baseline period": "基準期間に広告費なし",
   "Review total Vendor sales revenue, gross vs. returned units, and net unit volumes.": "ベンダーの総売上収益、総販売数と返品数、および純販売数量を確認します。",
   "Toggle between monthly aggregate breakdowns and detailed ASIN-level product profitability.": "月別の集計内訳とASINレベルの詳細な商品収益性を切り替えます。",
-  "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins.": "ベンダーの項目別売上、出荷COGS、広告費、返品、利益率を詳しく分析します。"
+  "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins.": "ベンダーの項目別売上、出荷COGS、広告費、返品、利益率を詳しく分析します。",
+  "The request took too long to respond. Please try again, or choose a shorter date range.": "リクエストの応答に時間がかかりすぎました。もう一度お試しいただくか、より短い期間を選択してください。",
+  "The request could not be completed. Please try again.": "リクエストを完了できませんでした。もう一度お試しください。",
+  "Profile / Entity ID": "プロファイル / エンティティID",
+  "Company / Config ID": "会社 / 設定ID",
+  "Entity ID": "エンティティID",
+  "Search profiles by name, country, type or ID...": "名前、国、タイプ、IDでプロファイルを検索..."
 }

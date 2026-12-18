@@ -3460,7 +3460,8 @@ exports.getTopProductsGrid = async (req, res) => {
                     from: "inventories",
                     let: { asin: "$asin" },
                     pipeline: [
-                        { $match: { $expr: { $eq: ["$asin", "$$asin"] } } },
+                        // Only this account's stock: the same ASIN is sold by other accounts too.
+                        { $match: { $expr: { $eq: ["$asin", "$$asin"] }, configId, profileId: Number(profileId) } },
                         {
                             $group: {
                                 _id: "$asin",

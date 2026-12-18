@@ -1,5 +1,5 @@
 const mongoose = require("mongoose");
-const { pendingRecommendationIndex } = require("../constants/queryPerformanceIndexes");
+const { pendingRecommendationIndex, appliedSearchTermByRuleIndex } = require("../constants/queryPerformanceIndexes");
 const recommandationCampaignByRuleSchema = new mongoose.Schema(
   {
     configId: {
@@ -112,5 +112,6 @@ recommandationCampaignByRuleSchema.index({ configId: 1, profileId: 1, userId: 1,
 recommandationCampaignByRuleSchema.index({ configId: 1, profileId: 1, userId: 1, ruleSchema: 1, ruleId: 1, ruleDate: 1, ruleTime: 1, type: 1, campaignId: 1, adGroupId: 1, targetId: 1 });
 recommandationCampaignByRuleSchema.index({ configId: 1, profileId: 1, userId: 1, ruleSchema: 1, ruleId: 1, ruleDate: 1, ruleTime: 1, type: 1, campaignId: 1, adGroupId: 1, keywordId: 1, searchTerm: 1 });
 recommandationCampaignByRuleSchema.index(...pendingRecommendationIndex);
+recommandationCampaignByRuleSchema.index(...appliedSearchTermByRuleIndex);
 
 module.exports = new mongoose.model("recommandationCampaignByRule", recommandationCampaignByRuleSchema);

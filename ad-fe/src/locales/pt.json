@@ -9356,5 +9356,11 @@
   "No ad spend in baseline period": "Sem gasto com anúncios no período base",
   "Review total Vendor sales revenue, gross vs. returned units, and net unit volumes.": "Analise a receita total de vendas Vendor, unidades brutas vs. devolvidas e volumes líquidos.",
   "Toggle between monthly aggregate breakdowns and detailed ASIN-level product profitability.": "Alterne entre resumos mensais agregados e lucratividade detalhada de produtos por ASIN.",
-  "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins.": "Aprofunde-se na receita Vendor detalhada, COGS enviado, gastos com anúncios, devoluções e margens."
+  "Deep dive into itemized Vendor revenue, shipped COGS, ad spend, returns, and margins.": "Aprofunde-se na receita Vendor detalhada, COGS enviado, gastos com anúncios, devoluções e margens.",
+  "The request took too long to respond. Please try again, or choose a shorter date range.": "A solicitação demorou muito para responder. Tente novamente ou escolha um intervalo de datas menor.",
+  "The request could not be completed. Please try again.": "Não foi possível concluir a solicitação. Tente novamente.",
+  "Profile / Entity ID": "ID do perfil / entidade",
+  "Company / Config ID": "Empresa / ID de configuração",
+  "Entity ID": "ID da entidade",
+  "Search profiles by name, country, type or ID...": "Pesquisar perfis por nome, país, tipo ou ID..."
 }

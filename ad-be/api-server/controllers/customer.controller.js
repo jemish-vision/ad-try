@@ -1322,7 +1322,7 @@ exports.getAllConfigs = async (req, res) => {
             let: { cfgId: "$_id" },
             pipeline: [
               { $match: { $expr: { $and: [{ $eq: ["$configId", "$$cfgId"] }] } } },
-              { $project: { _id: 1, profileId: 1, countryCode: 1, name: 1, type: 1, isAdsSyncEnabled: 1, isSpSyncEnabled: 1, isVendorSyncEnabled: 1 } }
+              { $project: { _id: 1, profileId: 1, advertiserId: 1, countryCode: 1, name: 1, type: 1, isAdsSyncEnabled: 1, isSpSyncEnabled: 1, isVendorSyncEnabled: 1 } }
             ],
             as: "profiles"
           }
@@ -1394,6 +1394,7 @@ exports.getAllConfigs = async (req, res) => {
                 $project: {
                   _id: 1,
                   profileId: 1,
+                  advertiserId: 1,
                   countryCode: 1,
                   name: 1,
                   type: 1
@@ -1435,7 +1436,7 @@ exports.getAllConfigs = async (req, res) => {
             let: { cfgId: "$_id" },
             pipeline: [
               { $match: { $expr: { $and: [{ $eq: ["$configId", "$$cfgId"] }] } } },
-              { $project: { _id: 1, profileId: 1, countryCode: 1, name: 1, type: 1 } }
+              { $project: { _id: 1, profileId: 1, advertiserId: 1, countryCode: 1, name: 1, type: 1 } }
             ],
             as: "profiles"
           }
@@ -1586,6 +1587,7 @@ exports.getAllSellerConfigs = async (req, res) => {
             _id: 1,
             configId: 1,
             profileId: 1,
+            advertiserId: 1,
             name: 1,
             countryCode: 1,
             type: 1,
@@ -1646,6 +1648,7 @@ exports.getAllSellerConfigs = async (req, res) => {
                   _id: 1,
                   configId: 1,
                   profileId: 1,
+                  advertiserId: 1,
                   name: 1,
                   countryCode: 1,
                   type: 1,
@@ -1791,6 +1794,7 @@ exports.getAllSellerConfigs = async (req, res) => {
             _id: "$profiles._id",
             configId: { $ifNull: ["$configDoc", "$profiles.configId"] },
             profileId: "$profiles.profileId",
+            advertiserId: "$profiles.advertiserId",
             name: "$profiles.name",
             countryCode: "$profiles.countryCode",
             type: "$profiles.type",

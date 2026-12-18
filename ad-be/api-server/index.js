@@ -3,6 +3,8 @@ const compression = require("compression");
 const helmet = require("helmet");
 const http = require("http");
 require("dotenv").config();
+// Phase 0: server-side time limit for API read queries. Registered before any model is loaded.
+require("./helper/mongoQueryTimeLimit.helper").registerApiQueryTimeLimit();
 const socketIO = require("socket.io");
 const path = require("path");
 const app = express();

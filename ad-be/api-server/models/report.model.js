@@ -1,3 +1,4 @@
+const { reportStatusReconcileIndex } = require("../constants/queryPerformanceIndexes");
 const mongoose = require("mongoose");
 const reportsSchema = new mongoose.Schema(
   {
@@ -71,6 +72,10 @@ reportsSchema.index({ profileId: 1, configId: 1, reportTypeId: 1, status: 1 });
 
 // Cron job execution link & history finalization (REQUIRED - DO NOT REMOVE)
 reportsSchema.index({ cronHistoryId: 1 }, { name: "cronHistoryId_1" });
+
+// Staging reconciliation (reportBatchWriter.service.js reconcileStagedRuns) looks up unfinished runs by
+// status alone, on every staging drain. Without an index that starts with status it scanned the collection.
+reportsSchema.index(...reportStatusReconcileIndex);
 
 // TTL index for 396-day data retention
 reportsSchema.index({ createdAt: 1 }, { expireAfterSeconds: 34214400 });

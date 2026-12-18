@@ -670,7 +670,8 @@ exports.getAllBrandAnalytics = async (req, res) => {
                     from: "productlistings",
                     let: { asin: "$asin" },
                     pipeline: [
-                        { $match: { $expr: { $eq: ["$asin", "$$asin"] } } },
+                        // Only this account's listing, so another seller's title or image is never shown.
+                        { $match: { $expr: { $eq: ["$asin", "$$asin"] }, configId: matchStage.configId, profileId: matchStage.profileId } },
                         { $sort: { reportDate: -1 } },
                         { $limit: 1 },
                         { $project: { itemName: "$itemName", imageURL: "$imageURL" } }
